@@ -1,0 +1,23 @@
+[package]
+name = "redeye"
+description = "Redeye: a pure-Rust firewall for AI-agent tool traffic. scan, xray, mcp-proxy, hook and bench."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "redeye"
+path = "src/main.rs"
+
+[dependencies]
+redeye-core = { path = "../core" }
+redeye-text = { path = "../text" }
+redeye-model = { path = "../model" }
+redeye-simd = { path = "../simd" }

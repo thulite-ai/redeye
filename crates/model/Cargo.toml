@@ -1,0 +1,17 @@
+[package]
+name = "redeye-model"
+description = "Redeye's encoder runtime and annotator contract: the exact Q8 scalar reference, safetensors reader, model cards and identities. no_std + alloc, no unsafe code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+redeye-core = { path = "../core" }
+redeye-text = { path = "../text" }

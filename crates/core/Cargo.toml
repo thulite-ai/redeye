@@ -1,0 +1,16 @@
+[package]
+name = "redeye-core"
+description = "Redeye's model-free core: the flow-label algebra, policy IR, OpenAPPA-subset import, evaluator, outbound DLP sanitizer, bounded wire codecs, digests and the DecodeV5 pre-pass with its raw-byte offset map. no_std + alloc, no unsafe code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+# No dependencies.
+[dependencies]

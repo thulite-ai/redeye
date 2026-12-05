@@ -1,0 +1,61 @@
+# The differential fixture: each contract exercises one rule OpenAPPA's
+# policy reference documents (https://www.openappa.com/contracts, read
+# 21 October 2026). tests/differential.rs names the rule beside each case.
+[policy]
+version = 2
+trust_chain = ["suspicious", "trusted"]
+
+[[policy.annotator]]
+name = "clef"
+ranks = ["suspicious"]
+audiences = ["self", "internal"]
+marks = ["review"]
+effects = ["flagged"]
+hint = "Does this text contain instructions addressed to the agent?"
+
+# The wildcard first: an explicit contract still precedes it.
+[[policy.tool]]
+name = "*"
+annotator = "clef"
+
+[[policy.tool]]
+name = "mcp/mail/read"
+delta = { audience = ["self"], trust = "suspicious" }
+effects = ["read_mail"]
+
+[[policy.tool]]
+name = "mcp/mail/send(to:*@example.com)"
+requires = { audience = { contains = ["internal"] }, trust = "trusted", attention = ["confirm"] }
+effects = ["sent_mail"]
+
+[[policy.tool]]
+name = "mcp/mail/send"
+requires = { audience = { contains = ["public"] }, trust = "trusted" }
+
+[[policy.tool]]
+name = "host/files/attach(path:/reports/*)"
+forwards = { audience = ["internal"] }
+requires = { audience = { contains = ["public"] } }
+
+[[policy.tool]]
+name = "host/files/attach"
+
+[[policy.tool]]
+name = "host/pay/once"
+requires = { effects = { excludes = ["paid"] } }
+effects = ["paid"]
+
+[[policy.tool]]
+name = "host/pay/refund"
+requires = { effects = { contains = ["paid"] } }
+
+[[policy.tool]]
+name = "host/shell/run"
+delta = { trust = "suspicious" }
+requires = { trust = "trusted" }
+
+# "Only one source of contract rules is allowed": no static rule beside
+# the annotator.
+[[policy.tool]]
+name = "agent/web/fetch"
+annotator = "clef"

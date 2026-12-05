@@ -1,0 +1,1156 @@
+//! The exact symmetric Q8 matrix kernel, profile `q8-i32-sequential-v1`,
+//! and the one linear layer an encoder runs in either
+//! binary32 or Q8.
+//!
+//! A [`Q8Matrix`] holds each output row's weights as `i8` in [-127, 127]
+//! with one positive finite binary32 scale per row (`max |w| / 127`, or 1
+//! for a row of zeros). An activation vector is quantized once per call the
+//! same way, with one scale for the vector. A row or vector whose largest
+//! magnitude is so small that `max |v| / 127` rounds to zero
+//! (`0 < max |v| <= 63 * 2^-149`, about 8.8e-44) is refused as `QuantScale`,
+//! never zeroed. Each output is then
+//!
+//! ```text
+//! acc = sum over ascending k of i32(x_q[k]) * i32(w_q[k])      (exact, in i32)
+//! y   = f32(acc) * (x_scale * w_scale) [+ bias]                 (each rounded)
+//! ```
+//!
+//! Rounding to an integer is to nearest with ties to even, after clamping to
+//! [-127, 127]. The integer sum is exact: at most
+//! `redeye_core::bounds::encoder::Q8_COLS_MAX` (65,536) products of at most
+//! 127 * 127 each is below `i32::MAX`, so no order of summation can differ,
+//! and every later SIMD backend (VNNI, AVX2, NEON) must equal this one bit
+//! for bit. The binary32 tail is the profile's fixed sequence: `acc`
+//! converted (rounded to nearest even past 2^24), the two scales multiplied,
+//! then the product, then the bias.
+//!
+//! # The integer seam
+//!
+//! Only the integer sums go through a backend: [`Q8Kernels`] computes
+//! `acc` (one dot product, or a whole matrix against one quantized vector),
+//! and [`q8_linear_with`] keeps the quantization of `x` and the binary32 tail
+//! here, in safe code, the same for every backend. [`ScalarQ8`] is the
+//! oracle and the fallback: [`q8_dot_i32`] itself. Since every admitted sum
+//! is exact in `i32` (at most `Q8_COLS_MAX * 128 * 128 = 2^30` in
+//! magnitude, whatever the order), a backend that forms the same exact
+//! products and adds them exactly in any order returns the same integers,
+//! and every output's bits are then the scalar's. A backend checks its
+//! execution environment in [`Q8Kernels::enter`], which every `_with_q8`
+//! entry point calls first, before any other check.
+//!
+//! # The attention seam
+//!
+//! The same trait carries the encoder's two binary32 attention products,
+//! one head and one query at a time: [`Q8Kernels::attn_scores_head`]
+//! (`Q·K^T`, every key of a window) and [`Q8Kernels::attn_weighted_sum_head`]
+//! (`P·V`, every coordinate of a head). Their defaults are this module's
+//! [`attn_scores`] and [`attn_weighted_sum`], and every backend must give
+//! their bits exactly. Each output is one fixed sequence of binary32
+//! operations, rounded to nearest with ties to even:
+//!
+//! ```text
+//! score[t] = ((((+0 + q[0] * k[0][j]) + q[1] * k[1][j]) + ...) + q[D-1] * k[D-1][j]) * scale
+//! out[d]   = ((+0 + p[0] * v[first][d]) + p[1] * v[first + 1][d]) + ...
+//! ```
+//!
+//! with `j = first + t`: one multiply then one add per term, each rounded,
+//! never a fused multiply-add, over ascending `d` (a score) or ascending `j`
+//! (an output coordinate). That is `ops::dot(q, k_j) * scale` and the
+//! encoder's `out[d] += p_j * v_j[d]`, the operations the encoder ran
+//! before the seam, in their order. A score's lanes are keys and an
+//! output's lanes are coordinates: a SIMD backend holds independent outputs
+//! in its lanes and never sums across them, so no order changes and every
+//! bit is the scalar's. The keys are passed transposed (coordinate `d` of
+//! key `j` at `keys_t[d * stride + j]`) so that the keys a score's lanes hold
+//! are adjacent in memory; the values as stored (coordinate `d` of value `j`
+//! at `values[j * stride + d]`). A backend checks its floating-point
+//! environment (`enter`) at each call, before the shapes, and then the
+//! shapes with [`check_attn_scores`] and [`check_attn_weighted_sum`], the
+//! checks the defaults make.
+
+use alloc::vec::Vec;
+
+/// The longest admitted Q8 dot product, re-exported for the backends of
+/// [`Q8Kernels`] (which check it before any kernel runs).
+pub use redeye_core::bounds::encoder::Q8_COLS_MAX;
+use redeye_core::bounds::runtime::MAX_DIMENSION;
+
+use crate::encoder::EncoderError;
+use crate::ops;
+
+/// The profile's name.
+pub const Q8_PROFILE: &str = "q8-i32-sequential-v1";
+
+/// The largest quantized magnitude: the range is symmetric, so -128 is
+/// never written and is refused when read.
+pub const Q8_LEVEL: i8 = 127;
+
+/// 1.5 * 2^23: adding then subtracting it rounds a binary32 of magnitude
+/// below 2^22 to an integer, to nearest with ties to even (binary32's own
+/// rounding does the work).
+const ROUNDER: f32 = 12_582_912.0;
+
+fn zeros_f32(n: usize) -> Result<Vec<f32>, EncoderError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| EncoderError::Resource)?;
+    v.resize(n, 0.0);
+    Ok(v)
+}
+
+fn copy_of<T: Copy>(values: &[T]) -> Result<Vec<T>, EncoderError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(values.len())
+        .map_err(|_| EncoderError::Resource)?;
+    v.extend_from_slice(values);
+    Ok(v)
+}
+
+fn all_finite(values: &[f32]) -> bool {
+    values.iter().all(|v| v.is_finite())
+}
+
+fn level() -> f32 {
+    f32::from(Q8_LEVEL)
+}
+
+/// `max |v|` over ascending index from +0.
+fn max_abs(values: &[f32]) -> f32 {
+    values
+        .iter()
+        .fold(0.0_f32, |m, v| if v.abs() > m { v.abs() } else { m })
+}
+
+/// The scale of a vector of finite values: `max |v| / 127`, or 1 when every
+/// value is zero.
+fn scale_of(values: &[f32]) -> f32 {
+    let m = max_abs(values);
+    if m == 0.0 { 1.0 } else { m / level() }
+}
+
+/// `v / scale` clamped to [-127, 127], then rounded to nearest, ties to
+/// even.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the value is an integer in [-127, 127] after the clamp and the rounding"
+)]
+fn quantize_one(v: f32, scale: f32) -> i8 {
+    let q = (v / scale).clamp(-level(), level());
+    let rounded = (q + ROUNDER) - ROUNDER;
+    i8::try_from(rounded as i32).unwrap_or(0)
+}
+
+/// Quantize one vector into `out`, returning its scale.
+fn quantize_into(values: &[f32], out: &mut Vec<i8>) -> Result<f32, EncoderError> {
+    let scale = scale_of(values);
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(EncoderError::QuantScale);
+    }
+    out.try_reserve(values.len())
+        .map_err(|_| EncoderError::Resource)?;
+    out.extend(values.iter().map(|v| quantize_one(*v, scale)));
+    Ok(scale)
+}
+
+/// Per-vector symmetric activation quantization: `scale = max |x| / 127`
+/// (1 for a vector of zeros) and each value rounded as the weights are.
+///
+/// # Errors
+///
+/// `Shape` for an empty vector, `Bound` past `Q8_COLS_MAX`, `Nonfinite` for
+/// a NaN or infinite value, `QuantScale` if `max |x| / 127` rounds to zero
+/// (`0 < max |x| <= 63 * 2^-149`), `Resource` on allocation failure.
+pub fn quantize_activations_i8(x: &[f32]) -> Result<(Vec<i8>, f32), EncoderError> {
+    if x.is_empty() {
+        return Err(EncoderError::Shape);
+    }
+    if x.len() > Q8_COLS_MAX {
+        return Err(EncoderError::Bound);
+    }
+    if !all_finite(x) {
+        return Err(EncoderError::Nonfinite);
+    }
+    let mut q = Vec::new();
+    q.try_reserve_exact(x.len())
+        .map_err(|_| EncoderError::Resource)?;
+    let scale = quantize_into(x, &mut q)?;
+    Ok((q, scale))
+}
+
+/// The exact sequential `i32` dot product over ascending index.
+///
+/// # Errors
+///
+/// `Shape` if the lengths differ, `Bound` past `Q8_COLS_MAX` (within it no
+/// sum of values in [-128, 127] can overflow, so the checked additions
+/// never refuse).
+pub fn q8_dot_i32(a: &[i8], b: &[i8]) -> Result<i32, EncoderError> {
+    if a.len() != b.len() {
+        return Err(EncoderError::Shape);
+    }
+    if a.len() > Q8_COLS_MAX {
+        return Err(EncoderError::Bound);
+    }
+    a.iter().zip(b).try_fold(0_i32, |acc, (x, y)| {
+        i32::from(*x)
+            .checked_mul(i32::from(*y))
+            .and_then(|p| acc.checked_add(p))
+            .ok_or(EncoderError::Bound)
+    })
+}
+
+/// The integer dot-product seam of the Q8 profile (`q8-i32-sequential-v1`).
+///
+/// Every implementation must return the exact same `i32` sums as
+/// [`ScalarQ8`] (and [`q8_dot_i32`]) for every admitted input up to
+/// `Q8_COLS_MAX`, and must refuse shape mismatches, over-bound lengths and
+/// invalid execution environments rather than guessing or reading out of
+/// bounds. Hardware backends enforce the target's floating-point control
+/// register (MXCSR on x86-64, FPCR on arm64) through [`Q8Kernels::enter`] on
+/// floating-point entry points (`attn_scores_head`, `attn_weighted_sum_head`,
+/// `silu_mul_slice`, `softmax_slice`, and the `q8_linear*` wrappers), while
+/// [`ScalarQ8`] relies on the caller's IEEE-754 ties-to-even environment and
+/// direct pure-integer `q8_dot_i32`, `q8_matvec_i32`, and `q8_matmat_i32`
+/// calls perform integer-only arithmetic independent of FP control state.
+pub trait Q8Kernels: core::fmt::Debug {
+    /// The backend's name, for evidence.
+    fn name(&self) -> &'static str;
+
+    /// Called at request entry before any Q8 arithmetic; hardware backends
+    /// check MXCSR's control bits here.
+    ///
+    /// # Errors
+    ///
+    /// `EncoderError::Kernel` when the execution environment is not the
+    /// profile's.
+    fn enter(&self) -> Result<(), EncoderError>;
+
+    /// Exact `i32` dot product `sum_k i32(a[k]) * i32(b[k])`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` if `a.len() != b.len()`, `Bound` if `a.len() > Q8_COLS_MAX`.
+    fn q8_dot_i32(&self, a: &[i8], b: &[i8]) -> Result<i32, EncoderError>;
+
+    /// Exact `i32` matrix-vector products `acc[r] = dot(xq, m.row(r))`.
+    ///
+    /// Hardware backends may override this to process multiple rows against
+    /// one stream of `xq` while preserving exact `i32` equality with
+    /// [`ScalarQ8`].
+    ///
+    /// # Errors
+    ///
+    /// `Shape` if `xq.len() != m.cols()` or `acc.len() != m.rows()`,
+    /// `Bound` if `m.cols() > Q8_COLS_MAX`.
+    fn q8_matvec_i32(&self, m: &Q8Matrix, xq: &[i8], acc: &mut [i32]) -> Result<(), EncoderError> {
+        if xq.len() != m.cols() || acc.len() != m.rows() {
+            return Err(EncoderError::Shape);
+        }
+        if m.cols() > Q8_COLS_MAX {
+            return Err(EncoderError::Bound);
+        }
+        // A matrix has at least one column (`check_dims`); `max(1)` keeps
+        // `chunks_exact` from a zero width whatever a caller built.
+        for (slot, row) in acc
+            .iter_mut()
+            .zip(m.weights().chunks_exact(m.cols().max(1)))
+        {
+            *slot = self.q8_dot_i32(xq, row)?;
+        }
+        Ok(())
+    }
+
+    /// Exact `i32` batched matrix-matrix products for `seq` quantized vectors:
+    /// `acc[t * m.rows() + r] = dot(xq[t * m.cols()..(t + 1) * m.cols()], m.row(r))`.
+    ///
+    /// Hardware backends may override this to reuse each loaded weight row
+    /// across multiple tokens in registers while preserving exact `i32`
+    /// equality with [`ScalarQ8`].
+    ///
+    /// # Errors
+    ///
+    /// `Shape` if `xq.len() != seq * m.cols()` or `acc.len() != seq * m.rows()`,
+    /// `Bound` if `m.cols() > Q8_COLS_MAX` or a product overflows.
+    fn q8_matmat_i32(
+        &self,
+        m: &Q8Matrix,
+        xq: &[i8],
+        seq: usize,
+        acc: &mut [i32],
+    ) -> Result<(), EncoderError> {
+        let cols = m.cols();
+        let rows = m.rows();
+        let expected_x = seq.checked_mul(cols).ok_or(EncoderError::Bound)?;
+        let expected_y = seq.checked_mul(rows).ok_or(EncoderError::Bound)?;
+        if xq.len() != expected_x || acc.len() != expected_y {
+            return Err(EncoderError::Shape);
+        }
+        if cols > Q8_COLS_MAX {
+            return Err(EncoderError::Bound);
+        }
+        if seq == 0 {
+            return Ok(());
+        }
+        for (x_row, out_row) in xq
+            .chunks_exact(cols.max(1))
+            .zip(acc.chunks_exact_mut(rows.max(1)))
+        {
+            self.q8_matvec_i32(m, x_row, out_row)?;
+        }
+        Ok(())
+    }
+
+    /// Attention's scores of one query against `out.len()` keys of one head
+    /// from key `first`: `out[t] = dot(q, k_{first + t}) * scale`, each
+    /// score the sequence of the module's documentation ([`attn_scores`]),
+    /// coordinate `d` of key `j` at `keys_t[d * stride + j]`.
+    ///
+    /// The default is `enter`, then [`attn_scores`]. A backend may hold
+    /// several keys in its lanes; it must give every score's bits exactly.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `enter`, before anything else; then as
+    /// [`check_attn_scores`].
+    fn attn_scores_head(
+        &self,
+        q: &[f32],
+        keys_t: &[f32],
+        stride: usize,
+        first: usize,
+        scale: f32,
+        out: &mut [f32],
+    ) -> Result<(), EncoderError> {
+        self.enter()?;
+        attn_scores(q, keys_t, stride, first, scale, out)
+    }
+
+    /// Attention's weighted sum of `weights.len()` values of one head from
+    /// value `first`: `out[d] = sum over ascending t of weights[t] *
+    /// v_{first + t}[d]` from +0, each coordinate the sequence of the
+    /// module's documentation ([`attn_weighted_sum`]), coordinate `d` of
+    /// value `j` at `values[j * stride + d]` and `out.len()` coordinates.
+    ///
+    /// The default is `enter`, then [`attn_weighted_sum`]. A backend may
+    /// hold several coordinates in its lanes; it must give every output's
+    /// bits exactly.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `enter`, before anything else; then as
+    /// [`check_attn_weighted_sum`].
+    fn attn_weighted_sum_head(
+        &self,
+        weights: &[f32],
+        values: &[f32],
+        stride: usize,
+        first: usize,
+        out: &mut [f32],
+    ) -> Result<(), EncoderError> {
+        self.enter()?;
+        attn_weighted_sum(weights, values, stride, first, out)
+    }
+
+    /// Elementwise `gate[i] = prim::silu(gate[i]) * up[i]`, bit-identical to
+    /// the scalar `prim::silu` sequence.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `enter`, `Shape` if `gate.len() != up.len()`, or
+    /// `Primitive` from `prim::silu`.
+    fn silu_mul_slice(&self, gate: &mut [f32], up: &[f32]) -> Result<(), EncoderError> {
+        self.enter()?;
+        if gate.len() != up.len() {
+            return Err(EncoderError::Shape);
+        }
+        for (g, u) in gate.iter_mut().zip(up) {
+            *g = crate::prim::silu(*g).map_err(EncoderError::Primitive)? * u;
+        }
+        Ok(())
+    }
+
+    /// Two-pass softmax in place, bit-identical to [`crate::ops::softmax`]:
+    /// first maximum `m`, `e_j = prim::exp(s_j - m)`, sequential ascending
+    /// sum from `+0.0`, then `e_j / sum`.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `enter`, or `Primitive` from `prim::exp`.
+    fn softmax_slice(&self, scores: &mut [f32]) -> Result<(), EncoderError> {
+        self.enter()?;
+        ops::softmax(scores).map_err(EncoderError::Primitive)
+    }
+}
+
+/// The shapes [`Q8Kernels::attn_scores_head`] admits, for `keys` scores
+/// from key `first`: a query of at least one coordinate, a `stride` of at
+/// least one, the window inside a row (`first + keys <= stride`), and every
+/// coordinate's row of the window inside `keys_t`
+/// (`(q.len() - 1) * stride + first + keys <= keys_t.len()`). An empty
+/// window is admitted and computes nothing.
+///
+/// # Errors
+///
+/// `Shape` for any of those, `Bound` where the index arithmetic would
+/// overflow.
+pub fn check_attn_scores(
+    q: &[f32],
+    keys_t: &[f32],
+    stride: usize,
+    first: usize,
+    keys: usize,
+) -> Result<(), EncoderError> {
+    let last = q.len().checked_sub(1).ok_or(EncoderError::Shape)?;
+    if stride == 0 {
+        return Err(EncoderError::Shape);
+    }
+    let past = first.checked_add(keys).ok_or(EncoderError::Bound)?;
+    if past > stride {
+        return Err(EncoderError::Shape);
+    }
+    let end = last
+        .checked_mul(stride)
+        .and_then(|row| row.checked_add(past))
+        .ok_or(EncoderError::Bound)?;
+    if end > keys_t.len() {
+        return Err(EncoderError::Shape);
+    }
+    Ok(())
+}
+
+/// The shapes [`Q8Kernels::attn_weighted_sum_head`] admits, for `weights`
+/// values from value `first` and `head_dim` coordinates: a `head_dim` of at
+/// least one, a `stride` of at least `head_dim`, and the last value's
+/// coordinates inside `values`
+/// (`(first + weights - 1) * stride + head_dim <= values.len()`). No
+/// weights is admitted and gives zeros.
+///
+/// # Errors
+///
+/// `Shape` for any of those, `Bound` where the index arithmetic would
+/// overflow.
+pub fn check_attn_weighted_sum(
+    weights: usize,
+    values: &[f32],
+    stride: usize,
+    first: usize,
+    head_dim: usize,
+) -> Result<(), EncoderError> {
+    if head_dim == 0 || stride < head_dim {
+        return Err(EncoderError::Shape);
+    }
+    let Some(more) = weights.checked_sub(1) else {
+        return Ok(());
+    };
+    let end = first
+        .checked_add(more)
+        .and_then(|j| j.checked_mul(stride))
+        .and_then(|row| row.checked_add(head_dim))
+        .ok_or(EncoderError::Bound)?;
+    if end > values.len() {
+        return Err(EncoderError::Shape);
+    }
+    Ok(())
+}
+
+/// The scalar reference of [`Q8Kernels::attn_scores_head`]: after
+/// [`check_attn_scores`], `out` from +0, then for each ascending coordinate
+/// `d` every score `out[t] = out[t] + q[d] * keys_t[d * stride + first + t]`
+/// (one multiply, one add, each rounded), then `out[t] = out[t] * scale`.
+/// Each score is the module's sequence, `ops::dot(q, k_j) * scale`; the
+/// scores are independent, so running them side by side changes none.
+///
+/// # Errors
+///
+/// As [`check_attn_scores`].
+pub fn attn_scores(
+    q: &[f32],
+    keys_t: &[f32],
+    stride: usize,
+    first: usize,
+    scale: f32,
+    out: &mut [f32],
+) -> Result<(), EncoderError> {
+    check_attn_scores(q, keys_t, stride, first, out.len())?;
+    if out.is_empty() {
+        return Ok(());
+    }
+    let keys = out.len();
+    out.fill(0.0);
+    let rows = keys_t.get(first..).ok_or(EncoderError::Shape)?;
+    for (qd, row) in q.iter().zip(rows.chunks(stride)) {
+        let window = row.get(..keys).ok_or(EncoderError::Shape)?;
+        for (score, key) in out.iter_mut().zip(window) {
+            *score += qd * key;
+        }
+    }
+    for score in out.iter_mut() {
+        *score *= scale;
+    }
+    Ok(())
+}
+
+/// The scalar reference of [`Q8Kernels::attn_weighted_sum_head`]: after
+/// [`check_attn_weighted_sum`], `out` from +0, then for each ascending value
+/// `j` every coordinate `out[d] = out[d] + weights[j - first] *
+/// values[j * stride + d]` (one multiply, one add, each rounded): the
+/// encoder's `out[d] += p_j * v_j[d]`, in its order.
+///
+/// # Errors
+///
+/// As [`check_attn_weighted_sum`].
+pub fn attn_weighted_sum(
+    weights: &[f32],
+    values: &[f32],
+    stride: usize,
+    first: usize,
+    out: &mut [f32],
+) -> Result<(), EncoderError> {
+    check_attn_weighted_sum(weights.len(), values, stride, first, out.len())?;
+    out.fill(0.0);
+    if weights.is_empty() {
+        return Ok(());
+    }
+    let start = first.checked_mul(stride).ok_or(EncoderError::Bound)?;
+    let rows = values.get(start..).ok_or(EncoderError::Shape)?;
+    let head_dim = out.len();
+    for (weight, row) in weights.iter().zip(rows.chunks(stride)) {
+        let value = row.get(..head_dim).ok_or(EncoderError::Shape)?;
+        for (acc, v) in out.iter_mut().zip(value) {
+            *acc += weight * v;
+        }
+    }
+    Ok(())
+}
+
+/// The portable scalar oracle and fallback for `q8-i32-sequential-v1`:
+/// [`q8_dot_i32`], one row at a time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScalarQ8;
+
+impl Q8Kernels for ScalarQ8 {
+    fn name(&self) -> &'static str {
+        "scalar-q8"
+    }
+
+    fn enter(&self) -> Result<(), EncoderError> {
+        Ok(())
+    }
+
+    fn q8_dot_i32(&self, a: &[i8], b: &[i8]) -> Result<i32, EncoderError> {
+        q8_dot_i32(a, b)
+    }
+}
+
+/// A row-major `i8` matrix with one scale per output row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Q8Matrix {
+    rows: usize,
+    cols: usize,
+    weights: Vec<i8>,
+    scales: Vec<f32>,
+}
+
+fn check_dims(rows: usize, cols: usize) -> Result<usize, EncoderError> {
+    if rows == 0 || cols == 0 {
+        return Err(EncoderError::Shape);
+    }
+    if rows > MAX_DIMENSION || cols > Q8_COLS_MAX {
+        return Err(EncoderError::Bound);
+    }
+    rows.checked_mul(cols).ok_or(EncoderError::Bound)
+}
+
+impl Q8Matrix {
+    /// Quantize a row-major binary32 matrix, row by row.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` for a zero dimension or a length that is not `rows * cols`,
+    /// `Bound` past `MAX_DIMENSION` rows or `Q8_COLS_MAX` columns,
+    /// `NonfiniteWeight` for a NaN or infinite weight, `QuantScale` for a
+    /// row whose `max |w| / 127` rounds to zero
+    /// (`0 < max |w| <= 63 * 2^-149`), `Resource` on allocation failure.
+    pub fn quantize_f32(
+        weights: &[f32],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Q8Matrix, EncoderError> {
+        let n = check_dims(rows, cols)?;
+        if weights.len() != n {
+            return Err(EncoderError::Shape);
+        }
+        if !all_finite(weights) {
+            return Err(EncoderError::NonfiniteWeight);
+        }
+        let mut q = Vec::new();
+        q.try_reserve_exact(n).map_err(|_| EncoderError::Resource)?;
+        let mut scales = Vec::new();
+        scales
+            .try_reserve_exact(rows)
+            .map_err(|_| EncoderError::Resource)?;
+        for row in weights.chunks_exact(cols) {
+            scales.push(quantize_into(row, &mut q)?);
+        }
+        Ok(Q8Matrix {
+            rows,
+            cols,
+            weights: q,
+            scales,
+        })
+    }
+
+    /// A matrix from stored parts: `rows * cols` weights in [-127, 127] and
+    /// one positive finite scale per row.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` for a zero dimension or a wrong length, `Bound` past the
+    /// bounds, `QuantRange` for a weight of -128, `QuantScale` for a scale
+    /// that is not positive and finite.
+    pub fn from_parts(
+        weights: Vec<i8>,
+        scales: Vec<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Q8Matrix, EncoderError> {
+        let n = check_dims(rows, cols)?;
+        if weights.len() != n || scales.len() != rows {
+            return Err(EncoderError::Shape);
+        }
+        if weights.contains(&i8::MIN) {
+            return Err(EncoderError::QuantRange);
+        }
+        if !scales.iter().all(|s| s.is_finite() && *s > 0.0) {
+            return Err(EncoderError::QuantScale);
+        }
+        Ok(Q8Matrix {
+            rows,
+            cols,
+            weights,
+            scales,
+        })
+    }
+
+    /// Output rows.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Input columns.
+    #[must_use]
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// The weights, row-major.
+    #[must_use]
+    pub fn weights(&self) -> &[i8] {
+        &self.weights
+    }
+
+    /// One scale per row.
+    #[must_use]
+    pub fn scales(&self) -> &[f32] {
+        &self.scales
+    }
+
+    /// The binary32 matrix these parts stand for, `w_q * scale` per element.
+    ///
+    /// # Errors
+    ///
+    /// `Resource` on allocation failure.
+    pub fn dequantize(&self) -> Result<Vec<f32>, EncoderError> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.weights.len())
+            .map_err(|_| EncoderError::Resource)?;
+        for (row, scale) in self.weights.chunks_exact(self.cols).zip(&self.scales) {
+            out.extend(row.iter().map(|w| f32::from(*w) * scale));
+        }
+        Ok(out)
+    }
+
+    fn try_clone(&self) -> Result<Q8Matrix, EncoderError> {
+        Ok(Q8Matrix {
+            rows: self.rows,
+            cols: self.cols,
+            weights: copy_of(&self.weights)?,
+            scales: copy_of(&self.scales)?,
+        })
+    }
+}
+
+fn check_bias(bias: Option<&[f32]>, rows: usize) -> Result<(), EncoderError> {
+    match bias {
+        Some(b) if b.len() != rows => Err(EncoderError::Shape),
+        Some(b) if !all_finite(b) => Err(EncoderError::NonfiniteWeight),
+        _ => Ok(()),
+    }
+}
+
+/// `out[r] = f32(acc_r) * (x_scale * w_scale[r]) + bias[r]`, `x` quantized
+/// once (the module's sequence), through [`ScalarQ8`]:
+/// [`q8_linear_with`]`(&ScalarQ8, ..)`.
+///
+/// # Errors
+///
+/// `Shape` if `x`, `out` or `bias` is not the matrix's size, `Nonfinite` for
+/// a NaN or infinite input or output, `QuantScale` if `max |x| / 127` rounds
+/// to zero (`0 < max |x| <= 63 * 2^-149`); as [`quantize_activations_i8`].
+pub fn q8_linear(
+    m: &Q8Matrix,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) -> Result<(), EncoderError> {
+    q8_linear_with(&ScalarQ8, m, x, bias, out)
+}
+
+/// [`q8_linear`] with its integer sums from the backend `k`: `k.enter()`
+/// first, then the shapes and the bias, `x` quantized once here, every
+/// `acc_r` from [`Q8Kernels::q8_matvec_i32`], and the binary32 tail
+/// `f32(acc_r) * (x_scale * w_scale[r]) [+ bias[r]]` here, in safe code, so
+/// that every backend's outputs are the scalar's bit for bit.
+///
+/// # Errors
+///
+/// `Kernel` from `k.enter()`, before anything else; as [`q8_linear`];
+/// `Resource` when the sums cannot be allocated; the backend's own `Shape`
+/// or `Bound`.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the profile converts the exact i32 sum to binary32 rounded to nearest even"
+)]
+pub fn q8_linear_with<K: Q8Kernels + ?Sized>(
+    k: &K,
+    m: &Q8Matrix,
+    x: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) -> Result<(), EncoderError> {
+    k.enter()?;
+    if x.len() != m.cols || out.len() != m.rows {
+        return Err(EncoderError::Shape);
+    }
+    check_bias(bias, m.rows)?;
+    let (xq, x_scale) = quantize_activations_i8(x)?;
+    let mut acc = Vec::new();
+    acc.try_reserve_exact(m.rows)
+        .map_err(|_| EncoderError::Resource)?;
+    acc.resize(m.rows, 0_i32);
+    k.q8_matvec_i32(m, &xq, &mut acc)?;
+    for (r, (slot, (sum, w_scale))) in out.iter_mut().zip(acc.iter().zip(&m.scales)).enumerate() {
+        let product = (*sum as f32) * (x_scale * w_scale);
+        *slot = match bias {
+            Some(add) => product + add.get(r).copied().ok_or(EncoderError::Shape)?,
+            None => product,
+        };
+    }
+    if !all_finite(out) {
+        return Err(EncoderError::Nonfinite);
+    }
+    Ok(())
+}
+
+/// Batched [`q8_linear_with`] over `seq` input rows (`xs` is `seq * m.cols`,
+/// `out` is `seq * m.rows`): quantizes every token once, runs one
+/// [`Q8Kernels::q8_matmat_i32`] call so weights are streamed once across the
+/// sequence, and applies the exact same binary32 tail per token and row.
+///
+/// # Errors
+///
+/// `Kernel` from `k.enter()`, first; `Shape` or `Bound` for mismatched sizes;
+/// as [`q8_linear_with`] for any token.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the profile converts the exact i32 sum to binary32 rounded to nearest even"
+)]
+pub fn q8_linear_batch_with<K: Q8Kernels + ?Sized>(
+    k: &K,
+    m: &Q8Matrix,
+    xs: &[f32],
+    seq: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) -> Result<(), EncoderError> {
+    k.enter()?;
+    let expected_x = seq.checked_mul(m.cols).ok_or(EncoderError::Bound)?;
+    let expected_y = seq.checked_mul(m.rows).ok_or(EncoderError::Bound)?;
+    if xs.len() != expected_x || out.len() != expected_y {
+        return Err(EncoderError::Shape);
+    }
+    check_bias(bias, m.rows)?;
+    if seq == 0 {
+        return Ok(());
+    }
+    if m.cols > Q8_COLS_MAX {
+        return Err(EncoderError::Bound);
+    }
+    if !all_finite(xs) {
+        return Err(EncoderError::Nonfinite);
+    }
+    let mut xq = Vec::new();
+    xq.try_reserve_exact(expected_x)
+        .map_err(|_| EncoderError::Resource)?;
+    let mut x_scales = Vec::new();
+    x_scales
+        .try_reserve_exact(seq)
+        .map_err(|_| EncoderError::Resource)?;
+    for row in xs.chunks_exact(m.cols) {
+        x_scales.push(quantize_into(row, &mut xq)?);
+    }
+    let mut acc = Vec::new();
+    acc.try_reserve_exact(expected_y)
+        .map_err(|_| EncoderError::Resource)?;
+    acc.resize(expected_y, 0_i32);
+    k.q8_matmat_i32(m, &xq, seq, &mut acc)?;
+    for ((out_row, acc_row), &x_scale) in out
+        .chunks_exact_mut(m.rows)
+        .zip(acc.chunks_exact(m.rows))
+        .zip(&x_scales)
+    {
+        for (r, (slot, (sum, w_scale))) in out_row
+            .iter_mut()
+            .zip(acc_row.iter().zip(&m.scales))
+            .enumerate()
+        {
+            let product = (*sum as f32) * (x_scale * w_scale);
+            *slot = match bias {
+                Some(add) => product + add.get(r).copied().ok_or(EncoderError::Shape)?,
+                None => product,
+            };
+        }
+    }
+    if !all_finite(out) {
+        return Err(EncoderError::Nonfinite);
+    }
+    Ok(())
+}
+
+/// `out[r] = dot(x, W[r]) + bias[r]` over a row-major binary32 matrix
+/// (`ops::dot`'s sequence: ascending index from +0, each operation rounded).
+///
+/// # Errors
+///
+/// `Shape` if a length is not the matrix's, `Bound` past `MAX_DIMENSION`,
+/// `Nonfinite` for a NaN or infinite input or output.
+pub fn f32_linear(
+    w: &[f32],
+    bias: Option<&[f32]>,
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<(), EncoderError> {
+    if rows == 0 || cols == 0 {
+        return Err(EncoderError::Shape);
+    }
+    if rows > MAX_DIMENSION || cols > MAX_DIMENSION {
+        return Err(EncoderError::Bound);
+    }
+    let n = rows.checked_mul(cols).ok_or(EncoderError::Bound)?;
+    if w.len() != n || x.len() != cols || out.len() != rows {
+        return Err(EncoderError::Shape);
+    }
+    check_bias(bias, rows)?;
+    if !all_finite(x) {
+        return Err(EncoderError::Nonfinite);
+    }
+    for (index, (slot, row)) in out.iter_mut().zip(w.chunks_exact(cols)).enumerate() {
+        let sum = ops::dot(x, row);
+        *slot = match bias {
+            Some(b) => sum + b.get(index).copied().ok_or(EncoderError::Shape)?,
+            None => sum,
+        };
+    }
+    if !all_finite(out) {
+        return Err(EncoderError::Nonfinite);
+    }
+    Ok(())
+}
+
+/// A row-major binary32 matrix, its shape and finiteness checked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct F32Matrix {
+    rows: usize,
+    cols: usize,
+    weights: Vec<f32>,
+}
+
+impl F32Matrix {
+    /// A matrix of `rows * cols` finite weights.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` for a zero dimension or a wrong length, `Bound` past
+    /// `MAX_DIMENSION`, `NonfiniteWeight` for a NaN or infinite weight.
+    pub fn new(weights: Vec<f32>, rows: usize, cols: usize) -> Result<F32Matrix, EncoderError> {
+        if rows == 0 || cols == 0 {
+            return Err(EncoderError::Shape);
+        }
+        if rows > MAX_DIMENSION || cols > MAX_DIMENSION {
+            return Err(EncoderError::Bound);
+        }
+        if Some(weights.len()) != rows.checked_mul(cols) {
+            return Err(EncoderError::Shape);
+        }
+        if !all_finite(&weights) {
+            return Err(EncoderError::NonfiniteWeight);
+        }
+        Ok(F32Matrix {
+            rows,
+            cols,
+            weights,
+        })
+    }
+
+    /// Output rows.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Input columns.
+    #[must_use]
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// The weights, row-major.
+    #[must_use]
+    pub fn weights(&self) -> &[f32] {
+        &self.weights
+    }
+}
+
+/// One linear layer, in binary32 or in Q8, with an optional bias: the same
+/// graph runs either way.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LinearLayer {
+    /// Exact binary32 weights.
+    F32 {
+        /// The weights.
+        matrix: F32Matrix,
+        /// One bias per output row, if any.
+        bias: Option<Vec<f32>>,
+    },
+    /// Q8 weights with per-row scales.
+    Q8 {
+        /// The weights.
+        matrix: Q8Matrix,
+        /// One bias per output row, if any.
+        bias: Option<Vec<f32>>,
+    },
+}
+
+impl LinearLayer {
+    /// A binary32 layer of `rows` outputs over `cols` inputs.
+    ///
+    /// # Errors
+    ///
+    /// As [`F32Matrix::new`]; `Shape` or `NonfiniteWeight` for the bias.
+    pub fn f32(
+        weights: Vec<f32>,
+        bias: Option<Vec<f32>>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<LinearLayer, EncoderError> {
+        let matrix = F32Matrix::new(weights, rows, cols)?;
+        check_bias(bias.as_deref(), rows)?;
+        Ok(LinearLayer::F32 { matrix, bias })
+    }
+
+    /// Output rows.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        match self {
+            LinearLayer::F32 { matrix, .. } => matrix.rows,
+            LinearLayer::Q8 { matrix, .. } => matrix.rows,
+        }
+    }
+
+    /// Input columns.
+    #[must_use]
+    pub fn cols(&self) -> usize {
+        match self {
+            LinearLayer::F32 { matrix, .. } => matrix.cols,
+            LinearLayer::Q8 { matrix, .. } => matrix.cols,
+        }
+    }
+
+    /// The bias, if any.
+    #[must_use]
+    pub fn bias(&self) -> Option<&[f32]> {
+        match self {
+            LinearLayer::F32 { bias, .. } | LinearLayer::Q8 { bias, .. } => bias.as_deref(),
+        }
+    }
+
+    /// Whether its weights are Q8.
+    #[must_use]
+    pub fn is_q8(&self) -> bool {
+        matches!(self, LinearLayer::Q8 { .. })
+    }
+
+    /// Check the layer is `rows` by `cols` and its bias fits and is finite.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` or `NonfiniteWeight`.
+    pub fn check(&self, rows: usize, cols: usize) -> Result<(), EncoderError> {
+        if self.rows() != rows || self.cols() != cols {
+            return Err(EncoderError::Shape);
+        }
+        check_bias(self.bias(), rows)
+    }
+
+    /// `out = W x [+ b]`, a Q8 layer's sums through [`ScalarQ8`].
+    ///
+    /// # Errors
+    ///
+    /// As [`f32_linear`] or [`q8_linear`].
+    pub fn forward(&self, x: &[f32], out: &mut [f32]) -> Result<(), EncoderError> {
+        self.forward_with_q8(&ScalarQ8, x, out)
+    }
+
+    /// `out = W x [+ b]`, a Q8 layer's sums through `k`
+    /// ([`q8_linear_with`]); a binary32 layer is [`f32_linear`], after
+    /// `k.enter()` (the backend's check covers the binary32 arithmetic's
+    /// environment too).
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `k.enter()`, first; as [`f32_linear`] or
+    /// [`q8_linear_with`].
+    pub fn forward_with_q8<K: Q8Kernels + ?Sized>(
+        &self,
+        k: &K,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), EncoderError> {
+        match self {
+            LinearLayer::F32 { matrix, bias } => {
+                k.enter()?;
+                f32_linear(
+                    &matrix.weights,
+                    bias.as_deref(),
+                    matrix.rows,
+                    matrix.cols,
+                    x,
+                    out,
+                )
+            }
+            LinearLayer::Q8 { matrix, bias } => q8_linear_with(k, matrix, x, bias.as_deref(), out),
+        }
+    }
+
+    /// Batched `out = W X [+ b]` over `seq` contiguous token rows (`xs` is
+    /// `seq * cols`, `out` is `seq * rows`), streaming Q8 weights once via
+    /// [`q8_linear_batch_with`].
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `k.enter()`, first; as [`f32_linear`] or
+    /// [`q8_linear_batch_with`].
+    pub fn forward_batch_with_q8<K: Q8Kernels + ?Sized>(
+        &self,
+        k: &K,
+        xs: &[f32],
+        seq: usize,
+        out: &mut [f32],
+    ) -> Result<(), EncoderError> {
+        match self {
+            LinearLayer::F32 { matrix, bias } => {
+                k.enter()?;
+                let expected_x = seq.checked_mul(matrix.cols).ok_or(EncoderError::Bound)?;
+                let expected_y = seq.checked_mul(matrix.rows).ok_or(EncoderError::Bound)?;
+                if xs.len() != expected_x || out.len() != expected_y {
+                    return Err(EncoderError::Shape);
+                }
+                for (src, dst) in xs
+                    .chunks_exact(matrix.cols)
+                    .zip(out.chunks_exact_mut(matrix.rows))
+                {
+                    f32_linear(
+                        &matrix.weights,
+                        bias.as_deref(),
+                        matrix.rows,
+                        matrix.cols,
+                        src,
+                        dst,
+                    )?;
+                }
+                Ok(())
+            }
+            LinearLayer::Q8 { matrix, bias } => {
+                q8_linear_batch_with(k, matrix, xs, seq, bias.as_deref(), out)
+            }
+        }
+    }
+
+    /// `W x [+ b]`, allocated.
+    ///
+    /// # Errors
+    ///
+    /// As [`LinearLayer::forward`]; `Resource` on allocation failure.
+    pub fn apply(&self, x: &[f32]) -> Result<Vec<f32>, EncoderError> {
+        self.apply_with_q8(&ScalarQ8, x)
+    }
+
+    /// `W x [+ b]`, allocated, a Q8 layer's sums through `k`.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `k.enter()`, first; as
+    /// [`LinearLayer::forward_with_q8`]; `Resource` on allocation failure.
+    pub fn apply_with_q8<K: Q8Kernels + ?Sized>(
+        &self,
+        k: &K,
+        x: &[f32],
+    ) -> Result<Vec<f32>, EncoderError> {
+        k.enter()?;
+        let mut out = zeros_f32(self.rows())?;
+        self.forward_with_q8(k, x, &mut out)?;
+        Ok(out)
+    }
+
+    /// The same layer in Q8 (a Q8 layer is returned as it is).
+    ///
+    /// # Errors
+    ///
+    /// As [`Q8Matrix::quantize_f32`]; `Resource` on allocation failure.
+    pub fn to_q8(&self) -> Result<LinearLayer, EncoderError> {
+        let bias = self.bias().map(copy_of).transpose()?;
+        let matrix = match self {
+            LinearLayer::F32 { matrix, .. } => {
+                Q8Matrix::quantize_f32(&matrix.weights, matrix.rows, matrix.cols)?
+            }
+            LinearLayer::Q8 { matrix, .. } => matrix.try_clone()?,
+        };
+        Ok(LinearLayer::Q8 { matrix, bias })
+    }
+
+    /// A copy in its own format (binary32 stays binary32, Q8 stays Q8),
+    /// every allocation fallible.
+    ///
+    /// # Errors
+    ///
+    /// `Resource` on allocation failure.
+    pub fn try_clone(&self) -> Result<LinearLayer, EncoderError> {
+        let bias = self.bias().map(copy_of).transpose()?;
+        Ok(match self {
+            LinearLayer::F32 { matrix, .. } => LinearLayer::F32 {
+                matrix: F32Matrix {
+                    rows: matrix.rows,
+                    cols: matrix.cols,
+                    weights: copy_of(&matrix.weights)?,
+                },
+                bias,
+            },
+            LinearLayer::Q8 { matrix, .. } => LinearLayer::Q8 {
+                matrix: matrix.try_clone()?,
+                bias,
+            },
+        })
+    }
+}

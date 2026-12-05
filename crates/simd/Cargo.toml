@@ -1,0 +1,36 @@
+[package]
+name = "redeye-simd"
+description = "Redeye's exact Q8 SIMD backends (AVX2, AVX-512, AVX-512 VNNI, NEON), each bit-identical to the scalar reference in redeye-model. Unsafe code lives only in src/arch/."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+# The workspace's lints exactly, but unsafe code denied rather than forbidden,
+# so that src/arch/ alone may allow it. tests/lints.rs fails when this table
+# and the workspace's drift apart in any other way.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+indexing_slicing = "warn"
+integer_division = "warn"
+arithmetic_side_effects = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[dependencies]
+redeye-model = { path = "../model" }

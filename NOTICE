@@ -1,0 +1,70 @@
+Redeye
+Copyright 2026 Thulite Technologies
+
+Licensed under the MIT license (LICENSE-MIT) or the Apache License, Version
+2.0 (LICENSE-APACHE), at your option.
+
+No model weights are included in this repository. The models Redeye runs
+are distributed separately and have their own licences; read them before
+you use the weights.
+
+Distributing Redeye in binary form: ship LICENSE-MIT, LICENSE-APACHE, this
+NOTICE and crates/core/LICENSE-unicode with it. The binary holds code and
+data under each of them.
+
+
+Models (distributed separately, Apache-2.0, each a modified version of its base)
+--------------------------------------------------------------------------------
+
+redeye-e-150m-0.1
+  Fine-tuned from dmis-lab/UltraBERT-150M (Apache-2.0), revision
+  545ac9d9c7aece444f014ada5a1e9818132b4d35.
+
+redeye-e-380m-0.1
+  Fine-tuned from dmis-lab/UltraBERT-380M (Apache-2.0), revision
+  671a38c087233c0cc72c5bfceea6fffa2822f1db.
+
+Changes to both bases: a full fine-tune with new classification heads,
+weight averaging across runs, symmetric Q8 quantization (profile
+q8-i32-sequential-v1) and a span head. Soft labels on synthetic and public
+rows came from Cloudflare's clef-flash (Apache-2.0) as a teacher; no Clef
+weights or code are included.
+
+Training data: Redeye-authored synthetic text; C4 (ODC-By 1.0, Allen
+Institute for AI); glaive-function-calling-v2 and ToolACE (Apache-2.0); the
+SMS Spam Collection (CC BY 4.0, T. A. Almeida and J. M. Gomez Hidalgo, UCI
+Machine Learning Repository #228); EmailIntentDataSet (Apache-2.0, Parakweet
+Labs) and enron_intent_dataset_verified (MIT); llmail-inject-challenge
+(MIT, used for calibration only).
+
+
+Code and data
+-------------
+
+Unicode Character Database (Unicode License v3)
+  The letter and coverage tables in crates/core/src/prepass/unicode.rs are
+  derived from Unicode 16.0.0, and so will be the NFKC and category tables
+  of redeye-text. See crates/core/LICENSE-unicode.
+
+BLAKE3 (CC0-1.0, Apache-2.0, or Apache-2.0 with the LLVM exception)
+  crates/core/src/hash/blake3.rs is an implementation of the published
+  BLAKE3 specification. crates/core/tests/data/blake3-test-vectors-1.8.2.json
+  is the BLAKE3 project's test_vectors/test_vectors.json at tag 1.8.2,
+  unchanged.
+
+SHA-256 (FIPS 180-4)
+  crates/core/src/hash/sha256.rs implements the published standard; its
+  test examples are the standard's own.
+
+OpenAPPA (archestra-ai, MIT)
+  The policy import in crates/core follows OpenAPPA's published contract
+  documentation; no OpenAPPA code is included. Supported: the
+  appa-static-v1 profile and an appa-v2 subset.
+
+Clef (Cloudflare, Apache-2.0)
+  The question shapes (noul, choice, score) follow Clef's schema design; no
+  Clef code is included.
+
+GPT-2 byte-to-unicode mapping (OpenAI, MIT)
+  The byte-level pre-tokenizer of redeye-text uses GPT-2's published
+  byte-to-unicode table.

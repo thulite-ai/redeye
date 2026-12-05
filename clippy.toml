@@ -1,0 +1,2 @@
+# Names that are written as they are in the papers, formats and APIs they come from.
+doc-valid-idents = ["..", "OpenAPPA", "UltraBERT", "ModernBERT", "BLAKE3", "SHA-256", "JSON-RPC"]
