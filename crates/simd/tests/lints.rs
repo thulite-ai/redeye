@@ -76,13 +76,15 @@ fn arch_is_the_only_lint_policy_exception() {
 
 /// What a walk of a workspace found: every `.rs` file, every `Cargo.toml`,
 /// and every Cargo configuration file under a `.cargo` directory; and, from
-/// `cargo metadata`, the crate root of every target Cargo builds.
+/// `cargo metadata`, the crate root of every target Cargo builds and the
+/// count of resolved dependency-graph nodes.
 #[derive(Default)]
 struct Inventory {
     rust: Vec<PathBuf>,
     manifests: Vec<PathBuf>,
     cargo_configs: Vec<PathBuf>,
     targets: Vec<PathBuf>,
+    resolved_nodes: usize,
 }
 
 /// Walks the whole tree under `dir`, passing over only `root/target` and
@@ -264,24 +266,57 @@ fn unsafe_tokens(code: &str) -> usize {
 }
 
 /// Whether `code` pulls in source the walk would not see as a `.rs` file:
-/// an `include!` of any path (`include_str!` and `include_bytes!` are data,
-/// not code), or a `path = ".."` module attribute, plain or in a
-/// `cfg_attr`.
+/// any bare `include` token (catching `include!`, `use core::include as …`,
+/// and macro re-exports; `include_str!` and `include_bytes!` are distinct
+/// identifiers and data, not code), any `path =` assignment outside a
+/// variable binding (`let [mut] path =`) or field assignment (`.path =`),
+/// or any macro-spliced attribute (`#[$…]` / `#![$…]`, including two-level
+/// `macro_rules!` meta forwarding) that could synthesize a `path` attribute.
 fn pulls_in_other_source(code: &str) -> bool {
     let rest = |at: usize, len: usize| {
         code.get(at.saturating_add(len)..)
             .unwrap_or("")
             .trim_start()
     };
-    let include = tokens(code, "include").any(|at| rest(at, "include".len()).starts_with('!'));
-    let path = tokens(code, "path").any(|at| {
+    let has_include = tokens(code, "include").next().is_some();
+    let has_path_attr = tokens(code, "path").any(|at| {
         let after = rest(at, "path".len());
+        if !after.starts_with('=') || after.starts_with("==") {
+            return false;
+        }
         let before = code.get(..at).unwrap_or("").trim_end();
-        after.starts_with('=')
-            && !after.starts_with("==")
-            && (before.ends_with('[') || before.ends_with(',') || before.ends_with('('))
+        if before.ends_with('.') {
+            return false;
+        }
+        let prev_word = before
+            .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        !matches!(prev_word, "let" | "mut")
     });
-    include || path
+    let tight: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let has_macro_attr = tight
+        .match_indices("#[")
+        .chain(tight.match_indices("#!["))
+        .any(|(at, prefix)| {
+            let body = tight.get(at.saturating_add(prefix.len())..).unwrap_or("");
+            let mut depth = 1_usize;
+            for ch in body.chars() {
+                match ch {
+                    '[' => depth = depth.saturating_add(1),
+                    ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return false;
+                        }
+                    }
+                    '$' => return true,
+                    _ => {}
+                }
+            }
+            false
+        });
+    has_include || has_path_attr || has_macro_attr
 }
 
 /// Whether `code` names the `unsafe_code` lint anywhere but in a
@@ -333,6 +368,24 @@ fn the_scanner_sees_code_not_text() {
     )));
     assert!(!loosens_unsafe_code(&code_only(
         "fn loosens_unsafe_code() {}"
+    )));
+    assert!(pulls_in_other_source(&code_only(
+        "use core::include as inc; inc!(\"x.txt\");"
+    )));
+    assert!(pulls_in_other_source(&code_only(
+        "macro_rules! m { ($($t:tt)*) => { #[$($t)*] mod x; }; } m! { path = \"x.txt\" }"
+    )));
+    assert!(pulls_in_other_source(&code_only(
+        "macro_rules! m { ($k:ident, $p:literal) => { #[$k = $p] mod x; }; } m!(path, \"x.txt\");"
+    )));
+    assert!(pulls_in_other_source(&code_only(
+        "macro_rules! n { ($m:meta) => { #[$m] mod x; }; } macro_rules! m { ($k:ident $v:literal) => { n!{$k = $v} }; } m!(path \"x.txt\");"
+    )));
+    assert!(pulls_in_other_source(&code_only(
+        "macro_rules! n { ($m:meta) => { #[cfg_attr(all(), $m)] mod x; }; } macro_rules! m { ($k:ident $v:literal) => { n!{$k = $v} }; } m!(path \"x.txt\");"
+    )));
+    assert!(!pulls_in_other_source(&code_only(
+        "let path = \"x.txt\"; let mut path = 1; s.path = 2; include_bytes!(\"x.bin\");"
     )));
 }
 
@@ -1243,7 +1296,8 @@ fn normal(name: &str) -> String {
 /// manifest this is.
 ///
 /// * No manifest uses `cargo-features` (an unstable feature could pass
-///   flags to rustc) or sets `rustflags` anywhere (a profile's, say).
+///   flags to rustc), `[patch]` or `[replace]` override directives, or sets
+///   `rustflags` anywhere (a profile's, say).
 /// * The root's `workspace.lints.rust` names `unsafe_code` once, however it
 ///   is spelled, and as the plain string `"forbid"`.
 /// * Every package but `simd` has a `lints` table that is exactly
@@ -1260,6 +1314,12 @@ fn manifest_problems(
     keys_and_strings(doc, &mut keys, &mut strings);
     if doc.get("cargo-features").is_some() {
         bad.push("uses cargo-features".to_owned());
+    }
+    if doc.get("patch").is_some() {
+        bad.push("uses [patch]".to_owned());
+    }
+    if doc.get("replace").is_some() {
+        bad.push("uses [replace]".to_owned());
     }
     if keys.iter().any(|k| normal(k).contains("rustflags")) {
         bad.push("sets rustflags".to_owned());
@@ -1325,6 +1385,8 @@ fn config_passes_lint_flags(doc: &toml::Table) -> bool {
                     | "cap_lints"
                     | "include"
                     | "unstable"
+                    | "patch"
+                    | "replace"
             )
     }) || strings
         .iter()
@@ -1332,12 +1394,17 @@ fn config_passes_lint_flags(doc: &toml::Table) -> bool {
         .any(|s| s.contains("unsafe_code") || s.contains("cap_lints"))
 }
 
-/// Cargo's own account of the workspace at `root`: `cargo metadata` for its
-/// packages and their targets, with nothing resolved or fetched.
+/// Cargo's own account of the workspace at `root`: full `cargo metadata`
+/// (without `--no-deps`, so `resolve.nodes` is populated) offline, locked
+/// whenever `Cargo.lock` is present.
 fn cargo_metadata(root: &Path) -> Result<json::Json, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
-    let out = std::process::Command::new(cargo)
-        .args(["metadata", "--offline", "--locked", "--no-deps"])
+    let mut cmd = std::process::Command::new(cargo);
+    cmd.args(["metadata", "--offline"]);
+    if root.join("Cargo.lock").is_file() {
+        cmd.arg("--locked");
+    }
+    let out = cmd
         .args(["--format-version", "1", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .current_dir(root)
@@ -1351,12 +1418,13 @@ fn cargo_metadata(root: &Path) -> Result<json::Json, String> {
     json::parse(&text).map_err(|e| format!("cargo metadata: {e}"))
 }
 
-/// How the packages `cargo metadata` reports break the policy: every
-/// package's manifest is one the walk read; every target's crate root
+/// How the packages and resolved dependency graph `cargo metadata` reports
+/// break the policy: every resolved node and package is a workspace member;
+/// every package's manifest is one the walk read; every target's crate root
 /// (lib, bin, test, bench, example, build script: whatever Cargo resolved)
 /// is, canonically, a `.rs` file the walk read, neither in `arch` nor in
 /// the workspace root (where `mod target;` would reach `target/`); and
-/// every dependency is a path to one of these packages.
+/// every dependency is a path to one of these workspace packages.
 #[allow(
     clippy::too_many_lines,
     reason = "one pass over Cargo's account, each refusal written out"
@@ -1368,6 +1436,9 @@ fn target_problems(
     arch: &Path,
     bad: &mut Vec<String>,
 ) {
+    fn id_of(p: &json::Json) -> Option<&str> {
+        p.get("id").and_then(json::Json::str)
+    }
     let canonical = |p: &Path| std::fs::canonicalize(p).ok();
     let rust: BTreeSet<PathBuf> = found.rust.iter().filter_map(|f| canonical(f)).collect();
     let manifests: BTreeSet<PathBuf> = found
@@ -1383,6 +1454,25 @@ fn target_problems(
         ));
         return;
     };
+    let Some(workspace_members_arr) = meta.get("workspace_members").and_then(json::Json::arr)
+    else {
+        bad.push(format!(
+            "{}: cargo metadata lists no workspace_members",
+            here.display()
+        ));
+        return;
+    };
+    let workspace_members: BTreeSet<&str> = workspace_members_arr
+        .iter()
+        .filter_map(json::Json::str)
+        .collect();
+    if workspace_members.is_empty() {
+        bad.push(format!(
+            "{}: cargo metadata lists no workspace_members",
+            here.display()
+        ));
+        return;
+    }
     let manifest_of = |p: &json::Json| {
         p.get("manifest_path")
             .and_then(json::Json::str)
@@ -1390,6 +1480,7 @@ fn target_problems(
     };
     let members: BTreeSet<PathBuf> = packages
         .iter()
+        .filter(|p| id_of(p).is_some_and(|id| workspace_members.contains(id)))
         .filter_map(manifest_of)
         .filter_map(|m| m.parent().map(Path::to_path_buf))
         .collect();
@@ -1402,6 +1493,14 @@ fn target_problems(
             continue;
         };
         let at = manifest.display();
+        let pkg_name = package.get("name").and_then(json::Json::str).unwrap_or("?");
+        if !id_of(package).is_some_and(|id| workspace_members.contains(id))
+            || !matches!(package.get("source"), Some(json::Json::Null))
+        {
+            bad.push(format!(
+                "{at}: resolved package `{pkg_name}` is not a workspace member"
+            ));
+        }
         if !manifests.contains(&manifest) {
             bad.push(format!(
                 "{at}: a package whose manifest is outside the walked tree"
@@ -1462,6 +1561,59 @@ fn target_problems(
             }
         }
     }
+    let Some(nodes) = meta
+        .get("resolve")
+        .and_then(|r| r.get("nodes"))
+        .and_then(json::Json::arr)
+    else {
+        bad.push(format!(
+            "{}: cargo metadata has no resolve.nodes",
+            here.display()
+        ));
+        return;
+    };
+    let mut resolved_ids = BTreeSet::new();
+    for node in nodes {
+        let Some(id) = node.get("id").and_then(json::Json::str) else {
+            bad.push(format!("{}: a resolved node without an id", here.display()));
+            continue;
+        };
+        resolved_ids.insert(id);
+        if !workspace_members.contains(id) {
+            bad.push(format!(
+                "{}: resolved package `{id}` is outside the workspace",
+                here.display()
+            ));
+        }
+        for dep in node
+            .get("dependencies")
+            .and_then(json::Json::arr)
+            .unwrap_or_default()
+        {
+            let Some(dep_id) = dep.str() else {
+                bad.push(format!(
+                    "{}: resolved node `{id}` has a non-string dependency id",
+                    here.display()
+                ));
+                continue;
+            };
+            if !workspace_members.contains(dep_id) {
+                bad.push(format!(
+                    "{}: resolved node `{id}` depends on external package `{dep_id}`",
+                    here.display()
+                ));
+            }
+        }
+    }
+    for member in &workspace_members {
+        if !resolved_ids.contains(member) {
+            bad.push(format!(
+                "{}: workspace member `{member}` is missing from resolve.nodes",
+                here.display()
+            ));
+        }
+    }
+    found.resolved_nodes = resolved_ids.len();
 }
 
 /// Every way the tree at `root` breaks the lint policy, one line each
@@ -1550,10 +1702,15 @@ fn unsafe_lives_only_in_arch() {
     let simd = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = simd.join("..").join("..");
     assert!(root.join("Cargo.toml").is_file(), "no workspace root");
+    assert!(root.join("Cargo.lock").is_file(), "no workspace lockfile");
     let (found, bad) = violations(&root);
     assert!(bad.is_empty(), "{bad:#?}");
     assert!(found.rust.len() > 40, "found only {}", found.rust.len());
     assert_eq!(found.manifests.len(), 6, "the root and five crates");
+    assert_eq!(
+        found.resolved_nodes, 5,
+        "resolve.nodes covers all five workspace crates and nothing else"
+    );
     for want in [
         "simd/tests/lints.rs",
         "core/src/prepass/traced.rs",
@@ -1782,7 +1939,7 @@ fn every_way_around_the_policy_is_caught() {
     let unreadable = "not TOML this check reads";
     let flags = "passes lint flags to rustc";
     let outside = "fn main() { unsafe {} }\n";
-    let cases: [Case<'_>; 40] = [
+    let cases: [Case<'_>; 51] = [
         // Sources anywhere in the tree.
         (
             "new-file-anywhere",
@@ -1824,6 +1981,51 @@ fn every_way_around_the_policy_is_caught() {
             "include",
             &[("crates/core/src/inc.rs", "core::include!(\"inc.in\");\n")],
             "crates/core/src/inc.rs",
+            "pulls in other source",
+        ),
+        (
+            "include-alias",
+            &[(
+                "crates/core/src/inc.rs",
+                "use core::include as inc;\ninc!(\"inc.in\");\n",
+            )],
+            "crates/core/src/inc.rs",
+            "pulls in other source",
+        ),
+        (
+            "macro-path-attr",
+            &[(
+                "crates/core/src/mac.rs",
+                "macro_rules! m { ($($t:tt)*) => { #[$($t)*] mod x; }; }\nm! { path = \"x.txt\" }\n",
+            )],
+            "crates/core/src/mac.rs",
+            "pulls in other source",
+        ),
+        (
+            "macro-kv-attr",
+            &[(
+                "crates/core/src/mac_kv.rs",
+                "macro_rules! m { ($k:ident, $p:literal) => { #[$k = $p] mod x; }; }\nm!(path, \"x.txt\");\n",
+            )],
+            "crates/core/src/mac_kv.rs",
+            "pulls in other source",
+        ),
+        (
+            "macro-two-level-meta",
+            &[(
+                "crates/simd/src/mac_meta.rs",
+                "macro_rules! n { ($m:meta) => { #[$m] mod x; }; }\nmacro_rules! m { ($k:ident $v:literal) => { n!{$k = $v} }; }\nm!(path \"x.txt\");\n",
+            )],
+            "crates/simd/src/mac_meta.rs",
+            "pulls in other source",
+        ),
+        (
+            "macro-cfg-attr-meta",
+            &[(
+                "crates/simd/src/mac_cfg_meta.rs",
+                "macro_rules! n { ($m:meta) => { #[cfg_attr(all(), $m)] mod x; }; }\nmacro_rules! m { ($k:ident $v:literal) => { n!{$k = $v} }; }\nm!(path \"x.txt\");\n",
+            )],
+            "crates/simd/src/mac_cfg_meta.rs",
             "pulls in other source",
         ),
         (
@@ -2248,6 +2450,110 @@ fn every_way_around_the_policy_is_caught() {
             &[(".cargo/config.toml", "[build\nrustflags = []\n")],
             ".cargo/config.toml",
             unreadable,
+        ),
+        // Dependency override directives (`[patch]` and `[replace]`) and
+        // external nodes in `resolve.nodes`.
+        (
+            "workspace-patch-header",
+            &[
+                (
+                    "Cargo.toml",
+                    concat!(
+                        workspace!(),
+                        "\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\nmissing_docs = \"warn\"\n",
+                        "\n[workspace.lints.clippy]\nall = { level = \"warn\", priority = -1 }\n",
+                        "\n[patch.crates-io]\next = { path = \"../ext\" }\n"
+                    ),
+                ),
+                (
+                    "../ext/Cargo.toml",
+                    "[package]\nname = \"ext\"\nedition = \"2024\"\n\n[lib]\npath = \"lib.rs\"\n",
+                ),
+                ("../ext/lib.rs", "pub fn f() {}\n"),
+            ],
+            "Cargo.toml",
+            "uses [patch]",
+        ),
+        (
+            "crate-patch-dotted",
+            &[
+                (
+                    core,
+                    concat!(
+                        "patch.crates-io.ext = { path = \"../../../ext\" }\n\n",
+                        core_package!(),
+                        "\n[lints]\nworkspace = true\n"
+                    ),
+                ),
+                (
+                    "../ext/Cargo.toml",
+                    "[package]\nname = \"ext\"\nedition = \"2024\"\n\n[lib]\npath = \"lib.rs\"\n",
+                ),
+                ("../ext/lib.rs", "pub fn f() {}\n"),
+            ],
+            core,
+            "uses [patch]",
+        ),
+        (
+            "workspace-patch-escaped-key",
+            &[(
+                "Cargo.toml",
+                concat!(
+                    workspace!(),
+                    "\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\nmissing_docs = \"warn\"\n",
+                    "\n[workspace.lints.clippy]\nall = { level = \"warn\", priority = -1 }\n",
+                    "\n[\"p\x5cu0061tch\".crates-io]\next = { path = \"../ext\" }\n"
+                ),
+            )],
+            "Cargo.toml",
+            "uses [patch]",
+        ),
+        (
+            "workspace-replace-header",
+            &[(
+                "Cargo.toml",
+                concat!(
+                    workspace!(),
+                    "\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\nmissing_docs = \"warn\"\n",
+                    "\n[workspace.lints.clippy]\nall = { level = \"warn\", priority = -1 }\n",
+                    "\n[replace]\n\"ext:0.1.0\" = { path = \"../ext\" }\n"
+                ),
+            )],
+            "Cargo.toml",
+            "uses [replace]",
+        ),
+        (
+            "crate-replace-inline",
+            &[(
+                core,
+                concat!(
+                    "replace = { \"ext:0.1.0\" = { path = \"../../../ext\" } }\n\n",
+                    core_package!(),
+                    "\n[lints]\nworkspace = true\n"
+                ),
+            )],
+            core,
+            "uses [replace]",
+        ),
+        (
+            "resolved-node-outside-the-workspace",
+            &[
+                (
+                    core,
+                    concat!(
+                        core_package!(),
+                        "\n[lints]\nworkspace = true\n",
+                        "\n[dependencies]\next = { path = \"../../../ext\" }\n"
+                    ),
+                ),
+                (
+                    "../ext/Cargo.toml",
+                    "[package]\nname = \"ext\"\nedition = \"2024\"\n\n[lib]\npath = \"lib.rs\"\n",
+                ),
+                ("../ext/lib.rs", "pub fn f() {}\n"),
+            ],
+            "Cargo.toml",
+            "is outside the workspace",
         ),
     ];
     let mut missed = Vec::new();
