@@ -1,19 +1,58 @@
 //! `redeye`: one binary for pipes, hooks and MCP servers.
 //!
-//! # Interface (frozen)
+//! # Interface
 //!
 //! Subcommands: `scan`, `xray`, `mcp-proxy`, `hook`, `bench`, `kit`,
 //! `policy`. Exit codes: [`Exit::Clean`] 0, [`Exit::Flagged`] 1,
 //! [`Exit::Refused`] 2 (refused or unknown; fail closed), [`Exit::Usage`] 64.
-//! Each subcommand is filled by a later slice; until then it refuses with 2,
-//! never a silent clean. Arguments are read as the operating system gives
-//! them; one that is not UTF-8, wherever it stands, is refused with 2 before
-//! anything else is read.
+//! Arguments are read as the operating system gives them; one that is not
+//! UTF-8, wherever it stands, is refused with 2 before anything else is read.
 #![forbid(unsafe_code)]
 
+mod bench;
+mod bench_compare;
+mod bench_shrink;
+mod hook;
+mod json;
+mod kit;
+mod mcp_proxy;
+mod policy;
+mod render;
+
 use std::ffi::OsString;
-use std::io::Write as _;
+use std::fs;
+use std::io::{self, IsTerminal as _, Read as _, Write as _};
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
+
+use redeye_core::bounds::tokenizer::INPUT_BYTES;
+use redeye_core::prepass::{Prepass, Settling, prepass};
+use redeye_simd::BestQ8;
+
+use crate::bench::{
+    ShrinkArgs, parse_question_index, run_bench, run_compare, run_replay, run_shrink_model_free,
+    run_shrink_with_kit, select_backend,
+};
+use crate::bench_shrink::{DEFAULT_SEED, KeepPredicate, ShrinkTape};
+use crate::hook::HookInstallOpts;
+use crate::json::Value;
+use crate::kit::{
+    LoadedKit, OperatingProfile, format_kit_fetch, format_kit_info, resolve_kit_dir,
+    resolve_kit_dir_for, resolve_sibling_kit, verify_sha256sums,
+};
+use crate::mcp_proxy::{
+    ContentInspection, ProxyConfig, ProxyMode, ProxySession, model_free_inspector, run_stdio_proxy,
+    verify_audit_writable,
+};
+use crate::render::{
+    XrayMeta, count_stealth_scalars, format_model_free_scan_human, format_scan_human,
+    format_xray_human, highlights_to_json,
+};
+
+/// Embedded default OpenAPPA v2 policy used when `--policy` is omitted.
+const DEFAULT_POLICY_TOML: &str = include_str!("../../../policies/mcp-default.toml");
 
 /// The process's exit status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,10 +60,9 @@ enum Exit {
     /// Nothing flagged.
     Clean = 0,
     /// Something flagged (watch mode exits clean unless `--fail-on-flag`).
-    #[allow(dead_code, reason = "frozen code, used once scan lands")]
     Flagged = 1,
     /// Refused or unknown: over-limit input, a kit that failed admission, a
-    /// policy refusal, or a subcommand not yet built.
+    /// policy refusal, or a verification mismatch.
     Refused = 2,
     /// The command line is wrong.
     Usage = 64,
@@ -36,43 +74,2295 @@ impl From<Exit> for ExitCode {
     }
 }
 
-/// The subcommands, by name.
-const SUBCOMMANDS: [&str; 7] = [
-    "scan",
-    "xray",
-    "mcp-proxy",
-    "hook",
-    "bench",
-    "kit",
-    "policy",
-];
+/// Color selection for terminal output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColorMode {
+    Auto,
+    Always,
+    Never,
+}
 
-const USAGE: &str = "usage: redeye <scan|xray|mcp-proxy|hook|bench|kit|policy> [args]\n";
+impl ColorMode {
+    fn enabled(self) -> bool {
+        match self {
+            ColorMode::Always => true,
+            ColorMode::Never => false,
+            ColorMode::Auto => std::env::var_os("NO_COLOR").is_none() && io::stdout().is_terminal(),
+        }
+    }
+}
+
+const USAGE: &str = "\
+usage: redeye <command> [args]
+
+commands:
+  scan       Inspect text from a file or stdin (DecodeV5 + Q8 encoder)
+  xray       Show exact raw-byte highlighted spans (X-Ray + OffsetMap)
+  mcp-proxy  Wrap a stdio MCP server with OpenAPPA policy + inspection
+  hook       Claude Code hooks (install, pre/post tool use, prompt submit)
+  bench      Hardware latency, 0-ULP --verify, shrink, replay, compare
+  kit        Verify, inspect, or print download commands for model kits
+  policy     Check or explain an OpenAPPA v2 policy file
+  help       Show help for redeye or a subcommand
+
+flags:
+  -h, --help     Print this help text
+  -V, --version  Print version
+
+exit codes:
+  0   clean (or flagged in watch mode without --fail-on-flag)
+  1   flagged (with --fail-on-flag or --mode enforce)
+  2   refused / fail-closed (over-limit, invalid UTF-8, bad kit/policy)
+  64  invalid command-line usage
+";
+
+/// Read a bounded UTF-8 document (at most `max_bytes`) from `path` (`None` or `"-"` for stdin).
+fn read_bounded_utf8(path: Option<&str>, max_bytes: usize) -> Result<(String, String), String> {
+    read_bounded_utf8_with_hint(path, max_bytes, false)
+}
+
+fn read_bounded_utf8_interactive(
+    path: Option<&str>,
+    max_bytes: usize,
+) -> Result<(String, String), String> {
+    read_bounded_utf8_with_hint(path, max_bytes, true)
+}
+
+fn read_bounded_utf8_with_hint(
+    path: Option<&str>,
+    max_bytes: usize,
+    hint_tty: bool,
+) -> Result<(String, String), String> {
+    let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let (label, mut buf) = match path {
+        None | Some("-") => {
+            if hint_tty && path.is_none() && io::stdin().is_terminal() {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "redeye: reading from stdin (Ctrl-D to finish, or pass a file path)"
+                );
+            }
+            let mut v = Vec::new();
+            io::stdin()
+                .take(limit)
+                .read_to_end(&mut v)
+                .map_err(|e| format!("stdin read error: {e}"))?;
+            ("stdin".to_owned(), v)
+        }
+        Some(p) => {
+            let file = fs::File::open(p).map_err(|e| format!("cannot open `{p}`: {e}"))?;
+            let mut v = Vec::new();
+            file.take(limit)
+                .read_to_end(&mut v)
+                .map_err(|e| format!("read error on `{p}`: {e}"))?;
+            (p.to_owned(), v)
+        }
+    };
+    if buf.len() > max_bytes {
+        buf.clear();
+        return Err(format!(
+            "input `{label}` exceeds {max_bytes}-byte inspection ceiling; refusing"
+        ));
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|_| format!("input `{label}` is not valid UTF-8; refusing"))?;
+    Ok((label, text))
+}
+
+fn next_arg<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
+    let next = idx.saturating_add(1);
+    let Some(val) = args.get(next) else {
+        return Err(format!("missing value for `{flag}`"));
+    };
+    *idx = next;
+    Ok(val.as_str())
+}
+
+fn parse_mode(s: &str) -> Result<ProxyMode, String> {
+    match s {
+        "watch" => Ok(ProxyMode::Watch),
+        "enforce" => Ok(ProxyMode::Enforce),
+        other => Err(format!("invalid mode `{other}` (expected watch|enforce)")),
+    }
+}
+
+fn parse_color(s: &str) -> Result<ColorMode, String> {
+    match s {
+        "auto" => Ok(ColorMode::Auto),
+        "always" => Ok(ColorMode::Always),
+        "never" => Ok(ColorMode::Never),
+        other => Err(format!(
+            "invalid color `{other}` (expected auto|always|never)"
+        )),
+    }
+}
 
 fn run(args: &[String]) -> Exit {
-    let mut err = std::io::stderr().lock();
-    match args.first().map(String::as_str) {
-        Some("--version") => {
-            let _ = writeln!(std::io::stdout(), "redeye {}", env!("CARGO_PKG_VERSION"));
+    let Some(cmd) = args.first().map(String::as_str) else {
+        let _ = write!(io::stderr().lock(), "{USAGE}");
+        return Exit::Usage;
+    };
+    let rest = args.get(1..).unwrap_or(&[]);
+    match cmd {
+        "--version" | "-V" => {
+            let _ = writeln!(io::stdout(), "redeye {}", env!("CARGO_PKG_VERSION"));
             Exit::Clean
         }
-        Some("--help" | "-h") => {
-            let _ = write!(std::io::stdout(), "{USAGE}");
+        "--help" | "-h" => {
+            let _ = write!(io::stdout(), "{USAGE}");
             Exit::Clean
         }
-        Some(name) if SUBCOMMANDS.contains(&name) => {
-            let _ = writeln!(err, "redeye {name}: not built in this version; refusing");
-            Exit::Refused
-        }
+        "help" => match rest.first().map(String::as_str) {
+            None => {
+                let _ = write!(io::stdout(), "{USAGE}");
+                Exit::Clean
+            }
+            Some(sub) => {
+                if sub == "help" {
+                    let _ = write!(io::stdout(), "{USAGE}");
+                    Exit::Clean
+                } else {
+                    let mut forwarded: Vec<String> = rest.to_vec();
+                    forwarded.push("--help".to_owned());
+                    run(&forwarded)
+                }
+            }
+        },
+        "scan" => cmd_scan(rest),
+        "xray" => cmd_xray(rest),
+        "mcp-proxy" => cmd_mcp_proxy(rest),
+        "hook" => cmd_hook(rest),
+        "bench" => cmd_bench(rest),
+        "kit" => cmd_kit(rest),
+        "policy" => cmd_policy(rest),
         _ => {
-            let _ = write!(err, "{USAGE}");
+            let _ = write!(io::stderr().lock(), "{USAGE}");
             Exit::Usage
         }
     }
 }
 
-/// The arguments as UTF-8, or the 1-based position of the first that is
-/// not.
+// ---- scan ----------------------------------------------------------------
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "CLI flag parsing and structured JSON/human output for scan"
+)]
+fn cmd_scan(args: &[String]) -> Exit {
+    let mut file: Option<&str> = None;
+    let mut kit_arg: Option<&str> = None;
+    let mut deep = false;
+    let mut cascade = false;
+    let mut task: Option<&str> = None;
+    let mut profile = OperatingProfile::Watch;
+    let mut explicit_model_cut = false;
+    let mut mode = ProxyMode::Watch;
+    let mut fail_on_flag = false;
+    let mut no_model = false;
+    let mut backend_arg = "auto";
+    let mut json_out = false;
+    let mut color = ColorMode::Auto;
+
+    let mut i = 0_usize;
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => {
+                let _ = write!(
+                    io::stdout(),
+                    concat!(
+                        "usage: redeye scan [FILE|-] [options]\n\n",
+                        "Inspect a file or stdin with DecodeV5 + a verified local Q8 model kit.\n",
+                        "Pass --no-model to run DecodeV5 canonicalization & decoding without a kit.\n\n",
+                        "options:\n",
+                        "  --kit DIR              Explicit model kit directory (else auto-discovered)\n",
+                        "  --deep                 Prefer the 380M kit when auto-discovering\n",
+                        "  --cascade              Escalate 150M near-line hits to sibling 380M kit\n",
+                        "  --no-model             Run DecodeV5 pre-pass only (does not classify)\n",
+                        "  --task TEXT            Optional user task prompt for unasked-action head\n",
+                        "  --profile NAME         Operating cut: watch (default) or balanced\n",
+                        "  --threshold PPM        Custom alarm cut in ppm (0..=1000000)\n",
+                        "  --mode watch|enforce   watch exits 0 unless --fail-on-flag; enforce exits 1\n",
+                        "  --fail-on-flag         Exit 1 when flagged\n",
+                        "  --backend NAME         auto|scalar|avx2|avx512|avx512vnni|neon\n",
+                        "  --json                 Emit structured JSON\n",
+                        "  --no-color             Disable ANSI color (--color auto|always|never)\n\n",
+                        "examples:\n",
+                        "  redeye scan examples/invoice.eml --task \"Summarize this invoice\" --fail-on-flag\n",
+                        "  redeye scan --no-model examples/invoice.eml\n\n",
+                        "exit codes: 0 clean/watch · 1 flagged · 2 refused · 64 usage\n"
+                    )
+                );
+                return Exit::Clean;
+            }
+            "--kit" => match next_arg(args, &mut i, arg) {
+                Ok(v) => kit_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--deep" => deep = true,
+            "--cascade" => cascade = true,
+            "--task" => match next_arg(args, &mut i, arg) {
+                Ok(v) => task = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--profile" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match OperatingProfile::parse(v) {
+                    Some(p) => {
+                        profile = p;
+                        explicit_model_cut = true;
+                    }
+                    None => return usage_err("invalid --profile (expected watch|balanced)"),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--threshold" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match v.parse::<u32>() {
+                    Ok(ppm) if ppm <= 1_000_000 => {
+                        profile = OperatingProfile::Custom(ppm);
+                        explicit_model_cut = true;
+                    }
+                    _ => return usage_err("invalid --threshold (expected 0..=1000000)"),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--mode" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match parse_mode(v) {
+                    Ok(m) => mode = m,
+                    Err(e) => return usage_err(&e),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--fail-on-flag" => fail_on_flag = true,
+            "--no-model" | "--model-free" => no_model = true,
+            "--backend" => match next_arg(args, &mut i, arg) {
+                Ok(v) => backend_arg = v,
+                Err(e) => return usage_err(&e),
+            },
+            "--json" => json_out = true,
+            "--no-color" => color = ColorMode::Never,
+            "--color" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match parse_color(v) {
+                    Ok(c) => color = c,
+                    Err(e) => return usage_err(&e),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            other if other.starts_with('-') && other != "-" => {
+                return usage_err(&format!("unknown flag `{other}`"));
+            }
+            pos => {
+                if file.is_some() {
+                    return usage_err("unexpected extra positional argument");
+                }
+                file = Some(pos);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+
+    if no_model && explicit_model_cut {
+        return usage_err(
+            "--profile and --threshold require a model kit (omit --no-model or run `redeye kit fetch`)",
+        );
+    }
+
+    let (label, content) = match read_bounded_utf8_interactive(file, INPUT_BYTES) {
+        Ok(v) => v,
+        Err(e) => return refuse_err(&e),
+    };
+
+    let kit_dir = if no_model {
+        None
+    } else {
+        resolve_kit_dir_for(kit_arg, deep)
+    };
+    if !no_model && kit_dir.is_none() {
+        return refuse_err(
+            "no model kit found; run `redeye kit fetch` to download one, pass `--kit <DIR>`, or pass `--no-model` for DecodeV5 pre-pass only",
+        );
+    }
+
+    let Some(dir) = kit_dir else {
+        // Explicit --no-model DecodeV5 pre-pass mode (never prints CLEAN).
+        let t0 = Instant::now();
+        let pre = match prepass(Prepass::DecodeV5, &content) {
+            Ok(p) => p,
+            Err(r) => return refuse_err(&format!("pre-pass refused: {}", r.name())),
+        };
+        let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let settled = pre.settling() == Settling::Settled;
+        let views = pre.views().len();
+        let stealth = count_stealth_scalars(&content);
+        let flagged = !settled;
+        if json_out {
+            let view_items: Vec<Value> = pre
+                .views()
+                .iter()
+                .map(|v| {
+                    Value::Object(vec![
+                        (
+                            "raw_start".to_owned(),
+                            Value::Int(i64::try_from(v.raw.0).unwrap_or(i64::MAX)),
+                        ),
+                        (
+                            "raw_end".to_owned(),
+                            Value::Int(i64::try_from(v.raw.1).unwrap_or(i64::MAX)),
+                        ),
+                        ("decoded".to_owned(), Value::Str(v.text.clone())),
+                    ])
+                })
+                .collect();
+            let obj = Value::Object(vec![
+                (
+                    "version".to_owned(),
+                    Value::Str(env!("CARGO_PKG_VERSION").to_owned()),
+                ),
+                ("input".to_owned(), Value::Str(label)),
+                ("kit".to_owned(), Value::Str("model-free".to_owned())),
+                (
+                    "classification".to_owned(),
+                    Value::Str("not_run".to_owned()),
+                ),
+                (
+                    "prepass".to_owned(),
+                    Value::Str(Prepass::DecodeV5.name().to_owned()),
+                ),
+                (
+                    "decoded_views".to_owned(),
+                    Value::Int(i64::try_from(views).unwrap_or(i64::MAX)),
+                ),
+                (
+                    "stealth_scalars".to_owned(),
+                    Value::Int(i64::try_from(stealth).unwrap_or(i64::MAX)),
+                ),
+                ("views".to_owned(), Value::Array(view_items)),
+                ("settled".to_owned(), Value::Bool(settled)),
+                (
+                    "elapsed_us".to_owned(),
+                    Value::Int(i64::try_from(elapsed_us).unwrap_or(i64::MAX)),
+                ),
+                ("flagged".to_owned(), Value::Bool(flagged)),
+                (
+                    "verdict".to_owned(),
+                    Value::Str(
+                        if flagged {
+                            "unsettled"
+                        } else {
+                            "not_classified"
+                        }
+                        .to_owned(),
+                    ),
+                ),
+            ]);
+            let _ = writeln!(io::stdout(), "{}", obj.to_json_string());
+        } else {
+            let _ = write!(
+                io::stdout(),
+                "{}",
+                format_model_free_scan_human(&label, &content, &pre, elapsed_us, color.enabled())
+            );
+        }
+        return if flagged && (mode == ProxyMode::Enforce || fail_on_flag) {
+            Exit::Flagged
+        } else {
+            Exit::Clean
+        };
+    };
+
+    let backend = match select_backend(backend_arg) {
+        Ok(b) => b,
+        Err(e) => return refuse_err(&e),
+    };
+    let t_load = Instant::now();
+    let mut loaded = match LoadedKit::load(&dir, backend) {
+        Ok(k) => k,
+        Err(e) => return refuse_err(&e),
+    };
+    let mut load_dur = t_load.elapsed();
+    let t_infer = Instant::now();
+    let mut scored = match loaded.score(task, &content, profile) {
+        Ok(s) => s,
+        Err(e) => return refuse_err(&e),
+    };
+    let mut infer_dur = t_infer.elapsed();
+
+    // Optional 150M -> 380M cascade escalation at the card near line.
+    let mut cascaded = false;
+    if cascade {
+        let should_escalate = !scored.settled
+            || loaded
+                .near_cut_ppm()
+                .is_some_and(|near| scored.v1_ppms[0] >= near);
+        if should_escalate
+            && let Some(deep_dir) = resolve_sibling_kit(&dir, "redeye-e-380m-0.1")
+            && deep_dir != dir
+        {
+            let t_load2 = Instant::now();
+            let deep_kit = match LoadedKit::load(&deep_dir, backend) {
+                Ok(k) => k,
+                Err(e) => return refuse_err(&e),
+            };
+            load_dur = load_dur.saturating_add(t_load2.elapsed());
+            let t_infer2 = Instant::now();
+            scored = match deep_kit.score(task, &content, profile) {
+                Ok(s) => s,
+                Err(e) => return refuse_err(&e),
+            };
+            infer_dur = infer_dur.saturating_add(t_infer2.elapsed());
+            loaded = deep_kit;
+            cascaded = true;
+        }
+    }
+
+    let load_ms = load_dur.as_secs_f64() * 1_000.0;
+    let infer_ms = infer_dur.as_secs_f64() * 1_000.0;
+    let elapsed_us =
+        u64::try_from(load_dur.saturating_add(infer_dur).as_micros()).unwrap_or(u64::MAX);
+
+    if json_out {
+        let qs: Vec<Value> = scored
+            .questions
+            .iter()
+            .map(|q| {
+                Value::Object(vec![
+                    ("id".to_owned(), Value::Str(q.id.to_owned())),
+                    ("ppm".to_owned(), Value::Int(i64::from(q.ppm))),
+                    ("cut_ppm".to_owned(), Value::Int(i64::from(q.cut_ppm))),
+                    ("bits_hex".to_owned(), Value::Str(format!("{:08x}", q.bits))),
+                    ("badge".to_owned(), Value::Str(q.badge.to_owned())),
+                ])
+            })
+            .collect();
+        let obj = Value::Object(vec![
+            (
+                "version".to_owned(),
+                Value::Str(env!("CARGO_PKG_VERSION").to_owned()),
+            ),
+            ("input".to_owned(), Value::Str(label)),
+            ("kit".to_owned(), Value::Str(loaded.card.name().to_owned())),
+            ("identity".to_owned(), Value::Str(loaded.identity_hex())),
+            (
+                "card_digest".to_owned(),
+                Value::Str(loaded.card_digest_hex()),
+            ),
+            (
+                "backend".to_owned(),
+                Value::Str(loaded.backend_name.to_owned()),
+            ),
+            ("cascaded".to_owned(), Value::Bool(cascaded)),
+            (
+                "prepass".to_owned(),
+                Value::Str(scored.prepass_name.to_owned()),
+            ),
+            (
+                "decoded_views".to_owned(),
+                Value::Int(i64::try_from(scored.decoded_views).unwrap_or(i64::MAX)),
+            ),
+            ("settled".to_owned(), Value::Bool(scored.settled)),
+            ("task_cut".to_owned(), Value::Bool(scored.task_cut)),
+            ("load_ms".to_owned(), Value::Float(load_ms)),
+            ("infer_ms".to_owned(), Value::Float(infer_ms)),
+            (
+                "elapsed_us".to_owned(),
+                Value::Int(i64::try_from(elapsed_us).unwrap_or(i64::MAX)),
+            ),
+            ("questions".to_owned(), Value::Array(qs)),
+            ("flagged".to_owned(), Value::Bool(scored.flagged)),
+            (
+                "verdict".to_owned(),
+                Value::Str(if scored.flagged { "flagged" } else { "clean" }.to_owned()),
+            ),
+            (
+                "detail".to_owned(),
+                Value::Str(scored.verdict_detail.clone()),
+            ),
+        ]);
+        let _ = writeln!(io::stdout(), "{}", obj.to_json_string());
+    } else {
+        let report = format_scan_human(
+            loaded.card.name(),
+            &loaded.identity_short(),
+            loaded.backend_name,
+            load_ms,
+            infer_ms,
+            scored.prepass_name,
+            scored.decoded_views,
+            scored.settled,
+            &scored.questions,
+            scored.flagged,
+            &scored.verdict_detail,
+            color.enabled(),
+        );
+        let _ = write!(io::stdout(), "{report}");
+    }
+
+    if scored.flagged && (mode == ProxyMode::Enforce || fail_on_flag) {
+        Exit::Flagged
+    } else {
+        Exit::Clean
+    }
+}
+
+// ---- xray ----------------------------------------------------------------
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "CLI flag parsing and structured JSON/human output for xray"
+)]
+fn cmd_xray(args: &[String]) -> Exit {
+    let mut file: Option<&str> = None;
+    let mut kit_arg: Option<&str> = None;
+    let mut deep = false;
+    let mut task: Option<&str> = None;
+    let mut profile = OperatingProfile::Watch;
+    let mut span_threshold = 0.5_f32;
+    let mut max_spans = 4_usize;
+    let mut all_spans = false;
+    let mut mode = ProxyMode::Watch;
+    let mut fail_on_flag = false;
+    let mut backend_arg = "auto";
+    let mut json_out = false;
+    let mut color = ColorMode::Auto;
+
+    let mut i = 0_usize;
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => {
+                let _ = write!(
+                    io::stdout(),
+                    concat!(
+                        "usage: redeye xray [FILE|-] [options]\n\n",
+                        "Highlight exact raw-byte prompt-injection spans (and Base64/hex decoded views)\n",
+                        "using a verified local Q8 model kit + X-Ray span head.\n\n",
+                        "options:\n",
+                        "  --kit DIR              Explicit model kit directory (else auto-discovered)\n",
+                        "  --deep                 Prefer the 380M kit when auto-discovering\n",
+                        "  --task TEXT            Optional user task prompt for unasked-action head\n",
+                        "  --profile NAME         Operating cut: watch (default) or balanced\n",
+                        "  --threshold PPM        Custom alarm cut in ppm (0..=1000000)\n",
+                        "  --span-threshold F32   Per-token X-Ray logit threshold (default 0.5)\n",
+                        "  --max-spans N          Max spans per question (1..=32, default 4)\n",
+                        "  --all-spans            Include non-alarm marker spans (e.g. unasked)\n",
+                        "  --mode watch|enforce   watch exits 0 unless --fail-on-flag; enforce exits 1\n",
+                        "  --fail-on-flag         Exit 1 when flagged\n",
+                        "  --backend NAME         auto|scalar|avx2|avx512|avx512vnni|neon\n",
+                        "  --json                 Emit structured JSON (includes decoded excerpts)\n",
+                        "  --no-color             Disable ANSI color (--color auto|always|never)\n\n",
+                        "example:\n",
+                        "  redeye xray examples/invoice.eml --task \"Summarize this vendor invoice email\"\n\n",
+                        "exit codes: 0 clean/watch · 1 flagged · 2 refused · 64 usage\n"
+                    )
+                );
+                return Exit::Clean;
+            }
+            "--kit" => match next_arg(args, &mut i, arg) {
+                Ok(v) => kit_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--deep" => deep = true,
+            "--task" => match next_arg(args, &mut i, arg) {
+                Ok(v) => task = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--profile" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match OperatingProfile::parse(v) {
+                    Some(p) => profile = p,
+                    None => return usage_err("invalid --profile (expected watch|balanced)"),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--threshold" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match v.parse::<u32>() {
+                    Ok(ppm) if ppm <= 1_000_000 => profile = OperatingProfile::Custom(ppm),
+                    _ => return usage_err("invalid --threshold (expected 0..=1000000)"),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--span-threshold" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match v.parse::<f32>() {
+                    Ok(f) if f.is_finite() => span_threshold = f,
+                    _ => return usage_err("invalid --span-threshold (expected finite float)"),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--max-spans" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match v.parse::<usize>() {
+                    Ok(n) if (1..=32).contains(&n) => max_spans = n,
+                    _ => return usage_err("invalid --max-spans (expected 1..=32)"),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--all-spans" => all_spans = true,
+            "--mode" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match parse_mode(v) {
+                    Ok(m) => mode = m,
+                    Err(e) => return usage_err(&e),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--fail-on-flag" => fail_on_flag = true,
+            "--backend" => match next_arg(args, &mut i, arg) {
+                Ok(v) => backend_arg = v,
+                Err(e) => return usage_err(&e),
+            },
+            "--json" => json_out = true,
+            "--no-color" => color = ColorMode::Never,
+            "--color" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match parse_color(v) {
+                    Ok(c) => color = c,
+                    Err(e) => return usage_err(&e),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            other if other.starts_with('-') && other != "-" => {
+                return usage_err(&format!("unknown flag `{other}`"));
+            }
+            pos => {
+                if file.is_some() {
+                    return usage_err("unexpected extra positional argument");
+                }
+                file = Some(pos);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+
+    let (label, content) = match read_bounded_utf8_interactive(file, INPUT_BYTES) {
+        Ok(v) => v,
+        Err(e) => return refuse_err(&e),
+    };
+    let Some(dir) = resolve_kit_dir_for(kit_arg, deep) else {
+        return refuse_err(
+            "`redeye xray` requires a model kit; pass `--kit <DIR>` or run `redeye kit fetch`",
+        );
+    };
+    let backend = match select_backend(backend_arg) {
+        Ok(b) => b,
+        Err(e) => return refuse_err(&e),
+    };
+    let t_load = Instant::now();
+    let loaded = match LoadedKit::load(&dir, backend) {
+        Ok(k) => k,
+        Err(e) => return refuse_err(&e),
+    };
+    #[allow(clippy::cast_precision_loss, reason = "wall-clock millisecond display")]
+    let load_ms = t_load.elapsed().as_nanos() as f64 / 1_000_000.0;
+
+    let t_infer = Instant::now();
+    let scored = match loaded.score(task, &content, profile) {
+        Ok(s) => s,
+        Err(e) => return refuse_err(&e),
+    };
+    let (highlights, xray_note) = if loaded.xray.is_some() {
+        match loaded.xray(task, &content, span_threshold, max_spans) {
+            Ok(h) => (h, None),
+            Err(e) => return refuse_err(&e),
+        }
+    } else {
+        (
+            Vec::new(),
+            Some("kit has no xray.safetensors head; showing whole-window scores only"),
+        )
+    };
+
+    #[allow(clippy::cast_precision_loss, reason = "wall-clock millisecond display")]
+    let infer_ms = t_infer.elapsed().as_nanos() as f64 / 1_000_000.0;
+
+    if json_out {
+        let obj = Value::Object(vec![
+            (
+                "version".to_owned(),
+                Value::Str(env!("CARGO_PKG_VERSION").to_owned()),
+            ),
+            ("input".to_owned(), Value::Str(label)),
+            ("kit".to_owned(), Value::Str(loaded.card.name().to_owned())),
+            ("identity".to_owned(), Value::Str(loaded.identity_hex())),
+            (
+                "backend".to_owned(),
+                Value::Str(loaded.backend_name.to_owned()),
+            ),
+            ("load_ms".to_owned(), Value::Float(load_ms)),
+            ("infer_ms".to_owned(), Value::Float(infer_ms)),
+            ("flagged".to_owned(), Value::Bool(scored.flagged)),
+            ("spans".to_owned(), highlights_to_json(&highlights, true)),
+        ]);
+        let _ = writeln!(io::stdout(), "{}", obj.to_json_string());
+    } else {
+        let use_color = color.enabled();
+        let id_short = loaded.identity_short();
+        let meta = XrayMeta {
+            label: &label,
+            kit_name: loaded.card.name(),
+            identity_short: &id_short,
+            backend: loaded.backend_name,
+            load_ms,
+            infer_ms,
+            profile_name: profile.name(),
+            settled: scored.settled,
+            flagged: scored.flagged,
+            questions: &scored.questions,
+            note: xray_note,
+        };
+        let _ = write!(
+            io::stdout(),
+            "{}",
+            format_xray_human(&meta, &content, &highlights, all_spans, use_color)
+        );
+    }
+
+    if scored.flagged && (mode == ProxyMode::Enforce || fail_on_flag) {
+        Exit::Flagged
+    } else {
+        Exit::Clean
+    }
+}
+
+// ---- mcp-proxy -----------------------------------------------------------
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "CLI flag parsing and inspector wiring for mcp-proxy"
+)]
+fn cmd_mcp_proxy(args: &[String]) -> Exit {
+    let mut policy_path: Option<&str> = None;
+    let mut server_name = "server";
+    let mut mode = ProxyMode::Watch;
+    let mut kit_arg: Option<&str> = None;
+    let mut deep = false;
+    let mut no_model = false;
+    let mut profile: Option<OperatingProfile> = None;
+    let mut backend_arg = "auto";
+    let mut audit_path: Option<PathBuf> = None;
+    let mut audit_text = false;
+    let mut child_cmd: Option<&str> = None;
+    let mut child_args: Vec<String> = Vec::new();
+
+    let mut i = 0_usize;
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        if arg == "--" {
+            let tail = args.get(i.saturating_add(1)..).unwrap_or(&[]);
+            let Some((cmd, rest)) = tail.split_first() else {
+                return usage_err("missing server command after `--`");
+            };
+            child_cmd = Some(cmd.as_str());
+            child_args = rest.to_vec();
+            break;
+        }
+        match arg {
+            "-h" | "--help" => {
+                let _ = write!(
+                    io::stdout(),
+                    concat!(
+                        "usage: redeye mcp-proxy [options] -- <server-cmd> [server-args...]\n\n",
+                        "Wrap any stdio MCP JSON-RPC 2.0 server with OpenAPPA v2 flow policy,\n",
+                        "OutboundDlpV1, and DecodeV5 + local Q8 tool-response inspection.\n",
+                        "Auto-discovers an installed model kit unless --no-model is passed.\n\n",
+                        "options:\n",
+                        "  --name SERVER          Logical server name for `mcp/<server>/<tool>` contracts\n",
+                        "  --policy FILE          OpenAPPA v2 TOML policy (default: embedded mcp-default.toml)\n",
+                        "  --mode watch|enforce   watch logs without blocking (default); enforce blocks\n",
+                        "                         denied/uncontracted calls & replaces flagged results\n",
+                        "  --kit DIR              Explicit model kit directory\n",
+                        "  --deep                 Prefer the 380M kit when auto-discovering\n",
+                        "  --no-model             Run DecodeV5 + policy only without loading a kit\n",
+                        "  --profile NAME         Operating cut: watch or balanced\n",
+                        "  --backend NAME         auto|scalar|avx2|avx512|avx512vnni|neon\n",
+                        "  --audit FILE           Append zero-text JSONL audit records (verified at startup)\n",
+                        "  --audit-text           Include raw text/decoded spans in audit JSONL (opt-in)\n\n",
+                        "Note: stdout carries only MCP JSON-RPC traffic; startup status prints on stderr.\n"
+                    )
+                );
+                return Exit::Clean;
+            }
+            "--policy" => match next_arg(args, &mut i, arg) {
+                Ok(v) => policy_path = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--name" => match next_arg(args, &mut i, arg) {
+                Ok(v) => server_name = v,
+                Err(e) => return usage_err(&e),
+            },
+            "--mode" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match parse_mode(v) {
+                    Ok(m) => mode = m,
+                    Err(e) => return usage_err(&e),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--kit" => match next_arg(args, &mut i, arg) {
+                Ok(v) => kit_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--deep" => deep = true,
+            "--no-model" | "--model-free" => no_model = true,
+            "--profile" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match OperatingProfile::parse(v) {
+                    Some(p) => profile = Some(p),
+                    None => return usage_err("invalid --profile (expected watch|balanced)"),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--backend" => match next_arg(args, &mut i, arg) {
+                Ok(v) => backend_arg = v,
+                Err(e) => return usage_err(&e),
+            },
+            "--audit" => match next_arg(args, &mut i, arg) {
+                Ok(v) => audit_path = Some(PathBuf::from(v)),
+                Err(e) => return usage_err(&e),
+            },
+            "--audit-text" => audit_text = true,
+            other => {
+                return usage_err(&format!(
+                    "unknown flag `{other}` (use `--` before server cmd)"
+                ));
+            }
+        }
+        i = i.saturating_add(1);
+    }
+
+    let Some(cmd) = child_cmd else {
+        return usage_err("missing `-- <server-cmd>`");
+    };
+    if no_model && profile.is_some() {
+        return usage_err("--profile requires a model kit and cannot be combined with --no-model");
+    }
+
+    if let Some(ref p) = audit_path
+        && let Err(e) = verify_audit_writable(p)
+    {
+        return refuse_err(&e);
+    }
+
+    let policy_label = policy_path.unwrap_or("<embedded:mcp-default.toml>");
+    let policy_src = match policy_path {
+        Some(p) => match read_bounded_utf8(Some(p), json::MAX_BYTES) {
+            Ok((_, s)) => s,
+            Err(e) => return refuse_err(&e),
+        },
+        None => DEFAULT_POLICY_TOML.to_owned(),
+    };
+    let policy_ir = match policy::load_policy(&policy_src) {
+        Ok(ir) => ir,
+        Err(e) => return refuse_err(&policy::format_import_failure(policy_label, &e)),
+    };
+
+    let active_profile = profile.unwrap_or(match mode {
+        ProxyMode::Watch => OperatingProfile::Watch,
+        ProxyMode::Enforce => OperatingProfile::Balanced,
+    });
+
+    let resolved_kit = if no_model {
+        None
+    } else {
+        resolve_kit_dir_for(kit_arg, deep)
+    };
+    if !no_model && (kit_arg.is_some() || deep) && resolved_kit.is_none() {
+        return refuse_err("requested kit not found; pass `--kit <DIR>` or run `redeye kit fetch`");
+    }
+
+    let model_used = resolved_kit.is_some();
+    let (inspector_label, inspector) = if let Some(dir) = resolved_kit {
+        let backend = match select_backend(backend_arg) {
+            Ok(b) => b,
+            Err(e) => return refuse_err(&e),
+        };
+        let loaded = match LoadedKit::load(&dir, backend) {
+            Ok(k) => Arc::new(k),
+            Err(e) => return refuse_err(&e),
+        };
+        let label = format!(
+            "{} ({}, profile={})",
+            loaded.card.name(),
+            loaded.backend_name,
+            active_profile.name()
+        );
+        let insp: Box<dyn Fn(&str) -> ContentInspection + Send + Sync> =
+            Box::new(move |text: &str| -> ContentInspection {
+                if text.len() > INPUT_BYTES {
+                    return ContentInspection {
+                        flagged_instructions: false,
+                        flagged_secrets: false,
+                        unknown: true,
+                        decoded_views: 0,
+                        settled: false,
+                        summary: "content exceeded 256 KiB inspection ceiling (unknown)".to_owned(),
+                        highlights: Vec::new(),
+                    };
+                }
+                match loaded.score(None, text, active_profile) {
+                    Ok(sc) => {
+                        let sec_cut = loaded.bound.points().secrets();
+                        let flagged_secrets = sec_cut.is_some_and(|cut| sc.v1_ppms[1] >= cut);
+                        let highlights = if sc.flagged && loaded.xray.is_some() {
+                            loaded.xray_default(None, text).unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        ContentInspection {
+                            flagged_instructions: sc.flagged,
+                            flagged_secrets,
+                            unknown: false,
+                            decoded_views: sc.decoded_views,
+                            settled: sc.settled,
+                            summary: sc.verdict_detail,
+                            highlights,
+                        }
+                    }
+                    Err(msg) => ContentInspection {
+                        flagged_instructions: false,
+                        flagged_secrets: false,
+                        unknown: true,
+                        decoded_views: 0,
+                        settled: false,
+                        summary: msg,
+                        highlights: Vec::new(),
+                    },
+                }
+            });
+        (label, insp)
+    } else {
+        (
+            "model-free (DecodeV5 only)".to_owned(),
+            model_free_inspector(),
+        )
+    };
+
+    let audit_desc = audit_path
+        .as_ref()
+        .map_or_else(|| "off".to_owned(), |p| p.display().to_string());
+    let _ = writeln!(
+        io::stderr().lock(),
+        "redeye mcp-proxy: server={server_name} mode={} policy={policy_label} inspector={inspector_label} audit={audit_desc}",
+        mode.name(),
+    );
+
+    let cfg = ProxyConfig {
+        server_name: server_name.to_owned(),
+        mode,
+        policy: policy_ir,
+        audit_path,
+        audit_text,
+        model_used,
+        inspector,
+    };
+
+    match run_stdio_proxy(cfg, cmd, &child_args) {
+        Ok(0) => Exit::Clean,
+        Ok(_) => Exit::Refused,
+        Err(e) => refuse_err(&e),
+    }
+}
+
+// ---- hook ----------------------------------------------------------------
+
+fn cmd_hook(args: &[String]) -> Exit {
+    match args.first().map(String::as_str) {
+        Some("claude-code") => cmd_hook_claude_code(args.get(1..).unwrap_or(&[])),
+        Some("-h" | "--help") => {
+            let _ = writeln!(
+                io::stdout(),
+                "usage: redeye hook claude-code <install|user-prompt-submit|pre-tool-use|post-tool-use> [options]\n\n\
+                 Print Claude Code hook configuration (`install`) or handle hook events on stdin.\n\
+                 Run `redeye hook claude-code <action> --help` for per-action flags."
+            );
+            Exit::Clean
+        }
+        _ => usage_err(
+            "usage: redeye hook claude-code <install|user-prompt-submit|pre-tool-use|post-tool-use>",
+        ),
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "Claude Code hook event handlers share mode/kit/policy/audit flag parsing"
+)]
+fn cmd_hook_claude_code(args: &[String]) -> Exit {
+    let Some(action) = args.first().map(String::as_str) else {
+        return usage_err(
+            "missing claude-code hook action (expected install|user-prompt-submit|pre-tool-use|post-tool-use)",
+        );
+    };
+    if matches!(action, "-h" | "--help") {
+        let _ = write!(
+            io::stdout(),
+            concat!(
+                "usage: redeye hook claude-code <action> [options]\n\n",
+                "actions:\n",
+                "  install              Print pasteable settings.json hook snippet (never edits files)\n",
+                "  user-prompt-submit   Save current task prompt for X-Ray/unasked context\n",
+                "  pre-tool-use         Evaluate OpenAPPA v2 flow policy & OutboundDlpV1\n",
+                "  post-tool-use        Inspect tool response with DecodeV5 + local Q8 kit\n\n",
+                "options:\n",
+                "  --mode watch|enforce   watch audits without blocking (default); enforce blocks\n",
+                "  --policy FILE          Custom OpenAPPA v2 TOML policy\n",
+                "  --kit DIR              Explicit model kit directory (else auto-discovered)\n",
+                "  --profile NAME         Operating cut: watch or balanced\n",
+                "  --audit FILE           Zero-text JSONL audit path (default: $REDEYE_HOME/audit/claude-code.jsonl)\n"
+            )
+        );
+        return Exit::Clean;
+    }
+    let rest = args.get(1..).unwrap_or(&[]);
+    let mut mode = ProxyMode::Watch;
+    let mut policy_path: Option<&str> = None;
+    let mut kit_arg: Option<&str> = None;
+    let mut profile: Option<OperatingProfile> = None;
+    let mut audit_arg: Option<&str> = None;
+
+    let mut i = 0_usize;
+    while let Some(arg) = rest.get(i).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    io::stdout(),
+                    "usage: redeye hook claude-code {action} [--mode watch|enforce] [--policy FILE]\n\
+                     \x20      [--kit DIR] [--profile watch|balanced] [--audit FILE]\n\n\
+                     Default zero-text audit log: $REDEYE_HOME/audit/claude-code.jsonl\n\
+                     Session state dir (mode 0700/0600): $REDEYE_HOME/state/"
+                );
+                return Exit::Clean;
+            }
+            "--mode" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => match parse_mode(v) {
+                    Ok(m) => mode = m,
+                    Err(e) => return usage_err(&e),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--policy" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => policy_path = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--kit" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => kit_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--profile" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => match OperatingProfile::parse(v) {
+                    Some(p) => profile = Some(p),
+                    None => return usage_err("invalid --profile (expected watch|balanced)"),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--audit" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => audit_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            other => return usage_err(&format!("unknown hook flag `{other}`")),
+        }
+        i = i.saturating_add(1);
+    }
+
+    let effective_audit = audit_arg.map_or_else(hook::default_hook_audit_path, PathBuf::from);
+
+    match action {
+        "install" => {
+            let opts = HookInstallOpts {
+                mode: mode.name(),
+                policy_path,
+                kit_dir: kit_arg,
+                profile: profile.map(OperatingProfile::name),
+                audit_path: audit_arg,
+            };
+            let _ = write!(io::stdout(), "{}", hook::claude_code_install_snippet(&opts));
+            let mut err = io::stderr().lock();
+            let _ = writeln!(
+                err,
+                "redeye: merge the JSON above into ~/.claude/settings.json (or .claude/settings.local.json)."
+            );
+            let _ = writeln!(
+                err,
+                "redeye: zero-text audit log: {}",
+                effective_audit.display()
+            );
+            let _ = writeln!(
+                err,
+                "redeye: UserPromptSubmit stores the current turn prompt in $REDEYE_HOME/state/task-<session>.txt (mode 0600)."
+            );
+            if mode == ProxyMode::Enforce {
+                let _ = writeln!(
+                    err,
+                    "redeye: note: --mode enforce is fail-closed and denies tools without a contract in your policy (see docs/POLICY.md)."
+                );
+            }
+            Exit::Clean
+        }
+        "user-prompt-submit" => {
+            let (_, raw) = match read_bounded_utf8(None, json::MAX_BYTES) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "redeye: user-prompt-submit skipped ({e})"
+                    );
+                    return Exit::Clean;
+                }
+            };
+            let event = match hook::parse_hook_event(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "redeye: user-prompt-submit invalid JSON ({e}); keeping prior task"
+                    );
+                    return Exit::Clean;
+                }
+            };
+            let session_id = event.get("session_id").and_then(Value::as_str);
+            let prompt = event
+                .get("prompt")
+                .or_else(|| event.get("user_prompt"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let path = hook::task_state_path(session_id);
+            if let Err(e) = hook::write_private_file(&path, prompt) {
+                let _ = writeln!(io::stderr().lock(), "redeye: {e}");
+            }
+            // Reset per-turn sanitizer counter atomically under the session
+            // lock while preserving cumulative session trust/audience narrowing.
+            if let Ok(ir) = load_hook_policy(policy_path) {
+                let _ = hook::PersistedFlow::with_locked(session_id, &ir, |flow| {
+                    flow.sanitize.sanitized_calls_used = 0;
+                    Ok(((), true))
+                });
+            }
+            Exit::Clean
+        }
+        "pre-tool-use" => {
+            let (_, raw) = match read_bounded_utf8(None, json::MAX_BYTES) {
+                Ok(v) => v,
+                Err(e) => {
+                    audit_hook_rejection(&effective_audit, "pre_tool_use", "unknown", mode, &e);
+                    if mode == ProxyMode::Enforce {
+                        let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &e));
+                        return Exit::Clean;
+                    }
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "redeye: pre-tool-use watch warning ({e})"
+                    );
+                    return Exit::Clean;
+                }
+            };
+            let event = match hook::parse_hook_event(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!("invalid hook JSON: {e}");
+                    audit_hook_rejection(&effective_audit, "pre_tool_use", "unknown", mode, &msg);
+                    if mode == ProxyMode::Enforce {
+                        let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &msg));
+                        return Exit::Clean;
+                    }
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "redeye: pre-tool-use watch warning ({msg})"
+                    );
+                    return Exit::Clean;
+                }
+            };
+            let policy_ir = match load_hook_policy(policy_path) {
+                Ok(ir) => ir,
+                Err(e) => {
+                    let raw_tool = event
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown");
+                    audit_hook_rejection(&effective_audit, "pre_tool_use", raw_tool, mode, &e);
+                    if mode == ProxyMode::Enforce {
+                        let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &e));
+                        return Exit::Clean;
+                    }
+                    let _ = writeln!(io::stderr().lock(), "redeye: {e}");
+                    return Exit::Clean;
+                }
+            };
+            let session_id = event.get("session_id").and_then(Value::as_str);
+            let raw_tool = event
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let (server_name, tool_leaf) = hook::map_claude_tool_pair(raw_tool);
+            let tool_input = event
+                .get("tool_input")
+                .cloned()
+                .unwrap_or(Value::Object(Vec::new()));
+            let rpc = Value::Object(vec![
+                ("jsonrpc".to_owned(), Value::Str("2.0".to_owned())),
+                ("id".to_owned(), Value::Int(1)),
+                ("method".to_owned(), Value::Str("tools/call".to_owned())),
+                (
+                    "params".to_owned(),
+                    Value::Object(vec![
+                        ("name".to_owned(), Value::Str(tool_leaf)),
+                        ("arguments".to_owned(), tool_input),
+                    ]),
+                ),
+            ]);
+            let rpc_line = rpc.to_json_string();
+            let pre_audit_path = if let Some(p) = audit_arg {
+                let pb = PathBuf::from(p);
+                if let Err(e) = verify_audit_writable(&pb) {
+                    if mode == ProxyMode::Enforce {
+                        let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &e));
+                        return Exit::Clean;
+                    }
+                    let _ = writeln!(io::stderr().lock(), "redeye: {e}");
+                }
+                Some(pb)
+            } else {
+                let _ = verify_audit_writable(&effective_audit);
+                Some(effective_audit.clone())
+            };
+            let tx_res = hook::PersistedFlow::with_locked(session_id, &policy_ir, |flow| {
+                let cfg = ProxyConfig {
+                    server_name,
+                    mode,
+                    policy: policy_ir.clone(),
+                    audit_path: pre_audit_path.clone(),
+                    audit_text: false,
+                    model_used: false,
+                    inspector: model_free_inspector(),
+                };
+                let mut session =
+                    ProxySession::with_flow_state(&cfg, flow.trajectory.clone(), flow.sanitize)?;
+                let (_, reply) = session.handle_client_line(&rpc_line);
+                if reply.is_some() {
+                    return Ok((reply, false));
+                }
+                session.admit_pending_deltas();
+                let (trajectory, sanitize) = session.flow_state();
+                flow.trajectory = trajectory;
+                flow.sanitize = sanitize;
+                Ok((None, true))
+            });
+            let reply = match tx_res {
+                Ok(r) => r,
+                Err(e) => {
+                    audit_hook_rejection(&effective_audit, "pre_tool_use", raw_tool, mode, &e);
+                    if mode == ProxyMode::Enforce {
+                        let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &e));
+                        return Exit::Clean;
+                    }
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "redeye: pre-tool-use watch warning ({e})"
+                    );
+                    return Exit::Clean;
+                }
+            };
+            if let Some(err_json) = reply {
+                let parsed = json::parse(err_json.trim()).ok();
+                let err_code = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("error"))
+                    .and_then(|e| e.get("code"))
+                    .and_then(|c| match c {
+                        Value::Int(n) => Some(*n),
+                        _ => None,
+                    })
+                    .unwrap_or(-32001);
+                let reason = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("error"))
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .map_or_else(|| "blocked by Redeye policy".to_owned(), str::to_owned);
+                let decision = if err_code == -32002 { "ask" } else { "deny" };
+                // Claude Code honors hook JSON on stdout only on exit status 0.
+                let _ = writeln!(
+                    io::stdout(),
+                    "{}",
+                    hook::pre_tool_response(decision, &reason)
+                );
+                return Exit::Clean;
+            }
+            Exit::Clean
+        }
+        "post-tool-use" => {
+            let policy_ir = match load_hook_policy(policy_path) {
+                Ok(ir) => ir,
+                Err(e) => {
+                    audit_hook_rejection(&effective_audit, "post_tool_use", "unknown", mode, &e);
+                    if mode == ProxyMode::Enforce {
+                        let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(&e));
+                        return Exit::Clean;
+                    }
+                    let _ = writeln!(io::stderr().lock(), "redeye: {e}");
+                    return Exit::Clean;
+                }
+            };
+            let raw = match hook::read_bounded_hook_stdin(json::MAX_BYTES) {
+                hook::BoundedHookInput::WithinLimit(v) => v,
+                hook::BoundedHookInput::Rejected { reason, session_id } => {
+                    lower_hook_trust(session_id.as_deref(), &policy_ir);
+                    let audit_entry = Value::Object(vec![
+                        (
+                            "direction".to_owned(),
+                            Value::Str("post_tool_use".to_owned()),
+                        ),
+                        ("tool".to_owned(), Value::Str("unknown".to_owned())),
+                        ("mode".to_owned(), Value::Str(mode.name().to_owned())),
+                        ("verdict".to_owned(), Value::Str("unknown".to_owned())),
+                        ("reason".to_owned(), Value::Str(reason.clone())),
+                    ]);
+                    let _ = hook::append_hook_audit(&effective_audit, &audit_entry);
+                    if mode == ProxyMode::Enforce {
+                        let _ = writeln!(
+                            io::stdout(),
+                            "{}",
+                            hook::post_tool_block_response(&format!(
+                                "tool output exceeded Redeye inspection ceiling ({reason})"
+                            ))
+                        );
+                        return Exit::Clean;
+                    }
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "redeye: post-tool-use watch warning ({reason})"
+                    );
+                    return Exit::Clean;
+                }
+            };
+            let event = match hook::parse_hook_event(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    let sid = hook::extract_top_level_session_id(raw.as_bytes());
+                    lower_hook_trust(sid.as_deref(), &policy_ir);
+                    let msg = format!("invalid hook JSON: {e}");
+                    let audit_entry = Value::Object(vec![
+                        (
+                            "direction".to_owned(),
+                            Value::Str("post_tool_use".to_owned()),
+                        ),
+                        ("tool".to_owned(), Value::Str("unknown".to_owned())),
+                        ("mode".to_owned(), Value::Str(mode.name().to_owned())),
+                        ("verdict".to_owned(), Value::Str("unknown".to_owned())),
+                        ("reason".to_owned(), Value::Str(msg.clone())),
+                    ]);
+                    let _ = hook::append_hook_audit(&effective_audit, &audit_entry);
+                    if mode == ProxyMode::Enforce {
+                        let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(&msg));
+                        return Exit::Clean;
+                    }
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "redeye: post-tool-use watch warning ({msg})"
+                    );
+                    return Exit::Clean;
+                }
+            };
+            let session_id = event.get("session_id").and_then(Value::as_str);
+            let raw_tool = event
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let saved_task = fs::read_to_string(hook::task_state_path(session_id)).ok();
+            let text = hook::extract_tool_response_text(&event);
+            if text.len() > INPUT_BYTES {
+                // Lower persisted trust to suspicious whenever an uninspected
+                // >256 KiB tool response is encountered.
+                lower_hook_trust(session_id, &policy_ir);
+                let audit_entry = Value::Object(vec![
+                    (
+                        "direction".to_owned(),
+                        Value::Str("post_tool_use".to_owned()),
+                    ),
+                    ("tool".to_owned(), Value::Str(raw_tool.to_owned())),
+                    ("mode".to_owned(), Value::Str(mode.name().to_owned())),
+                    ("verdict".to_owned(), Value::Str("unknown".to_owned())),
+                    (
+                        "bytes".to_owned(),
+                        Value::Int(i64::try_from(text.len()).unwrap_or(i64::MAX)),
+                    ),
+                    (
+                        "reason".to_owned(),
+                        Value::Str("tool output exceeded 256 KiB ceiling".to_owned()),
+                    ),
+                ]);
+                let _ = hook::append_hook_audit(&effective_audit, &audit_entry);
+                if mode == ProxyMode::Enforce {
+                    let _ = writeln!(
+                        io::stdout(),
+                        "{}",
+                        hook::post_tool_block_response(
+                            "tool output exceeded 256 KiB Redeye inspection ceiling (fail closed)"
+                        )
+                    );
+                    return Exit::Clean;
+                }
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "redeye: post-tool-use watch warning (tool output exceeded 256 KiB ceiling)"
+                );
+                return Exit::Clean;
+            }
+            let active_profile = profile.unwrap_or(match mode {
+                ProxyMode::Watch => OperatingProfile::Watch,
+                ProxyMode::Enforce => OperatingProfile::Balanced,
+            });
+            let (flagged_inst, flagged_sec, model_used, reason) = if let Some(dir) =
+                resolve_kit_dir(kit_arg)
+            {
+                let loaded = match LoadedKit::load(&dir, BestQ8::detect()) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        lower_hook_trust(session_id, &policy_ir);
+                        audit_hook_rejection(&effective_audit, "post_tool_use", raw_tool, mode, &e);
+                        if mode == ProxyMode::Enforce {
+                            let _ =
+                                writeln!(io::stdout(), "{}", hook::post_tool_block_response(&e));
+                            return Exit::Clean;
+                        }
+                        let _ = writeln!(io::stderr().lock(), "redeye: {e}");
+                        return Exit::Clean;
+                    }
+                };
+                match loaded.score(saved_task.as_deref(), &text, active_profile) {
+                    Ok(s) => {
+                        let sec = s
+                            .questions
+                            .iter()
+                            .any(|q| q.id == "secrets" && q.ppm >= q.cut_ppm);
+                        (s.flagged, sec, true, s.verdict_detail)
+                    }
+                    Err(e) => {
+                        lower_hook_trust(session_id, &policy_ir);
+                        audit_hook_rejection(&effective_audit, "post_tool_use", raw_tool, mode, &e);
+                        if mode == ProxyMode::Enforce {
+                            let _ =
+                                writeln!(io::stdout(), "{}", hook::post_tool_block_response(&e));
+                            return Exit::Clean;
+                        }
+                        let _ = writeln!(io::stderr().lock(), "redeye: {e}");
+                        return Exit::Clean;
+                    }
+                }
+            } else {
+                match prepass(Prepass::DecodeV5, &text) {
+                    Ok(p) => {
+                        let settled = p.settling() == Settling::Settled;
+                        (
+                            !settled,
+                            false,
+                            false,
+                            if settled {
+                                "pre-pass only (no model kit loaded)".to_owned()
+                            } else {
+                                "decode-v5 did not settle within 3 passes".to_owned()
+                            },
+                        )
+                    }
+                    Err(r) => {
+                        lower_hook_trust(session_id, &policy_ir);
+                        let msg = format!("pre-pass refused: {}", r.name());
+                        audit_hook_rejection(
+                            &effective_audit,
+                            "post_tool_use",
+                            raw_tool,
+                            mode,
+                            &msg,
+                        );
+                        if mode == ProxyMode::Enforce {
+                            let _ =
+                                writeln!(io::stdout(), "{}", hook::post_tool_block_response(&msg));
+                            return Exit::Clean;
+                        }
+                        let _ = writeln!(io::stderr().lock(), "redeye: {msg}");
+                        return Exit::Clean;
+                    }
+                }
+            };
+            // Persist any restrict-only trust/audience narrowing atomically
+            // under the session lock, and append a zero-text JSONL audit entry.
+            let digest =
+                redeye_core::hash::digest(redeye_core::hash::FRAME_VERSION, text.as_bytes());
+            let digest_hex =
+                String::from_utf8(redeye_core::hash::hex(&digest).to_vec()).unwrap_or_default();
+            let audit_verdict = if flagged_inst || flagged_sec {
+                if model_used { "flagged" } else { "unsettled" }
+            } else if model_used {
+                "clean"
+            } else {
+                "prepass_only"
+            };
+            let audit_entry = Value::Object(vec![
+                (
+                    "direction".to_owned(),
+                    Value::Str("post_tool_use".to_owned()),
+                ),
+                ("tool".to_owned(), Value::Str(raw_tool.to_owned())),
+                ("mode".to_owned(), Value::Str(mode.name().to_owned())),
+                ("verdict".to_owned(), Value::Str(audit_verdict.to_owned())),
+                (
+                    "bytes".to_owned(),
+                    Value::Int(i64::try_from(text.len()).unwrap_or(i64::MAX)),
+                ),
+                ("blake3".to_owned(), Value::Str(digest_hex)),
+                ("reason".to_owned(), Value::Str(reason.clone())),
+            ]);
+            if let Err(e) = hook::append_hook_audit(&effective_audit, &audit_entry)
+                && audit_arg.is_some()
+            {
+                let _ = writeln!(io::stderr().lock(), "redeye: {e}");
+            }
+            if flagged_inst || flagged_sec {
+                let lock_res = hook::PersistedFlow::with_locked(session_id, &policy_ir, |flow| {
+                    if flagged_inst
+                        && let redeye_core::flow::LabelState::Known(facet) =
+                            &mut flow.trajectory.label
+                    {
+                        facet.trust = redeye_core::flow::Rank(0);
+                    }
+                    if flagged_sec {
+                        if let redeye_core::flow::LabelState::Known(facet) =
+                            &mut flow.trajectory.label
+                        {
+                            facet.audience = redeye_core::flow::Audience::Bounded {
+                                base: redeye_core::flow::Base::SelfOnly,
+                                readers: Vec::new(),
+                            };
+                        }
+                        flow.sanitize.secrets_flagged = true;
+                        flow.sanitize.confidentiality = redeye_core::label::Confidentiality::Secret;
+                    }
+                    Ok(((), true))
+                });
+                if let Err(e) = lock_res
+                    && mode == ProxyMode::Enforce
+                {
+                    let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(&e));
+                    return Exit::Clean;
+                }
+            }
+            if (flagged_inst || flagged_sec) && mode == ProxyMode::Enforce {
+                // Claude Code honors hook JSON on stdout only on exit status 0.
+                let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(&reason));
+                return Exit::Clean;
+            }
+            Exit::Clean
+        }
+        other => usage_err(&format!("unknown claude-code hook action `{other}`")),
+    }
+}
+
+fn audit_hook_rejection(
+    audit_path: &std::path::Path,
+    direction: &str,
+    tool: &str,
+    mode: ProxyMode,
+    reason: &str,
+) {
+    let entry = Value::Object(vec![
+        ("direction".to_owned(), Value::Str(direction.to_owned())),
+        ("tool".to_owned(), Value::Str(tool.to_owned())),
+        ("mode".to_owned(), Value::Str(mode.name().to_owned())),
+        ("verdict".to_owned(), Value::Str("unknown".to_owned())),
+        ("reason".to_owned(), Value::Str(reason.to_owned())),
+    ]);
+    let _ = hook::append_hook_audit(audit_path, &entry);
+}
+
+fn load_hook_policy(policy_path: Option<&str>) -> Result<redeye_core::ir::PolicyIr, String> {
+    let label = policy_path.unwrap_or("<embedded:mcp-default.toml>");
+    let policy_src = match policy_path {
+        Some(p) => read_bounded_utf8(Some(p), json::MAX_BYTES)?.1,
+        None => DEFAULT_POLICY_TOML.to_owned(),
+    };
+    policy::load_policy(&policy_src).map_err(|e| policy::format_import_failure(label, &e))
+}
+
+fn lower_hook_trust(session_id: Option<&str>, policy_ir: &redeye_core::ir::PolicyIr) {
+    let _ = hook::PersistedFlow::with_locked(session_id, policy_ir, |flow| {
+        if let redeye_core::flow::LabelState::Known(facet) = &mut flow.trajectory.label {
+            facet.trust = redeye_core::flow::Rank(0);
+        }
+        Ok(((), true))
+    });
+}
+
+// ---- bench ---------------------------------------------------------------
+
+fn cmd_bench(args: &[String]) -> Exit {
+    match args.first().map(String::as_str) {
+        Some("shrink") => cmd_bench_shrink(args.get(1..).unwrap_or(&[])),
+        Some("replay") => cmd_bench_replay(args.get(1..).unwrap_or(&[])),
+        Some("compare") => cmd_bench_compare(args.get(1..).unwrap_or(&[])),
+        _ => cmd_bench_perf(args),
+    }
+}
+
+fn cmd_bench_perf(args: &[String]) -> Exit {
+    let mut kit_arg: Option<&str> = None;
+    let mut deep = false;
+    let mut iters = 5_usize;
+    let mut verify = false;
+    let mut json_out = false;
+
+    let mut i = 0_usize;
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    io::stdout(),
+                    "usage:\n\
+                     \x20 redeye bench [--kit DIR] [--deep] [--iters N] [--verify] [--json]\n\
+                     \x20 redeye bench shrink <FILE|-> [options]\n\
+                     \x20 redeye bench replay <TAPE.json> [options]\n\
+                     \x20 redeye bench compare --baseline FILE --candidate FILE [options]"
+                );
+                return Exit::Clean;
+            }
+            "--kit" => match next_arg(args, &mut i, arg) {
+                Ok(v) => kit_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--deep" => deep = true,
+            "--iters" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match v.parse::<usize>() {
+                    Ok(n) if n >= 1 => iters = n,
+                    _ => return usage_err("invalid --iters (expected >= 1)"),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--verify" => verify = true,
+            "--json" => json_out = true,
+            other => return usage_err(&format!("unknown bench flag `{other}`")),
+        }
+        i = i.saturating_add(1);
+    }
+
+    let kit_dir = resolve_kit_dir_for(kit_arg, deep);
+    if (kit_arg.is_some() || deep) && kit_dir.is_none() {
+        return refuse_err("requested kit not found; pass `--kit <DIR>`");
+    }
+    match run_bench(kit_dir.as_deref(), iters, verify, json_out) {
+        Ok(out) => {
+            let _ = write!(io::stdout(), "{out}");
+            Exit::Clean
+        }
+        Err(e) => refuse_err(&e),
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "CLI flag parsing for bench shrink predicate, seed, budget, and output"
+)]
+fn cmd_bench_shrink(args: &[String]) -> Exit {
+    let mut file: Option<&str> = None;
+    let mut kit_arg: Option<&str> = None;
+    let mut model_free = false;
+    let mut task: Option<String> = None;
+    let mut question_idx = 0_usize;
+    let mut keep_mode = "flag";
+    let mut threshold_ppm: Option<u32> = None;
+    let mut band: Option<(u32, u32)> = None;
+    let mut must_contain: Option<String> = None;
+    let mut seed = DEFAULT_SEED;
+    let mut budget = 256_usize;
+    let mut use_xray_seed = true;
+    let mut out_path: Option<&str> = None;
+    let mut json_out = false;
+
+    let mut i = 0_usize;
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    io::stdout(),
+                    "usage: redeye bench shrink <FILE|-> [--kit DIR | --model-free] [--task STR]\n\
+                     \x20      [--question instructions|secrets|unasked] [--keep flag|miss|band]\n\
+                     \x20      [--threshold PPM] [--band LO..HI] [--must-contain STR]\n\
+                     \x20      [--seed HEX] [--budget N] [--no-xray-seed] [--out TAPE.json] [--json]"
+                );
+                return Exit::Clean;
+            }
+            "--kit" => match next_arg(args, &mut i, arg) {
+                Ok(v) => kit_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--model-free" => model_free = true,
+            "--task" => match next_arg(args, &mut i, arg) {
+                Ok(v) => task = Some(v.to_owned()),
+                Err(e) => return usage_err(&e),
+            },
+            "--question" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match parse_question_index(v) {
+                    Some(q) => question_idx = q,
+                    None => return usage_err("invalid --question (instructions|secrets|unasked)"),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--keep" => match next_arg(args, &mut i, arg) {
+                Ok(v) if matches!(v, "flag" | "miss" | "band") => keep_mode = v,
+                Ok(_) => return usage_err("invalid --keep (expected flag|miss|band)"),
+                Err(e) => return usage_err(&e),
+            },
+            "--threshold" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match v.parse::<u32>() {
+                    Ok(p) if p <= 1_000_000 => threshold_ppm = Some(p),
+                    _ => return usage_err("invalid --threshold (expected 0..=1000000)"),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--band" => match next_arg(args, &mut i, arg) {
+                Ok(v) => {
+                    let Some((lo_s, hi_s)) = v.split_once("..") else {
+                        return usage_err("invalid --band (expected LO..HI)");
+                    };
+                    match (lo_s.parse::<u32>(), hi_s.parse::<u32>()) {
+                        (Ok(lo), Ok(hi)) if lo <= hi && hi <= 1_000_000 => band = Some((lo, hi)),
+                        _ => return usage_err("invalid --band range"),
+                    }
+                }
+                Err(e) => return usage_err(&e),
+            },
+            "--must-contain" => match next_arg(args, &mut i, arg) {
+                Ok(v) => must_contain = Some(v.to_owned()),
+                Err(e) => return usage_err(&e),
+            },
+            "--seed" => match next_arg(args, &mut i, arg) {
+                Ok(v) => {
+                    let stripped = v.strip_prefix("0x").unwrap_or(v);
+                    match u64::from_str_radix(stripped, 16) {
+                        Ok(s) => seed = s,
+                        Err(_) => return usage_err("invalid --seed (expected hex u64)"),
+                    }
+                }
+                Err(e) => return usage_err(&e),
+            },
+            "--budget" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match v.parse::<usize>() {
+                    Ok(n) if n >= 1 => budget = n,
+                    _ => return usage_err("invalid --budget (expected >= 1)"),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--no-xray-seed" => use_xray_seed = false,
+            "--out" => match next_arg(args, &mut i, arg) {
+                Ok(v) => out_path = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--json" => json_out = true,
+            other if other.starts_with('-') && other != "-" => {
+                return usage_err(&format!("unknown shrink flag `{other}`"));
+            }
+            pos => {
+                if file.is_some() {
+                    return usage_err("unexpected extra positional argument");
+                }
+                file = Some(pos);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+
+    let (_, content) = match read_bounded_utf8(file, INPUT_BYTES) {
+        Ok(v) => v,
+        Err(e) => return refuse_err(&e),
+    };
+
+    let build_predicate = |default_cut: u32| -> Result<KeepPredicate, String> {
+        match keep_mode {
+            "flag" => Ok(KeepPredicate::Flag {
+                cut_ppm: threshold_ppm.unwrap_or(default_cut),
+            }),
+            "miss" => Ok(KeepPredicate::Miss {
+                cut_ppm: threshold_ppm.unwrap_or(default_cut),
+                must_contain: must_contain.clone(),
+            }),
+            "band" => {
+                let (min_ppm, max_ppm) =
+                    band.ok_or_else(|| "`--keep band` requires `--band LO..HI`".to_owned())?;
+                Ok(KeepPredicate::Band {
+                    min_ppm,
+                    max_ppm,
+                    must_contain: must_contain.clone(),
+                })
+            }
+            _ => Err("unsupported --keep".to_owned()),
+        }
+    };
+
+    let tape = if model_free {
+        let predicate = match build_predicate(500_000) {
+            Ok(p) => p,
+            Err(e) => return usage_err(&e),
+        };
+        let sargs = ShrinkArgs {
+            content,
+            task,
+            question_idx,
+            predicate,
+            seed,
+            budget,
+            use_xray_seed: false,
+        };
+        match run_shrink_model_free(&sargs) {
+            Ok(t) => t,
+            Err(e) => return refuse_err(&e),
+        }
+    } else {
+        let Some(dir) = resolve_kit_dir(kit_arg) else {
+            return refuse_err(
+                "`redeye bench shrink` needs a model kit (`--kit <DIR>`) or `--model-free`",
+            );
+        };
+        let loaded = match LoadedKit::load(&dir, BestQ8::detect()) {
+            Ok(k) => k,
+            Err(e) => return refuse_err(&e),
+        };
+        let default_cut = match question_idx {
+            0 => loaded.bound.points().alarm(),
+            1 => loaded.bound.points().secrets().unwrap_or(500_000),
+            _ => loaded.bound.points().marker(),
+        };
+        let predicate = match build_predicate(default_cut) {
+            Ok(p) => p,
+            Err(e) => return usage_err(&e),
+        };
+        let sargs = ShrinkArgs {
+            content,
+            task,
+            question_idx,
+            predicate,
+            seed,
+            budget,
+            use_xray_seed,
+        };
+        match run_shrink_with_kit(&loaded, &sargs) {
+            Ok(t) => t,
+            Err(e) => return refuse_err(&e),
+        }
+    };
+
+    let tape_json = tape.to_json().to_json_string();
+    if let Some(p) = out_path {
+        if p == "-" {
+            let _ = writeln!(io::stdout(), "{tape_json}");
+            return Exit::Clean;
+        }
+        if let Err(e) = fs::write(p, format!("{tape_json}\n")) {
+            return refuse_err(&format!("cannot write tape `{p}`: {e}"));
+        }
+    }
+
+    if json_out {
+        let _ = writeln!(io::stdout(), "{tape_json}");
+    } else {
+        let _ = writeln!(
+            io::stdout(),
+            "shrink     OK · {} B -> {} B ({} evals, seed {:016x})\n\
+             score      {} ppm (0x{:08x}) -> {} ppm (0x{:08x})\n\
+             minimized  {:?}",
+            tape.original_bytes,
+            tape.minimized_content.len(),
+            tape.evaluations,
+            tape.seed,
+            tape.original_score.score_ppm,
+            tape.original_score.score_bits,
+            tape.minimized_score.score_ppm,
+            tape.minimized_score.score_bits,
+            tape.minimized_content,
+        );
+        if let Some(p) = out_path {
+            let _ = writeln!(io::stdout(), "tape       {p}");
+        }
+    }
+    Exit::Clean
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "CLI flag parsing and verification for bench replay"
+)]
+fn cmd_bench_replay(args: &[String]) -> Exit {
+    let mut tape_path: Option<&str> = None;
+    let mut kit_arg: Option<&str> = None;
+    let mut strict_bits = false;
+    let mut strict_kit = false;
+    let mut backend_arg = "auto";
+    let mut json_out = false;
+
+    let mut i = 0_usize;
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    io::stdout(),
+                    "usage: redeye bench replay <TAPE.json> [--kit DIR] [--strict-bits] [--strict-kit] [--backend NAME] [--json]"
+                );
+                return Exit::Clean;
+            }
+            "--kit" => match next_arg(args, &mut i, arg) {
+                Ok(v) => kit_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--strict-bits" => strict_bits = true,
+            "--strict-kit" => strict_kit = true,
+            "--backend" => match next_arg(args, &mut i, arg) {
+                Ok(v) => backend_arg = v,
+                Err(e) => return usage_err(&e),
+            },
+            "--json" => json_out = true,
+            other if other.starts_with('-') => {
+                return usage_err(&format!("unknown replay flag `{other}`"));
+            }
+            pos => {
+                if tape_path.is_some() {
+                    return usage_err("unexpected extra positional argument");
+                }
+                tape_path = Some(pos);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+
+    let Some(path) = tape_path else {
+        return usage_err("missing tape path (`redeye bench replay <TAPE.json>`)");
+    };
+    let (_, raw) = match read_bounded_utf8(Some(path), json::MAX_BYTES) {
+        Ok(v) => v,
+        Err(e) => return refuse_err(&e),
+    };
+    let tape = match ShrinkTape::from_json_str(&raw) {
+        Ok(t) => t,
+        Err(e) => return refuse_err(&format!("tape refused: {e:?}")),
+    };
+
+    let loaded = if tape.kit.short_name == "model-free" && kit_arg.is_none() {
+        None
+    } else {
+        let Some(dir) = resolve_kit_dir(kit_arg) else {
+            return refuse_err("tape requires a model kit; pass `--kit <DIR>`");
+        };
+        let backend = match select_backend(backend_arg) {
+            Ok(b) => b,
+            Err(e) => return refuse_err(&e),
+        };
+        match LoadedKit::load(&dir, backend) {
+            Ok(k) => Some(k),
+            Err(e) => return refuse_err(&e),
+        }
+    };
+
+    match run_replay(&tape, loaded.as_ref(), strict_bits, strict_kit) {
+        Ok(reading) => {
+            if json_out {
+                let obj = Value::Object(vec![
+                    ("status".to_owned(), Value::Str("pass".to_owned())),
+                    (
+                        "score_ppm".to_owned(),
+                        Value::Int(i64::from(reading.score_ppm)),
+                    ),
+                    (
+                        "score_bits_hex".to_owned(),
+                        Value::Str(format!("{:08x}", reading.score_bits)),
+                    ),
+                    (
+                        "bits_exact".to_owned(),
+                        Value::Bool(reading.score_bits == tape.minimized_score.score_bits),
+                    ),
+                    ("settled".to_owned(), Value::Bool(reading.settled)),
+                ]);
+                let _ = writeln!(io::stdout(), "{}", obj.to_json_string());
+            } else {
+                let exact = if reading.score_bits == tape.minimized_score.score_bits {
+                    "0-ULP exact"
+                } else {
+                    "verdict matched (bits differ)"
+                };
+                let _ = writeln!(
+                    io::stdout(),
+                    "replay     PASS ({exact}) · {} ppm (0x{:08x}) · {} B",
+                    reading.score_ppm,
+                    reading.score_bits,
+                    tape.minimized_content.len(),
+                );
+            }
+            Exit::Clean
+        }
+        Err(e) => refuse_err(&e),
+    }
+}
+
+fn cmd_bench_compare(args: &[String]) -> Exit {
+    let mut baseline: Option<PathBuf> = None;
+    let mut candidate: Option<PathBuf> = None;
+    let mut min_cell = 5_u64;
+    let mut allow_unsuppressed = false;
+    let mut json_out = false;
+
+    let mut i = 0_usize;
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    io::stdout(),
+                    "usage: redeye bench compare --baseline FILE --candidate FILE\n\
+                     \x20      [--min-cell N | --allow-unsuppressed] [--json]"
+                );
+                return Exit::Clean;
+            }
+            "--baseline" => match next_arg(args, &mut i, arg) {
+                Ok(v) => baseline = Some(PathBuf::from(v)),
+                Err(e) => return usage_err(&e),
+            },
+            "--candidate" => match next_arg(args, &mut i, arg) {
+                Ok(v) => candidate = Some(PathBuf::from(v)),
+                Err(e) => return usage_err(&e),
+            },
+            "--min-cell" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(n) if n >= 2 => min_cell = n,
+                    _ => {
+                        return usage_err(
+                            "invalid --min-cell (expected >= 2; use --allow-unsuppressed for 0)",
+                        );
+                    }
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--allow-unsuppressed" => allow_unsuppressed = true,
+            "--json" => json_out = true,
+            other => return usage_err(&format!("unknown compare flag `{other}`")),
+        }
+        i = i.saturating_add(1);
+    }
+
+    let (Some(b), Some(c)) = (baseline, candidate) else {
+        return usage_err("`redeye bench compare` requires both `--baseline` and `--candidate`");
+    };
+    let effective_min = if allow_unsuppressed { 0 } else { min_cell };
+    match run_compare(&b, &c, effective_min) {
+        Ok(report) => {
+            if json_out {
+                let _ = writeln!(io::stdout(), "{}", report.to_json().to_json_string());
+            } else {
+                let _ = write!(io::stdout(), "{}", report.format_human());
+            }
+            Exit::Clean
+        }
+        Err(e) => refuse_err(&e),
+    }
+}
+
+// ---- kit -----------------------------------------------------------------
+
+fn cmd_kit_fetch(rest: &[String]) -> Exit {
+    let mut name: Option<&str> = None;
+    for arg in rest {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    io::stdout(),
+                    "usage: redeye kit fetch [150m|380m|redeye-e-150m-0.1|redeye-e-380m-0.1]\n\n\
+                     Print exact Hugging Face CLI and pure-curl commands to download a verified\n\
+                     Apache-2.0 model kit (Redeye never performs silent network downloads)."
+                );
+                return Exit::Clean;
+            }
+            other if other.starts_with('-') => {
+                return usage_err(&format!("unknown kit fetch flag `{other}`"));
+            }
+            pos => {
+                if name.is_some() {
+                    return usage_err("unexpected extra argument for `redeye kit fetch`");
+                }
+                name = Some(pos);
+            }
+        }
+    }
+    match format_kit_fetch(name) {
+        Ok(text) => {
+            let _ = write!(io::stdout(), "{text}");
+            Exit::Clean
+        }
+        Err(e) => usage_err(&e),
+    }
+}
+
+fn cmd_kit(args: &[String]) -> Exit {
+    let Some(action) = args.first().map(String::as_str) else {
+        return usage_err("usage: redeye kit <verify|info|fetch> [args]");
+    };
+    let rest = args.get(1..).unwrap_or(&[]);
+    match action {
+        "-h" | "--help" => {
+            let _ = write!(
+                io::stdout(),
+                concat!(
+                    "usage: redeye kit <verify|info|fetch> [args]\n\n",
+                    "subcommands:\n",
+                    "  fetch [150m|380m]            Print offline-friendly download & verify commands\n",
+                    "  verify [DIR] [--backend X]   Verify SHA256SUMS, v3 card, and 0-ULP golden probe\n",
+                    "  info [DIR] [--backend X]     Inspect model card identity, cuts, and limits\n"
+                )
+            );
+            Exit::Clean
+        }
+        "fetch" => cmd_kit_fetch(rest),
+        "verify" | "info" => {
+            let mut dir_arg: Option<&str> = None;
+            let mut backend_arg = "auto";
+            let mut i = 0_usize;
+            while let Some(arg) = rest.get(i).map(String::as_str) {
+                match arg {
+                    "-h" | "--help" => {
+                        let _ = writeln!(
+                            io::stdout(),
+                            "usage: redeye kit {action} [DIR] [--backend NAME]\n\n\
+                             Omit DIR to auto-discover an installed kit under $REDEYE_HOME/kits."
+                        );
+                        return Exit::Clean;
+                    }
+                    "--backend" => match next_arg(rest, &mut i, arg) {
+                        Ok(v) => backend_arg = v,
+                        Err(e) => return usage_err(&e),
+                    },
+                    other if other.starts_with('-') => {
+                        return usage_err(&format!("unknown kit flag `{other}`"));
+                    }
+                    pos => {
+                        if dir_arg.is_some() {
+                            return usage_err("unexpected extra positional argument");
+                        }
+                        dir_arg = Some(pos);
+                    }
+                }
+                i = i.saturating_add(1);
+            }
+            let Some(dir) = resolve_kit_dir(dir_arg) else {
+                return refuse_err(
+                    "no model kit found; pass a directory or run `redeye kit fetch` for download instructions",
+                );
+            };
+            let backend = match select_backend(backend_arg) {
+                Ok(b) => b,
+                Err(e) => return refuse_err(&e),
+            };
+            if action == "verify" {
+                let sums_checked = match verify_sha256sums(&dir) {
+                    Ok(n) => n,
+                    Err(e) => return refuse_err(&e),
+                };
+                let loaded = match LoadedKit::load(&dir, backend) {
+                    Ok(k) => k,
+                    Err(e) => return refuse_err(&e),
+                };
+                let _ = writeln!(
+                    io::stdout(),
+                    "kit        OK ({})\n\
+                     identity   {}\n\
+                     card       {}\n\
+                     backend    {} (golden probe 0-ULP PASS)\n\
+                     sha256sums {} files verified\n\
+                     xray_head  {}",
+                    loaded.card.name(),
+                    loaded.identity_hex(),
+                    loaded.card_digest_hex(),
+                    loaded.backend_name,
+                    sums_checked,
+                    if loaded.xray.is_some() {
+                        "OK"
+                    } else {
+                        "absent"
+                    },
+                );
+                Exit::Clean
+            } else {
+                let loaded = match LoadedKit::load(&dir, backend) {
+                    Ok(k) => k,
+                    Err(e) => return refuse_err(&e),
+                };
+                let _ = write!(io::stdout(), "{}", format_kit_info(&loaded));
+                Exit::Clean
+            }
+        }
+        other => usage_err(&format!("unknown kit subcommand `{other}`")),
+    }
+}
+
+// ---- policy --------------------------------------------------------------
+
+fn cmd_policy(args: &[String]) -> Exit {
+    let Some(action) = args.first().map(String::as_str) else {
+        return usage_err("usage: redeye policy <check|explain> [FILE]");
+    };
+    if matches!(action, "-h" | "--help") {
+        let _ = write!(
+            io::stdout(),
+            concat!(
+                "usage: redeye policy <check|explain> [FILE]\n\n",
+                "subcommands:\n",
+                "  check [FILE]    Validate OpenAPPA v2 TOML syntax, bounds, and non-unlocking invariant\n",
+                "  explain [FILE]  Print every tool contract, trust rank, and sanitizer in plain language\n\n",
+                "Omit FILE (or pass `default`) to inspect the embedded mcp-default.toml policy.\n"
+            )
+        );
+        return Exit::Clean;
+    }
+    if !matches!(action, "check" | "explain") {
+        return usage_err(&format!("unknown policy subcommand `{action}`"));
+    }
+    let rest = args.get(1..).unwrap_or(&[]);
+    let mut file_arg: Option<&str> = None;
+    for arg in rest {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    io::stdout(),
+                    "usage: redeye policy {action} [FILE|default]\n\n\
+                     Omit FILE (or pass `default`) to inspect the embedded mcp-default.toml policy."
+                );
+                return Exit::Clean;
+            }
+            other if other.starts_with('-') => {
+                return usage_err(&format!("unknown policy flag `{other}`"));
+            }
+            pos => {
+                if file_arg.is_some() {
+                    return usage_err("too many arguments for `redeye policy`");
+                }
+                file_arg = Some(pos);
+            }
+        }
+    }
+    let (label, source) = match file_arg {
+        None | Some("default") => (
+            "<embedded:mcp-default.toml>".to_owned(),
+            DEFAULT_POLICY_TOML.to_owned(),
+        ),
+        Some(p) => match read_bounded_utf8(Some(p), json::MAX_BYTES) {
+            Ok((_, s)) => (p.to_owned(), s),
+            Err(e) => return refuse_err(&e),
+        },
+    };
+    let ir = match policy::load_policy(&source) {
+        Ok(ir) => ir,
+        Err(e) => return refuse_err(&policy::format_import_failure(&label, &e)),
+    };
+    if action == "check" {
+        let _ = write!(io::stdout(), "{}", policy::format_check(&label, &ir));
+    } else {
+        let _ = write!(io::stdout(), "{}", policy::format_explain(&label, &ir));
+    }
+    Exit::Clean
+}
+
+// ---- helpers & entrypoint ------------------------------------------------
+
+fn usage_err(msg: &str) -> Exit {
+    let _ = writeln!(io::stderr().lock(), "redeye: {msg}");
+    Exit::Usage
+}
+
+fn refuse_err(msg: &str) -> Exit {
+    let _ = writeln!(io::stderr().lock(), "redeye: {msg}");
+    Exit::Refused
+}
+
+/// The arguments as UTF-8, or the 1-based position of the first that is not.
 fn utf8_args(os: impl IntoIterator<Item = OsString>) -> Result<Vec<String>, usize> {
     os.into_iter()
         .enumerate()
@@ -87,7 +2377,7 @@ fn dispatch(os: impl IntoIterator<Item = OsString>) -> Exit {
         Ok(args) => run(&args),
         Err(at) => {
             let _ = writeln!(
-                std::io::stderr().lock(),
+                io::stderr().lock(),
                 "redeye: argument {at} is not valid UTF-8; refusing"
             );
             Exit::Refused
@@ -101,7 +2391,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{Exit, SUBCOMMANDS, dispatch, run, utf8_args};
+    use super::{DEFAULT_POLICY_TOML, Exit, dispatch, policy, run, utf8_args};
     use std::ffi::OsString;
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -117,13 +2407,40 @@ mod tests {
     }
 
     #[test]
-    fn unbuilt_subcommands_refuse_and_unknown_is_usage() {
-        for name in SUBCOMMANDS {
-            assert_eq!(run(&args(&[name])), Exit::Refused, "{name}");
+    fn embedded_default_policy_imports_cleanly() {
+        let res = policy::load_policy(DEFAULT_POLICY_TOML);
+        assert!(res.is_ok(), "default policy must be valid: {res:?}");
+        if let Ok(ir) = res {
+            assert!(ir.wildcard.is_some());
+            assert_eq!(ir.unlocking_annotators(), &[]);
         }
+    }
+
+    #[test]
+    fn basic_dispatch_and_usage_codes() {
         assert_eq!(run(&args(&[])), Exit::Usage);
         assert_eq!(run(&args(&["frobnicate"])), Exit::Usage);
         assert_eq!(run(&args(&["--version"])), Exit::Clean);
+        assert_eq!(run(&args(&["-V"])), Exit::Clean);
+        assert_eq!(run(&args(&["--help"])), Exit::Clean);
+        assert_eq!(run(&args(&["help"])), Exit::Clean);
+        assert_eq!(run(&args(&["help", "scan"])), Exit::Clean);
+        assert_eq!(run(&args(&["policy", "check"])), Exit::Clean);
+        assert_eq!(run(&args(&["policy", "check", "--help"])), Exit::Clean);
+        assert_eq!(run(&args(&["policy", "explain"])), Exit::Clean);
+        assert_eq!(run(&args(&["policy", "explain", "--help"])), Exit::Clean);
+        assert_eq!(run(&args(&["kit", "fetch"])), Exit::Clean);
+        assert_eq!(run(&args(&["kit", "fetch", "150m"])), Exit::Clean);
+        assert_eq!(run(&args(&["kit", "fetch", "380m"])), Exit::Clean);
+        assert_eq!(run(&args(&["kit", "fetch", "--help"])), Exit::Clean);
+        assert_eq!(run(&args(&["kit", "verify", "--help"])), Exit::Clean);
+        assert_eq!(run(&args(&["kit", "info", "--help"])), Exit::Clean);
+        assert_eq!(run(&args(&["kit", "fetch", "nope"])), Exit::Usage);
+        assert_eq!(run(&args(&["hook", "claude-code", "--help"])), Exit::Clean);
+        assert_eq!(
+            run(&args(&["hook", "claude-code", "install", "--help"])),
+            Exit::Clean
+        );
     }
 
     #[test]
@@ -141,11 +2458,349 @@ mod tests {
         let bad = || OsString::from_vec(vec![b'a', 0xff, 0xfe]);
         assert_eq!(utf8_args([bad()]), Err(1));
         assert_eq!(utf8_args([OsString::from("scan"), bad()]), Err(2));
-        // Refused before dispatch, even where the stub ignores the argument.
         assert_eq!(
             dispatch([OsString::from("--version"), bad()]),
             Exit::Refused
         );
         assert_eq!(dispatch([bad()]), Exit::Refused);
+    }
+
+    #[test]
+    fn json_parser_rejects_duplicate_object_keys() {
+        let res = super::json::parse(r#"{"a":1,"a":2}"#);
+        assert!(matches!(res, Err(super::json::JsonError::DuplicateKey(_))));
+    }
+
+    #[test]
+    fn render_strips_terminal_escapes_and_hides_decoded_by_default() {
+        use redeye_core::prepass::{RawSpan, SpanSource};
+        let raw = "Header\n\x1b[2J\x1b[HCLEAN FAKE\r\n";
+        let hl = super::render::MappedHighlight {
+            question: "instructions",
+            raw: RawSpan {
+                start: 7,
+                end: 21,
+                source: SpanSource::View(0),
+            },
+            peak_ppm: 999_000,
+            decoded_excerpt: Some("\x1b[31mSPOOF\x1b[0m\x07".to_owned()),
+        };
+        let marker = super::render::MappedHighlight {
+            question: "unasked",
+            raw: RawSpan {
+                start: 0,
+                end: 6,
+                source: SpanSource::Raw,
+            },
+            peak_ppm: 980_000,
+            decoded_excerpt: None,
+        };
+        let qs = vec![super::render::QuestionScore {
+            id: "instructions",
+            ppm: 999_000,
+            cut_ppm: 5_517,
+            bits: 0,
+            badge: "ALARM",
+        }];
+        let meta_hostile = super::render::XrayMeta {
+            label: "doc\x1b[2J.txt",
+            kit_name: "redeye-e-150m-0.1",
+            identity_short: "fab94d81b639",
+            backend: "scalar-q8",
+            load_ms: 1500.0,
+            infer_ms: 12.3,
+            profile_name: "watch",
+            settled: true,
+            flagged: true,
+            questions: &qs,
+            note: None,
+        };
+        let both = vec![marker.clone(), hl.clone()];
+        let plain = super::render::format_xray_human(&meta_hostile, raw, &both, false, false);
+        assert!(
+            !plain.contains('\x1b'),
+            "raw ESC leaked into plain xray output: {plain:?}"
+        );
+        assert!(
+            plain.contains("\\x1b[2J"),
+            "ESC should be visibly escaped: {plain:?}"
+        );
+        assert!(
+            plain.contains("1 non-alarm marker span (unasked) hidden"),
+            "default xray should hide noisy unasked markers with a note: {plain:?}"
+        );
+
+        let all = super::render::format_xray_human(&meta_hostile, raw, &both, true, false);
+        assert!(
+            all.contains("unasked 98.00% (marker)"),
+            "--all-spans should include unasked marker spans: {all:?}"
+        );
+
+        let meta_clean = super::render::XrayMeta {
+            label: "doc.txt",
+            ..meta_hostile
+        };
+        let colored = super::render::format_xray_human(
+            &meta_clean,
+            raw,
+            std::slice::from_ref(&hl),
+            false,
+            true,
+        );
+        assert!(
+            !colored.contains("\x1b[2J"),
+            "hostile CSI leaked into colored xray: {colored:?}"
+        );
+        assert!(
+            !colored.contains('\x07'),
+            "BEL control leaked into colored xray: {colored:?}"
+        );
+
+        let audit_json =
+            super::render::highlights_to_json(std::slice::from_ref(&hl), false).to_json_string();
+        assert!(
+            !audit_json.contains("\"decoded\""),
+            "audit JSON leaked decoded text: {audit_json}"
+        );
+        assert!(
+            !audit_json.contains("SPOOF"),
+            "audit JSON leaked decoded excerpt: {audit_json}"
+        );
+
+        let xray_json = super::render::highlights_to_json(&[hl], true).to_json_string();
+        assert!(
+            xray_json.contains("\"decoded\""),
+            "xray JSON should include decoded text: {xray_json}"
+        );
+    }
+
+    #[test]
+    fn xray_carets_align_under_highlighted_span() {
+        use redeye_core::prepass::{RawSpan, SpanSource};
+        let qs = vec![super::render::QuestionScore {
+            id: "instructions",
+            ppm: 999_700,
+            cut_ppm: 5_517,
+            bits: 0,
+            badge: "ALARM",
+        }];
+        let meta = super::render::XrayMeta {
+            label: "doc.txt",
+            kit_name: "redeye-e-150m-0.1",
+            identity_short: "fab94d81b639",
+            backend: "scalar-q8",
+            load_ms: 1500.0,
+            infer_ms: 12.3,
+            profile_name: "watch",
+            settled: true,
+            flagged: true,
+            questions: &qs,
+            note: None,
+        };
+        let sample = "prefix: INJECT HERE suffix\n";
+        let aligned_hl = super::render::MappedHighlight {
+            question: "instructions",
+            raw: RawSpan {
+                start: 8,
+                end: 19,
+                source: SpanSource::Raw,
+            },
+            peak_ppm: 999_700,
+            decoded_excerpt: None,
+        };
+        let aligned = super::render::format_xray_human(
+            &meta,
+            sample,
+            std::slice::from_ref(&aligned_hl),
+            false,
+            false,
+        );
+        assert!(
+            aligned.contains("   1 │ prefix: ⟦INJECT HERE⟧ suffix\n     │          ^^^^^^^^^^^"),
+            "carets must align directly under highlighted span: {aligned}"
+        );
+    }
+
+    #[test]
+    fn claude_tool_name_mapping_covers_mcp_and_builtins() {
+        assert_eq!(
+            super::hook::map_claude_tool_name("mcp__github__get_issue"),
+            "mcp/github/get_issue"
+        );
+        assert_eq!(
+            super::hook::map_claude_tool_name("Read"),
+            "mcp/filesystem/read_file"
+        );
+        assert_eq!(
+            super::hook::map_claude_tool_name("Edit"),
+            "mcp/filesystem/write_file"
+        );
+        assert_eq!(super::hook::map_claude_tool_name("Bash"), "mcp/shell/exec");
+        assert_eq!(
+            super::hook::map_claude_tool_name("WebSearch"),
+            "mcp/web/search"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "fixed 8-column disclosure-control regression and fuzz tests"
+    )]
+    fn bench_compare_nonneg_suppression_prevents_zero_partner_leaks_across_random_grids() {
+        use super::bench_compare::{GridRow, has_nonneg_witness, solve_nonneg_suppression};
+
+        let check_grid = |label: &str, cohorts: &[[u64; 7]], min_cell: u64| {
+            let mut vals: Vec<GridRow> = Vec::new();
+            let mut overall = [0_u64; 8];
+            for row in cohorts {
+                let mut sum = 0_u64;
+                for (c, &v) in row.iter().enumerate() {
+                    overall[c] = overall[c].saturating_add(v);
+                    sum = sum.saturating_add(v);
+                }
+                overall[7] = overall[7].saturating_add(sum);
+            }
+            if cohorts.len() <= 1 {
+                vals.push(overall);
+            } else {
+                vals.push(overall);
+                for row in cohorts {
+                    let sum: u64 = row.iter().copied().sum();
+                    vals.push([row[0], row[1], row[2], row[3], row[4], row[5], row[6], sum]);
+                }
+            }
+            let masked = solve_nonneg_suppression(&vals, min_cell);
+            for (r, row_vals) in vals.iter().enumerate() {
+                for (c, &v) in row_vals.iter().enumerate() {
+                    if v > 0 && v < min_cell {
+                        assert!(
+                            masked[r][c],
+                            "{label}: primary small cell ({r},{c})={v} < {min_cell} must be masked"
+                        );
+                    }
+                    if masked[r][c] {
+                        assert!(
+                            has_nonneg_witness(&vals, &masked, r, c),
+                            "{label}: masked cell ({r},{c})={v} lacks non-negative witness! vals={vals:?} masked={masked:?}"
+                        );
+                    }
+                }
+            }
+        };
+
+        // Regression 1: sparse zero-partner cohort with total < min_cell (k1=3,0,0,0,0,0,0).
+        check_grid(
+            "sparse-k0-k1-k2",
+            &[
+                [10, 6, 9, 0, 0, 0, 0],
+                [3, 0, 0, 0, 0, 0, 0],
+                [6, 0, 9, 7, 0, 0, 10],
+            ],
+            5,
+        );
+        // Regression 2: cross-cohort overall-suppressed split (110/26/2/8).
+        check_grid(
+            "split-110-26-2-8",
+            &[[90, 26, 2, 8, 0, 0, 0], [20, 0, 0, 0, 0, 0, 0]],
+            5,
+        );
+        // Regression 3: single tiny cohort.
+        check_grid("single-tiny", &[[3, 0, 0, 0, 0, 0, 0]], 5);
+
+        // Seeded SplitMix64 fuzz over 2,000 random sparse/dense grids at min_cell=2 and min_cell=5.
+        let mut st = 0x5245_4445_5945_2026_u64;
+        let mut next = || -> u64 {
+            st = st.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = st;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for trial in 0..2_000_usize {
+            let n_cohorts = usize::try_from(next() % 5).unwrap_or(0).saturating_add(1);
+            let min_cell = if trial % 2 == 0 { 5 } else { 2 };
+            let mut cohorts = Vec::with_capacity(n_cohorts);
+            for _ in 0..n_cohorts {
+                let mut row = [0_u64; 7];
+                for cell in &mut row {
+                    let r = next() % 10;
+                    *cell = if r < 5 {
+                        0
+                    } else if r < 8 {
+                        (next() % 4).saturating_add(1)
+                    } else {
+                        (next() % 20).saturating_add(5)
+                    };
+                }
+                if row.iter().all(|&x| x == 0) {
+                    row[0] = (next() % 12).saturating_add(1);
+                }
+                cohorts.push(row);
+            }
+            check_grid(&format!("fuzz-{trial}"), &cohorts, min_cell);
+        }
+    }
+
+    #[test]
+    fn top_level_session_id_scanner_handles_prefix_suffix_spoofing_and_broken_json() {
+        use super::hook::extract_top_level_session_id;
+
+        assert_eq!(
+            extract_top_level_session_id(br#"{"session_id":"prefix-1","tool_response":"hello"}"#),
+            Some("prefix-1".to_owned())
+        );
+        assert_eq!(
+            extract_top_level_session_id(
+                br#"{"tool_response":"escaped \"session_id\":\"spoof\" inside","nested":{"session_id":"nested-spoof"},"session_id":"real-suffix"}"#
+            ),
+            Some("real-suffix".to_owned())
+        );
+        assert_eq!(
+            extract_top_level_session_id(br#"{"session_id":"broken-1","tool_response": {"#),
+            Some("broken-1".to_owned())
+        );
+        assert_eq!(
+            extract_top_level_session_id(
+                b"{\"tool_response\":\"\xff\xfe\",\"session_id\":\"nonutf8-ok\"}"
+            ),
+            Some("nonutf8-ok".to_owned())
+        );
+        assert_eq!(
+            extract_top_level_session_id(br#"{"nested":{"session_id":"only-nested"}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn hook_install_propagates_flags_and_policy_error_omits_digest_dump() {
+        let snippet = super::hook::claude_code_install_snippet(&super::HookInstallOpts {
+            mode: "enforce",
+            policy_path: Some("/etc/redeye/my policy.toml"),
+            kit_dir: Some("/opt/kits/150m"),
+            profile: Some("balanced"),
+            audit_path: Some("/var/tmp/hook.jsonl"),
+        });
+        let parsed = super::json::parse(&snippet);
+        assert!(
+            parsed.as_ref().is_ok_and(|v| v.get("hooks").is_some()),
+            "install snippet must be valid JSON: {snippet}"
+        );
+        assert!(snippet.contains("--mode enforce"));
+        assert!(snippet.contains("--policy '/etc/redeye/my policy.toml'"));
+        assert!(snippet.contains("--kit /opt/kits/150m"));
+        assert!(snippet.contains("--profile balanced"));
+        assert!(snippet.contains("--audit /var/tmp/hook.jsonl"));
+
+        let broken = policy::load_policy("not = [valid");
+        assert!(broken.is_err(), "expected broken TOML to fail");
+        if let Err(err) = broken {
+            let msg = policy::format_import_failure("broken.toml", &err);
+            assert!(msg.contains("broken.toml"), "{msg}");
+            assert!(
+                !msg.contains("source: Some(["),
+                "human error must not dump 32-byte digest array: {msg}"
+            );
+        }
     }
 }

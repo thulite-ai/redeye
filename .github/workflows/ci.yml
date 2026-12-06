@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64 (offline, zero-dep, no_std)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain
+          rustup target add x86_64-unknown-none aarch64-unknown-uefi aarch64-unknown-none-softfloat
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Zero crates.io dependency gate
+        run: sh scripts/check-zero-deps.sh
+
+      - name: Public hygiene & leak scan
+        run: sh scripts/leak-scan.sh
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --offline -- -D warnings
+
+      - name: Workspace tests (offline)
+        run: cargo test --workspace --offline
+
+      - name: Bare-metal no_std cross-target clippy
+        run: |
+          for tgt in x86_64-unknown-none aarch64-unknown-uefi aarch64-unknown-none-softfloat; do
+            cargo clippy -p redeye-core -p redeye-text -p redeye-model -p redeye-simd \
+              --no-default-features --target "$tgt" --offline -- -D warnings
+          done
+
+      - name: Reproducible release build & binary path scan
+        run: sh scripts/build-release.sh
+
+  macos-arm64:
+    name: macOS Apple Silicon (NEON offline)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify toolchain
+        run: rustup show active-toolchain
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --offline -- -D warnings
+
+      - name: Workspace tests (offline, including NEON SIMD)
+        run: cargo test --workspace --offline

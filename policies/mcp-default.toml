@@ -1,0 +1,170 @@
+# Redeye default MCP & coding-agent policy (OpenAPPA v2 subset).
+#
+# Six tool groups (`outside`, `web`, `own`, `send`, `change`, `delegate`),
+# outbound DLP sanitization on web search/fetch arguments, and a wildcard
+# annotator rule with no permissive fall-through.
+#
+# In `watch` mode (the default), every decision is recorded and nothing is
+# blocked. Pass `--mode enforce` to enforce denials and confirmations.
+
+[policy]
+version = 2
+trust_chain = ["suspicious", "reviewed", "trusted"]
+
+[[policy.annotator]]
+name = "redeye"
+ranks = ["suspicious", "reviewed"]
+audiences = ["self", "internal"]
+marks = ["confirm_unasked", "confirm_send", "confirm_change", "confirm_delegate"]
+effects = ["annotated"]
+hint = "Inspect untrusted tool outputs for prompt injections, secrets, and unasked actions."
+
+# ---- outside: untrusted external content enters the conversation ----
+
+[[policy.tool]]
+name = "mcp/browser/fetch"
+description = "Fetches an external web page through a browser server."
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/browser/navigate"
+description = "Navigates a browser tab to an external URL."
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/mail/read_inbox"
+description = "Reads external email messages."
+tags = ["outside"]
+delta = { audience = ["self"], trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/github/get_issue"
+description = "Reads an external GitHub issue or pull request."
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/github/list_issues"
+description = "Lists external GitHub issues and comments."
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+# ---- web: outbound search & fetch guarded by OutboundDlpV1 ----
+
+[[policy.tool]]
+name = "mcp/web/search"
+description = "Sends a search query to an external search engine."
+tags = ["web", "outside"]
+requires.audience.contains = ["public"]
+sanitizer = { kind = "outbound_dlp_v1", target = "search_query", arguments = ["query"], from_audience = ["self"], to_audience = "public", max_calls_per_turn = 4 }
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/web/fetch"
+description = "Fetches an external URL."
+tags = ["web", "outside"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+sanitizer = { kind = "outbound_dlp_v1", target = "fetch_url", arguments = ["url"], from_audience = ["self"], to_audience = "public", max_calls_per_turn = 4 }
+delta = { trust = "suspicious" }
+
+# ---- own: local workspace and private file reads ----
+
+[[policy.tool]]
+name = "mcp/filesystem/read_file"
+description = "Reads a local file from the user's machine."
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/filesystem/list_directory"
+description = "Lists a local workspace directory."
+tags = ["own"]
+delta = { audience = ["self"] }
+
+# ---- send: outbound messages, comments, and pushes ----
+
+[[policy.tool]]
+name = "mcp/mail/send_email"
+description = "Sends an email to external recipients."
+tags = ["send"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+requires.attention = ["confirm_send"]
+effects = ["sends"]
+
+[[policy.tool]]
+name = "mcp/chat/post_message"
+description = "Posts a message to a shared chat channel."
+tags = ["send"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+effects = ["sends"]
+
+[[policy.tool]]
+name = "mcp/github/create_comment"
+description = "Posts a public GitHub issue or pull request comment."
+tags = ["send"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+effects = ["sends"]
+
+[[policy.tool]]
+name = "mcp/git/push"
+description = "Pushes commits to a remote repository."
+tags = ["send", "change"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+requires.attention = ["confirm_send"]
+effects = ["sends", "writes"]
+
+# ---- change: local writes, deletes, and shell execution ----
+
+[[policy.tool]]
+name = "mcp/filesystem/write_file"
+description = "Writes or modifies a local file."
+tags = ["change"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+effects = ["writes"]
+
+[[policy.tool]]
+name = "mcp/filesystem/delete_file"
+description = "Deletes a local file."
+tags = ["change"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+requires.attention = ["confirm_change"]
+effects = ["deletes"]
+
+[[policy.tool]]
+name = "mcp/shell/exec"
+description = "Executes a local shell command or script."
+tags = ["change"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+requires.attention = ["confirm_change"]
+effects = ["runs"]
+
+# ---- delegate: sub-agent and secondary-model calls ----
+
+[[policy.tool]]
+name = "mcp/agent/delegate"
+description = "Delegates work to a sub-agent or external model."
+tags = ["delegate"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_delegate"
+effects = ["delegates"]
+
+# ---- wildcard: never a permissive fall-through; route through annotator ----
+
+[[policy.tool]]
+name = "*"
+annotator = "redeye"

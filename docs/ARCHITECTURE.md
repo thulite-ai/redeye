@@ -1,0 +1,73 @@
+# Redeye Architecture
+
+Redeye is a local firewall and inspection engine for AI-agent tool traffic. It combines a deterministic de-obfuscation pre-pass, an outbound DLP sanitizer, an information-flow policy evaluator, and optional INT8 (`Q8`) bidirectional encoder classifiers with token-level X-Ray span attribution — all compiled into one standalone `redeye` binary with zero external crate dependencies.
+
+## Dataflow & Trust Boundaries
+
+![Redeye architecture: DecodeV5, OpenAPPA v2 flow policy, Q8 SIMD encoder, and X-Ray attribution](assets/redeye-architecture.png)
+
+<details>
+<summary>Mermaid source diagram</summary>
+
+```mermaid
+flowchart LR
+    subgraph Input["Untrusted Tool Output / MCP Result (<= 256 KiB)"]
+        RAW["Raw UTF-8 bytes"]
+    end
+
+    subgraph Prepass["1. Prepass::DecodeV5 (0.017-0.23 ms, no_std)"]
+        B4["Boundary fold + DecodeV4\n(<= 3 passes: HTML/JSON/%/homoglyphs/zwsp)"]
+        V5["Two-level Base64 & hex prose scanner\n(<= 8 views, <= 2,834 B footer)"]
+        MAP["OffsetMap\n(pre-passed spans -> raw UTF-8 bytes + View(k))"]
+        B4 --> V5
+        B4 -.-> MAP
+        V5 -.-> MAP
+    end
+
+    subgraph Model["2. Optional Q8 Encoder + X-Ray (0-ULP SIMD == Scalar)"]
+        TOK["NATBPE02 byte-level BPE\n(specials never matched)"]
+        FRM["Window Framing\n(W=2048, overlap=64, task<=384)"]
+        ENC["AdmittedMultiHeadEncoder\n(q8-i32-sequential-v1: VNNI/AVX-512/AVX2/NEON/Scalar)"]
+        V1["V1 + A2 Heads\n(max-over-windows log-odds -> exact ppm)"]
+        XRAY["Frozen-State XRaySpanHead\n(0-ULP drift on V1/A2)"]
+        TOK --> FRM --> ENC
+        ENC --> V1
+        ENC --> XRAY
+    end
+
+    subgraph Core["3. Policy & Flow Core (no_std, forbid unsafe)"]
+        DLP["OutboundDlpV1\n(entropy/token/secret scan on search & fetch args)"]
+        EVAL["OpenAPPA Subset Evaluator\n(Trust x Audience x Effects lattice)"]
+        ACT["Verdict: Allow | Ask | Deny | Refused (fail closed)"]
+        DLP --> EVAL
+        V1 --> EVAL
+        EVAL --> ACT
+    end
+
+    RAW --> B4
+    V5 --> TOK
+    XRAY --> MAP
+    MAP -->|"Raw-byte highlights\n(ANSI / JSON)"| ACT
+```
+
+</details>
+
+## Five-Crate Dependency Graph
+
+Strict acyclic workspace enforced by `scripts/check-zero-deps.sh` and `crates/simd/tests/lints.rs`:
+
+| Crate | Scope | Safety & Runtime Rules |
+|---|---|---|
+| `redeye-core` | Flow lattice (`Trust`, `Audience`, `Confidentiality`, `Effects`), OpenAPPA v1/v2 subset importer & evaluator, `OutboundDlpV1` sanitizer, `REDEYE-CONTENT-V1` BLAKE3 + SHA-256, `Prepass::{Boundary, DecodeV4, DecodeV5}` + `OffsetMap` | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, builds for `x86_64-unknown-none` |
+| `redeye-text` | `NATBPE02` (GPT-2 byte-level BPE with span preservation) and `NATSPM01` (SentencePiece-style Metaspace + Unicode 16.0.0 NFKC) tokenizers | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` |
+| `redeye-model` | Certified binary32 primitives (`exp`, `silu`, `gelu`, `sin`, `cos`, `sqrt` — zero host `libm`), `Q8Kernels` seam & `ScalarQ8` oracle, safetensors loader, multi-head encoder, `XRaySpanHead`, `ModelCard` v3 admission, cascade policy | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` |
+| `redeye-simd` | Exact `q8-i32-sequential-v1` SIMD backends (`Avx512VnniQ8`, `Avx512Q8`, `Avx2Q8`, `NeonQ8`, `BestQ8`) with manual CPUID/XCR0/MXCSR/FPCR validation | `#![no_std]`, `unsafe` strictly confined to `src/arch/` (enforced by `tests/lints.rs`) |
+| `redeye` (`cli`) | `scan`, `xray`, `mcp-proxy`, `hook claude-code`, `bench` (`--verify`, `shrink`, `replay`, `compare`), `kit verify\|info\|fetch`, `policy check\|explain` | `std`, `#![forbid(unsafe_code)]`, bounded zero-dep JSON reader/writer |
+
+## Key Invariants
+
+1. **Restrict-only annotations:** Classifier verdicts can lower trust (to `suspicious`), narrow audience (to `self`), or add attention marks — they can never widen authority or satisfy an effect requirement.
+2. **Fail closed on malformed or oversize input:** Inputs past 256 KiB (`INPUT_BYTES`), non-UTF-8 CLI arguments, invalid policy files, tampered shards, failed golden self-tests, or non-finite logits all return named refusals (exit code `2`), never silent allows.
+3. **0-ULP cross-backend determinism:** Every `Q8` dot product accumulates `i32(x_q[k]) * i32(w_q[k])` over at most `65,536` terms (`<= 2^30 < i32::MAX`), making integer summation mathematically associative. The binary32 tail and certified `prim` math stay fixed across all architectures, so `Avx512VnniQ8`, `Avx512Q8`, `Avx2Q8`, and `ScalarQ8` are hardware-verified bit-identical on x86-64, and `NeonQ8` implements the exact same integer accumulation algorithm for `AArch64`.
+4. **Zero-drift X-Ray:** `XRaySpanHead` reads only the encoder's frozen final hidden states (`LayerNorm -> Linear(H, 256) -> GELU -> Linear(256, 3)`), leaving `V1` and `A2` classification logits 0-ULP unchanged.
+5. **Exact raw-byte highlighting:** `OffsetMap` tracks every `DecodeV4` substitution and `DecodeV5` Base64/hex view back to valid UTF-8 scalar boundaries in the original input, so `&raw[span.start..span.end]` always points to the exact offending text or encoded run.

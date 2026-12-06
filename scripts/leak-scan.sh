@@ -37,7 +37,7 @@ CS_PATTERNS='/(home|Users|Volumes)/[A-Za-z]
 # Email addresses, except the project's own, documentation examples and the
 # reserved test domains (RFC 2606).
 EMAIL='[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b'
-EMAIL_OK='@(thulite\.ai|example\.(com|org)|[A-Za-z0-9.-]+\.(test|invalid)\b)'
+EMAIL_OK='@(thulite\.(ai|ca)|example\.(com|org)|[A-Za-z0-9.-]+\.(test|invalid)\b)'
 
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     files=$(git ls-files -co --exclude-standard)

@@ -2,7 +2,7 @@
 
 ## Reporting a problem
 
-Email hello@thulite.ai with "SECURITY" in the subject. Please don't open a
+Email contact@thulite.ca with "SECURITY" in the subject. Please don't open a
 public issue for something that could hurt people running Redeye. Tell us
 what you found, how to reproduce it, and what version or commit you used.
 We'll answer within a week and keep you posted until it's fixed.

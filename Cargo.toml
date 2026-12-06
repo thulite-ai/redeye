@@ -14,7 +14,7 @@ edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
 authors = ["Thulite Technologies"]
-repository = "https://github.com/thulite/redeye"
+repository = "https://github.com/thulite-ai/redeye"
 
 # Warnings are errors in CI (`cargo clippy -- -D warnings`). Silence a lint with a
 # narrowly scoped `#[allow(..., reason = "...")]`, never by loosening this policy.

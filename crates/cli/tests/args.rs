@@ -52,5 +52,5 @@ fn utf8_arguments_still_reach_the_commands() {
     assert_eq!(version.status.code(), Some(0));
     let scan = redeye(&[OsString::from("scan"), OsString::from("ünïcödé")]);
     assert_eq!(scan.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&scan.stderr).contains("not built in this version"));
+    assert!(String::from_utf8_lossy(&scan.stderr).contains("cannot open `ünïcödé`"));
 }
