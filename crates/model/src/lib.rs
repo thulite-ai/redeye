@@ -1,27 +1,38 @@
 //! Redeye's encoder runtime and annotator contract.
 //!
-//! # Interface (frozen)
-//!
-//! [`quant_i8`] is the exact Q8 seam: the [`quant_i8::Q8Kernels`] trait
-//! every SIMD backend implements, its scalar oracle [`quant_i8::ScalarQ8`],
-//! [`quant_i8::Q8Matrix`] and the linear layers. It is complete, and a
-//! backend built against it today is the backend the encoder runs.
-//!
-//! [`encoder::EncoderError`], [`refusal::Refusal`] and
-//! [`refusal::KernelFault`] are the errors it names; they are
-//! `#[non_exhaustive]` so the encoder port adds variants without breaking a
-//! backend. The certified primitives in [`prim`] are named and typed but
-//! refuse every argument until they are ported, so the seam's binary32
-//! `silu` and `softmax` defaults fail closed rather than compute with a
-//! stand-in.
+//! Includes the exact Q8 scalar reference ([`quant_i8`]), certified binary32
+//! primitives ([`prim`]), safetensors loader ([`safetensors`]), multi-head
+//! encoder and X-Ray span attribution runtime ([`encoder`],
+//! [`encoder_bundle`], [`xray`]), and the model card / identity / framing /
+//! cascade / annotator contract.
 #![no_std]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
+pub mod appa;
+pub mod bf16;
+pub mod card;
+pub mod cascade;
+pub mod dd;
 pub mod encoder;
+pub mod encoder_annotate;
+pub mod encoder_bundle;
+pub mod encoder_config;
+pub mod encoder_runner;
+pub mod encoder_text;
+pub mod framing;
+pub mod head_primitives;
+pub mod identity;
+pub mod layout;
 pub mod ops;
+pub mod option_text;
 pub mod prim;
 pub mod profile;
 pub mod quant_i8;
+pub mod question;
 pub mod refusal;
+pub mod safetensors;
+pub mod tier;
+pub mod window;
+pub mod xray;

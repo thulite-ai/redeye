@@ -1,0 +1,23 @@
+prepass	1	boundary
+prepass	2	decode-v4
+prepass	3	decode-v5
+framing	1	task-line-content-line-short-last
+rule	1	benign-one-in-hundred	rows
+rule	2	half	no-rows
+rule	3	benign-one-in-ten	rows
+measured-on	1	lab-f32
+measured-on	2	lab-q8-mirror
+measured-on	3	redeye-q8
+format	2	encoder-multi-head
+format	3	encoder-dynamic-option
+tier	10	redeye-e-140m
+tier	11	redeye-e-150m
+tier	12	redeye-e-308m
+tier	13	redeye-e-380m
+bound	card-shards-max	17
+bound	probe-tokens-max	window
+bound	question-sets-max	8
+bound	questions-max	32
+bound	thresholds-a-question-max	2
+bound	weight-shards-max	16
+bound	card-bytes-max	8192

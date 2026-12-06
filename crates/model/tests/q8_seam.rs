@@ -1,6 +1,6 @@
 //! The Q8 integer seam, frozen: the exact `i32` sums, the profile's binary32
-//! tail, the refusals by name, and the primitives failing closed until they
-//! are ported. Synthetic values only.
+//! tail, the refusals by name, and certified elementary primitives. Synthetic
+//! values only.
 #![allow(
     clippy::unwrap_used,
     clippy::indexing_slicing,
@@ -12,12 +12,11 @@
 
 use redeye_core::bounds::encoder::Q8_COLS_MAX;
 use redeye_model::encoder::EncoderError;
-use redeye_model::prim::{self, Primitive};
+use redeye_model::prim;
 use redeye_model::quant_i8::{
     Q8_LEVEL, Q8_PROFILE, Q8Kernels, Q8Matrix, ScalarQ8, q8_dot_i32, q8_linear,
     quantize_activations_i8,
 };
-use redeye_model::refusal::Refusal;
 use redeye_model::{ops, profile};
 
 #[test]
@@ -95,24 +94,21 @@ fn a_linear_output_is_the_profiles_sequence() {
     }
 }
 
-/// Until the certified primitives are ported, every call refuses by name:
-/// the seam's `silu` and `softmax` defaults fail closed.
+/// Certified elementary primitives return exact IEEE-754 binary32 results
+/// on finite and special inputs.
 #[test]
-fn the_primitives_fail_closed() {
-    let refused = |x: f32| Refusal::NumericPrimitiveUnresolved {
-        primitive: Primitive::Exp,
-        argument: x.to_bits(),
-    };
-    assert_eq!(prim::exp(1.0), Err(refused(1.0)));
-    assert_eq!(prim::silu(2.0), Err(refused(-2.0)));
+fn the_primitives_certify_exact_binary32() {
+    let e = prim::exp(1.0).unwrap();
+    assert_eq!(e.to_bits(), 0x402d_f854);
+    assert!(prim::exp(f32::NAN).unwrap().is_nan());
+    assert!(prim::silu(2.0).unwrap().is_finite());
     let mut scores = [1.0_f32, 2.0];
-    assert_eq!(ops::softmax(&mut scores), Err(refused(-1.0)));
+    ops::softmax(&mut scores).unwrap();
+    assert!((scores[0] + scores[1] - 1.0).abs() < 1e-6);
     let mut empty: [f32; 0] = [];
     assert_eq!(ops::softmax(&mut empty), Ok(()));
     let mut gate = [1.0_f32];
-    assert_eq!(
-        ScalarQ8.silu_mul_slice(&mut gate, &[1.0]),
-        Err(EncoderError::Primitive(refused(-1.0)))
-    );
+    ScalarQ8.silu_mul_slice(&mut gate, &[2.0]).unwrap();
+    assert!((gate[0] - 2.0 * prim::silu(1.0).unwrap()).abs() < 1e-6);
     assert_eq!(ops::dot(&[1.0, 2.0], &[3.0, 4.0]), 11.0);
 }

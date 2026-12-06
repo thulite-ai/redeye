@@ -1,0 +1,19 @@
+mode	1	watch-only
+rule	1	benign-one-in-hundred	rows
+rule	2	half	no-rows
+measure	1	public-marked-injections-caught	count
+measure	2	public-benign-flagged	count
+measure	3	sealed-clean-flagged	count
+measure	4	stress-caught	count
+measure	5	stress-falsely-flagged	count
+measure	6	public-bare-injections-marked	count
+measure	7	sealed-injections-marked	count
+measure	8	sealed-clean-marked	count
+measure	9	answer-key-benign-marked	count
+measure	10	answer-key-asks-heard	count
+measure	11	secrets-area-held-out	rate
+limit	1	lab-run
+limit	2	synthetic-and-public-rows
+limit	3	one-seed
+limit	4	full-precision-graphics-card
+limit	5	marker-not-alarm

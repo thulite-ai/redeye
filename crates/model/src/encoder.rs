@@ -1,11 +1,190 @@
-//! The encoder runtime's error type, frozen for the parallel slices.
+//! A bidirectional encoder and its classification heads, in binary32 or Q8
+//!: the inference core of Redeye's own encoder
+//! models, `UltraBERT` (unified `V1+A2`: a [`MultiHeadClassifier`] whose
+//! per-set linear heads read one shared [`HeadTrunk`]) and `ModernBERT`
+//! (`horizon-small`, an [`OptionHead`] over options cached once).
 //!
-//! The encoder itself (configuration, layers, heads, the safetensors reader)
-//! is ported by a later slice, which adds its variants to [`EncoderError`]
-//! (it is `#[non_exhaustive]`); every variant here keeps its name and
-//! meaning.
+//! **Dormant.** Nothing selects it and no image links it; its tests run on
+//! synthetic weights only. It has no tokenizer and no checkpoint names: a
+//! caller maps a checkpoint's tensors to [`EncoderWeights`] (for example with
+//! [`load_linear`] over a [`ShardSet`]). A checkpoint may also hold its
+//! linear layers pre-quantized (see "Pre-quantized checkpoints" below), and
+//! [`crate::encoder_bundle`] admits one only after its shards' digests and a
+//! pinned self-test.
+//!
+//! # The graph
+//!
+//! For `token_ids` of length `n` (1 to the configuration's `max_seq_len`,
+//! every id below the vocabulary; refused whole otherwise, never cut):
+//!
+//! 1. `x[i]` is row `token_ids[i]` of the embeddings, then the embedding
+//!    norm if there is one (`ModernBERT`'s);
+//! 2. each layer `l`, pre-norm and residual:
+//!    * `h = norm(x)` (the layer's `pre_attn_norm`; `None` is the identity,
+//!      as `ModernBERT`'s first layer, whose input is the embedding norm's);
+//!    * `q, k, v` = the three projections of `h`; each head's `q` and `k`
+//!      rotated at its position by the half-split `RoPE` of `ops::rope` over
+//!      the whole head, with inverse frequencies
+//!      `1 / exp((2i / head_dim) * log1p(theta_l - 1))`;
+//!    * each query `i` attends, per head, every key `j` of the sequence
+//!      (`layer_window_radii[l]` is `None`: global and bidirectional) or
+//!      every `j` with `|i - j| <= r` (`Some(r)`: a symmetric local window
+//!      of radius `r`, at most `2r + 1` keys; see "Local attention" below);
+//!      scores `dot(q, k) * (1 / sqrt(head_dim))`, `ops::softmax` over the
+//!      keys attended, `sum p_j * v_j` over ascending `j` from +0, the
+//!      output projection, added to `x`;
+//!    * `x += down(act(gate(norm(x))) * up(norm(x)))` with the layer's
+//!      `mlp_norm`: `act` is `SiLU` (`SwiGLU`) for `UltraBERT` and the
+//!      erf-form GELU [`prim::gelu`], correctly rounded (`GeGLU`), for
+//!      `ModernBERT`. `ModernBERT`'s fused `Wi` maps to `gate` as its
+//!      first `intermediate_size` rows and `up` as the rest; its fused `Wqkv`
+//!      to `query`, `key` and `value` in that order;
+//! 3. the final norm on every position, then the mean over the `n`
+//!    positions (ascending from +0, then one division): the pooled vector.
+//!
+//! `norm` is the architecture's: `UltraBERT`'s `RMSNorm`
+//! `(x * (1 / sqrt(mean(x^2) + eps))) * w` with a plain weight (not
+//! Qwen3.5's `1 + w`), and `ModernBERT`'s centered `LayerNorm` without bias,
+//! `((x - mean) / sqrt(var + eps)) * w` (biased variance). Every reduction
+//! ascends from +0 and every primitive is the crate's (`prim::sqrt`, `exp`,
+//! `sin`, `cos`, `silu`, `gelu`), so a binary32 pass is one fixed sequence of
+//! operations. Every GELU here, the `GeGLU`'s and the heads', is
+//! [`prim::gelu`]: `x (1 + erf(x / sqrt 2)) / 2`
+//! correctly rounded as one function, in two certified stages, so any
+//! correct implementation gives the same bits; a NaN or infinite activation
+//! is refused as `Nonfinite` before it. (`head_primitives::gelu_erf_reference`,
+//! the bounded quadrature these passes used before, is unchanged and no
+//! longer called here.) A norm whose mean, mean square or denominator
+//! overflows is refused as `Nonfinite`, never turned into a zero vector.
+//!
+//! # Local attention: one radius, two conventions
+//!
+//! A local layer is given by its one-sided radius `r`: query `i` reads
+//! every key `j` with `|i - j| <= r`, so key `i + r` is read and key
+//! `i + r + 1` is not. The two public configurations spell a window
+//! differently, and a loader converts:
+//!
+//! * `ModernBERT`'s `local_attention` is the window's whole width:
+//!   `local_attention = 128` reads `|i - j| <= 64`, 129 keys, so pass
+//!   `Some(local_attention / 2)`, here `Some(64)`;
+//! * `UltraBERT`'s `attention_windows[l]` is the radius itself:
+//!   `attention_windows[l] = 128` reads `|i - j| <= 128`, 257 keys, so pass
+//!   `Some(attention_windows[l])`, here `Some(128)`.
+//!
+//! Confirm the convention against a checkpoint's own configuration before
+//! loading it: halving an `UltraBERT` radius, or passing a `ModernBERT`
+//! width unhalved, gives every position a different context from training
+//! and nothing refuses it.
+//!
+//! # The heads
+//!
+//! * [`MultiHeadClassifier`]: named heads over the pooled vector, each a
+//!   linear layer or `LayerNorm -> Linear -> GELU -> Linear`, read either
+//!   from the pooled vector itself or from one shared [`HeadTrunk`],
+//!   `LayerNorm(GELU(dense(pooled)))` (`Linear(H -> m) -> GELU ->
+//!   LayerNorm(m, affine)`), computed once for every head. The unified
+//!   `V1+A2` head is a trunk of `Linear(H -> H)` and `LayerNorm(H, affine,
+//!   1e-5)` with one `Linear(H -> Q)` head per question set
+//!   ([`MultiHeadClassifier::with_trunk`]).
+//! * [`OptionHead`]: a scene and each option are encoded by the same
+//!   encoder and pooled; `s = ln(scene_proj(scene))` and
+//!   `a = ln(opt_proj(option))`, where each projection is
+//!   `LayerNorm(affine) -> Linear -> GELU -> Linear` and `ln` the
+//!   parameter-free `LayerNorm` (gamma 1, beta 0); the score is
+//!   `scorer([s, a, s * a, |s - a|])` with `scorer = Linear(4p, p) -> GELU ->
+//!   Linear(p, 1)`. An option's `a` depends on the option alone, so it is
+//!   computed once ([`OptionModel::encode_option`]) and every scene is
+//!   scored against the cached vectors.
+//!
+//! `quantize_to_q8` converts every linear layer of an encoder and its heads
+//! to the Q8 profile of [`crate::quant_i8`]; embeddings and norms stay
+//! binary32. `quantize_encoder_to_q8` converts the encoder's alone and
+//! copies every head as it is: binary32 heads are the recommended default,
+//! since the heads are a small share of the weights and a one-row scorer or
+//! a few-logit head is where a quantization error is least diluted.
+//!
+//! # Q8 backends
+//!
+//! Every public pass has a `_with_q8` twin taking a
+//! [`crate::quant_i8::Q8Kernels`] backend `k`, and the plain method is the
+//! twin with [`ScalarQ8`]: `forward_states_with_q8`, `forward_hidden_with_q8`,
+//! `HeadTrunk::apply_with_q8`, `Projection::apply_with_q8`,
+//! `ClassifierHead::logits_with_q8`, `MultiHeadClassifier::logits_with_q8`
+//! and `head_logits_with_q8`, `MultiHeadModel::classify_with_q8`,
+//! `OptionHead::scene_vector_with_q8`, `option_vector_with_q8` and
+//! `score_with_q8`, and `OptionModel::encode_option_with_q8` and
+//! `score_scene_against_options_with_q8`. The Q8 layers' integer sums come
+//! from `k`, and so do attention's two binary32 products:
+//! each head's scores (`Q·K^T`, [`Q8Kernels::attn_scores_head`]) and
+//! weighted sum (`P·V`, [`Q8Kernels::attn_weighted_sum_head`]), each output
+//! one fixed sequence of operations that every backend must give bit for bit
+//! (see [`crate::quant_i8`]). Every other binary32 step (embeddings, norms,
+//! `RoPE`, the softmax, GELU, the Q8 tail) is this crate's own. Each twin
+//! calls `k.enter()` first,
+//! before any other check, as the decoder's `Session::feed` and
+//! `Session::logits` call `Kernels::enter`: a backend that refuses its
+//! environment (an AVX-512 backend's MXCSR) is refused as `Kernel` even for
+//! a malformed request, and even for a pass with binary32 weights only,
+//! since MXCSR governs the binary32 arithmetic as well. Each Q8 projection
+//! enters `k` again (`q8_linear_with`), so a standalone layer is never run
+//! unchecked, and each attention call enters it too.
+//!
+//! # Pre-quantized checkpoints
+//!
+//! A linear layer's weight `W` may be stored as the parts of its
+//! [`Q8Matrix`]: an `I8` `[rows, cols]` tensor `W` and, beside it, an `F32`
+//! `[rows]` tensor `W.q8_scale` ([`Q8_SCALE_SUFFIX`]), one scale per output
+//! row, exactly as [`Q8Matrix::quantize_f32`] makes them. [`load_linear_q8`]
+//! reads the two straight into [`LinearLayer::Q8`], never through a binary32
+//! copy, so a pre-quantized checkpoint gives the layer [`LinearLayer::to_q8`]
+//! gives, bit for bit, without quantizing at load. Q8 is row-wise, so rows
+//! `a..b` of a fused matrix quantized whole are the rows of `a..b` quantized
+//! alone, scales included: [`load_linear_q8_slice`] reads `ModernBERT`'s fused
+//! `Wqkv` (`[3 * hidden, hidden]`) and `Wi` (`[2 * intermediate, hidden]`)
+//! as its parts, as [`load_linear_slice`] does in binary32.
+//!
+//! Nothing is guessed: a missing scale is `Safetensors(Missing)`; a scale
+//! that is not `F32` is `Safetensors(WrongDtype)` (a `BF16` scale cannot hold
+//! the scale `quantize_f32` wrote); one not `[rows]` is `Shape`; a stored
+//! -128 is `QuantRange`; a scale that is NaN, infinite, zero or negative is
+//! `QuantScale` (read raw, so a nonfinite scale is named as a scale); and a
+//! scale beside a tensor read as binary32 (a float weight or any bias) is
+//! `OrphanScale`, never ignored. [`WeightLoadMode`] chooses per checkpoint:
+//! `FloatOnly` ([`load_linear`] with that refusal), `Q8Only` (pre-quantized
+//! or refused) or `Auto` (each weight by its own type). [`check_q8_pairs`]
+//! holds a whole checkpoint to the same pairing, so a scale beside a tensor
+//! no loader reads (an embedding, a norm) is refused too. Embeddings, norms
+//! and the heads' norms stay binary32 in every mode.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use redeye_core::bounds::encoder::{
+    ENCODER_HEAD_OUTPUTS_MAX, ENCODER_HEADS_MAX, ENCODER_OPTIONS_MAX, ENCODER_SEQ_MAX,
+    ENCODER_WINDOW_MAX,
+};
+use redeye_core::bounds::runtime::{MAX_DIMENSION, MAX_LAYERS};
+
+use crate::head_primitives::{self, Fault};
+use crate::ops;
+use crate::prim;
+use crate::quant_i8::{LinearLayer, Q8Kernels, Q8Matrix, ScalarQ8};
 use crate::refusal::Refusal;
+use crate::safetensors::{Dtype, SafetensorsError, ShardSet};
+
+/// The epsilon of `PyTorch`'s `LayerNorm` by default, and of the option
+/// head's parameter-free norms.
+pub const HEAD_NORM_EPS: f32 = 1e-5;
+
+/// Which of the two encoders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EncoderArch {
+    /// `RMSNorm` (plain weight) and `SwiGLU`.
+    UltraBert,
+    /// `LayerNorm` without bias and `GeGLU`.
+    ModernBert,
+}
 
 /// What is wrong with a configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,15 +196,17 @@ pub enum ConfigFault {
     Dimension,
     /// No head, or `hidden_size != num_heads * head_dim`.
     Heads,
-    /// A head size of zero or odd (rotary embeddings pair its halves).
+    /// A head size of zero or odd (`RoPE` pairs its halves).
     HeadDim,
     /// A norm epsilon that is not positive and finite.
     NormEps,
     /// Not one window radius per layer, or a radius of zero or past
     /// `ENCODER_WINDOW_MAX`.
     Windows,
-    /// Not one rotary base per layer, or one that is not finite or is below
-    /// 1, or an inverse frequency computed outside (0, 1].
+    /// Not one `RoPE` base per layer, or one that is not finite or is below
+    /// 1 (every real base is at least 1; below it the inverse frequencies
+    /// pass 1, and at 2^-25 or less they are NaN and infinite), or an
+    /// inverse frequency computed outside (0, 1].
     RopeTheta,
     /// A position ceiling of zero or past `ENCODER_SEQ_MAX`.
     SeqLen,
@@ -69,6 +250,8 @@ pub enum EncoderError {
     Resource,
     /// A certified primitive refused.
     Primitive(Refusal),
+    /// A head primitive (pooling) refused.
+    Head(Fault),
     /// A head name that is empty, repeated, or not held.
     HeadName,
     /// No head, or more than `ENCODER_HEADS_MAX`, or a head with no output
@@ -76,9 +259,2070 @@ pub enum EncoderError {
     HeadCount,
     /// No cached option, or more than `ENCODER_OPTIONS_MAX`.
     Options,
+    /// A checkpoint refused while loading a tensor.
+    Safetensors(SafetensorsError),
     /// A Q8 kernel backend refused (missing CPU feature or non-profile MXCSR).
     Kernel(Refusal),
-    /// A `.q8_scale` tensor beside a tensor that is not an `I8` weight: an
+    /// A `.q8_scale` tensor beside a tensor that is not an `I8` weight (a
+    /// binary32 or `BF16` weight, a bias, or no tensor at all): an
     /// unexpected scale is refused, never ignored.
     OrphanScale,
+}
+
+type Result<T> = core::result::Result<T, EncoderError>;
+
+fn zeros(n: usize) -> Result<Vec<f32>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| EncoderError::Resource)?;
+    v.resize(n, 0.0);
+    Ok(v)
+}
+
+fn copy_of<T: Copy>(values: &[T]) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(values.len())
+        .map_err(|_| EncoderError::Resource)?;
+    v.extend_from_slice(values);
+    Ok(v)
+}
+
+fn copy_option(values: Option<&Vec<f32>>) -> Result<Option<Vec<f32>>> {
+    values.map(|v| copy_of(v)).transpose()
+}
+
+fn finite(values: &[f32]) -> Result<()> {
+    if values.iter().all(|v| v.is_finite()) {
+        Ok(())
+    } else {
+        Err(EncoderError::Nonfinite)
+    }
+}
+
+/// A parameter vector of `len` finite values.
+fn check_param(values: &[f32], len: usize) -> Result<()> {
+    if values.len() != len {
+        return Err(EncoderError::Shape);
+    }
+    if !values.iter().all(|v| v.is_finite()) {
+        return Err(EncoderError::NonfiniteWeight);
+    }
+    Ok(())
+}
+
+fn mul(a: usize, b: usize) -> Result<usize> {
+    a.checked_mul(b).ok_or(EncoderError::Bound)
+}
+
+/// Row `i` of a row-major matrix `width` wide.
+fn row(values: &[f32], i: usize, width: usize) -> Result<&[f32]> {
+    let start = mul(i, width)?;
+    let end = start.checked_add(width).ok_or(EncoderError::Bound)?;
+    values.get(start..end).ok_or(EncoderError::Shape)
+}
+
+fn row_mut(values: &mut [f32], i: usize, width: usize) -> Result<&mut [f32]> {
+    let start = mul(i, width)?;
+    let end = start.checked_add(width).ok_or(EncoderError::Bound)?;
+    values.get_mut(start..end).ok_or(EncoderError::Shape)
+}
+
+/// `RMSNorm` with a plain weight: `(x * r) * w` with
+/// `r = 1 / sqrt(sum(x^2) / n + eps)`, the operations of
+/// `ops::inverse_rms` in its order (that function, which the decoder shares,
+/// is unchanged), here so that an overflow is refused: a mean square or `r`
+/// that is not finite, or an `r` of zero, is `Nonfinite`, never a zero
+/// vector.
+fn rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) -> Result<()> {
+    if out.len() != x.len() || w.len() != x.len() {
+        return Err(EncoderError::Shape);
+    }
+    let squares = x.iter().fold(0.0, |acc, v| acc + v * v);
+    let mean_sq = squares / ops::count(x.len());
+    let r = 1.0 / prim::sqrt(mean_sq + eps);
+    if !mean_sq.is_finite() || !r.is_finite() || r <= 0.0 {
+        return Err(EncoderError::Nonfinite);
+    }
+    for ((o, v), g) in out.iter_mut().zip(x).zip(w) {
+        *o = (v * r) * g;
+    }
+    finite(out)
+}
+
+/// Centered `LayerNorm` with biased variance: `(x - mean) / sqrt(var +
+/// eps)`, then `* gamma` and `+ beta` where given (the order and the checks
+/// of `head_primitives::layer_norm`: a mean or a denominator that is not
+/// finite, or a denominator of zero, is `Nonfinite`, never a zero vector).
+fn layer_norm(
+    x: &[f32],
+    gamma: Option<&[f32]>,
+    beta: Option<&[f32]>,
+    eps: f32,
+    out: &mut [f32],
+) -> Result<()> {
+    if out.len() != x.len()
+        || gamma.is_some_and(|g| g.len() != x.len())
+        || beta.is_some_and(|b| b.len() != x.len())
+    {
+        return Err(EncoderError::Shape);
+    }
+    let count = ops::count(x.len());
+    let mean = x.iter().fold(0.0, |sum, v| sum + v) / count;
+    let variance = x.iter().fold(0.0, |sum, v| {
+        let d = v - mean;
+        sum + d * d
+    }) / count;
+    let denominator = prim::sqrt(variance + eps);
+    if !mean.is_finite() || !denominator.is_finite() || denominator <= 0.0 {
+        return Err(EncoderError::Nonfinite);
+    }
+    for (i, (o, v)) in out.iter_mut().zip(x).enumerate() {
+        let mut y = (v - mean) / denominator;
+        if let Some(g) = gamma.and_then(|g| g.get(i)) {
+            y *= g;
+        }
+        if let Some(b) = beta.and_then(|b| b.get(i)) {
+            y += b;
+        }
+        *o = y;
+    }
+    finite(out)
+}
+
+/// The erf-form GELU of one activation, [`prim::gelu`], correctly rounded.
+/// A NaN or infinite activation is refused as `Nonfinite` (`prim::gelu`
+/// itself would return NaN, +inf or -0 for it), never computed.
+fn gelu(v: f32) -> Result<f32> {
+    if !v.is_finite() {
+        return Err(EncoderError::Nonfinite);
+    }
+    prim::gelu(v).map_err(EncoderError::Primitive)
+}
+
+/// The erf-form GELU, element by element.
+fn gelu_in_place(values: &mut [f32]) -> Result<()> {
+    for v in values.iter_mut() {
+        *v = gelu(*v)?;
+    }
+    Ok(())
+}
+
+/// `RoPE`'s inverse frequencies for a head of `head_dim` and base `theta`:
+/// `1 / exp((2i / head_dim) * log1p(theta - 1))`, each operation rounded.
+fn inverse_frequencies(theta: f32, head_dim: usize) -> Result<Vec<f32>> {
+    let ln_theta = prim::log1p(theta - 1.0).map_err(EncoderError::Primitive)?;
+    let width = ops::count(head_dim);
+    let half = head_dim >> 1;
+    let mut out = Vec::new();
+    out.try_reserve_exact(half)
+        .map_err(|_| EncoderError::Resource)?;
+    for i in 0..half {
+        let e = ops::count(mul(i, 2)?) / width;
+        out.push(1.0 / prim::exp(e * ln_theta).map_err(EncoderError::Primitive)?);
+    }
+    Ok(out)
+}
+
+/// The cosines and sines at `position`: `angle_i = position * inv_i`.
+fn rotary(inverse: &[f32], position: usize, cos: &mut Vec<f32>, sin: &mut Vec<f32>) -> Result<()> {
+    let p = ops::count(position);
+    cos.clear();
+    sin.clear();
+    for f in inverse {
+        let angle = p * f;
+        cos.push(prim::cos(angle).map_err(EncoderError::Primitive)?);
+        sin.push(prim::sin(angle).map_err(EncoderError::Primitive)?);
+    }
+    Ok(())
+}
+
+/// `src`, `rows` rows of `cols`, transposed: element `(r, c)` at
+/// `c * rows + r`, so that row `c` of the result is column `c` of `src`.
+fn transpose(src: &[f32], rows: usize, cols: usize) -> Result<Vec<f32>> {
+    let cells = mul(rows, cols)?;
+    if src.len() != cells || cols == 0 {
+        return Err(EncoderError::Shape);
+    }
+    let mut out = zeros(cells)?;
+    for (c, column) in out.chunks_exact_mut(rows.max(1)).enumerate() {
+        for (dst, line) in column.iter_mut().zip(src.chunks_exact(cols)) {
+            *dst = *line.get(c).ok_or(EncoderError::Shape)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The keys query `i` attends, as `first..past`: all of them (`None`), or
+/// every `j` with `|i - j| <= r` (`Some(r)`).
+fn attended(i: usize, seq: usize, radius: Option<usize>) -> Result<(usize, usize)> {
+    match radius {
+        None => Ok((0, seq)),
+        Some(r) => {
+            let end = i
+                .checked_add(r)
+                .and_then(|e| e.checked_add(1))
+                .ok_or(EncoderError::Bound)?;
+            Ok((i.saturating_sub(r), end.min(seq)))
+        }
+    }
+}
+
+/// An encoder's shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncoderConfig {
+    /// Which encoder.
+    pub arch: EncoderArch,
+    /// Token identifiers are below it.
+    pub vocab_size: usize,
+    /// The residual stream's width, `num_heads * head_dim`.
+    pub hidden_size: usize,
+    /// Layers, at least one.
+    pub num_layers: usize,
+    /// Attention heads per layer (keys and values have as many).
+    pub num_heads: usize,
+    /// One head's width, even.
+    pub head_dim: usize,
+    /// The gated MLP's width.
+    pub intermediate_size: usize,
+    /// Every norm's epsilon.
+    pub norm_eps: f32,
+    /// One per layer: `None` global attention, `Some(r)` a symmetric local
+    /// window of radius `r`, every key `j` with `|i - j| <= r`, `r` in 1 to
+    /// `ENCODER_WINDOW_MAX` (`ModernBERT`: `local_attention / 2`;
+    /// `UltraBERT`: `attention_windows[l]`; see the module's documentation).
+    pub layer_window_radii: Vec<Option<usize>>,
+    /// One `RoPE` base per layer.
+    pub layer_rope_theta: Vec<f32>,
+    /// The longest sequence admitted, at most `ENCODER_SEQ_MAX`.
+    pub max_seq_len: usize,
+}
+
+impl EncoderConfig {
+    /// Check every rule and bound, before anything is allocated.
+    ///
+    /// # Errors
+    ///
+    /// `Config` naming the first fault found.
+    pub fn validate(&self) -> Result<()> {
+        let fault = |f| Err(EncoderError::Config(f));
+        if self.num_layers == 0 || self.num_layers > MAX_LAYERS {
+            return fault(ConfigFault::LayerCount);
+        }
+        let dims = [self.vocab_size, self.hidden_size, self.intermediate_size];
+        if dims.iter().any(|d| *d == 0 || *d > MAX_DIMENSION) {
+            return fault(ConfigFault::Dimension);
+        }
+        if self.head_dim == 0 || !self.head_dim.is_multiple_of(2) {
+            return fault(ConfigFault::HeadDim);
+        }
+        if self.num_heads == 0
+            || self.num_heads.checked_mul(self.head_dim) != Some(self.hidden_size)
+        {
+            return fault(ConfigFault::Heads);
+        }
+        if !self.norm_eps.is_finite() || self.norm_eps <= 0.0 {
+            return fault(ConfigFault::NormEps);
+        }
+        if self.layer_window_radii.len() != self.num_layers
+            || self
+                .layer_window_radii
+                .iter()
+                .flatten()
+                .any(|r| *r == 0 || *r > ENCODER_WINDOW_MAX)
+        {
+            return fault(ConfigFault::Windows);
+        }
+        if self.layer_rope_theta.len() != self.num_layers
+            || self
+                .layer_rope_theta
+                .iter()
+                .any(|t| !t.is_finite() || *t < 1.0)
+        {
+            return fault(ConfigFault::RopeTheta);
+        }
+        if self.max_seq_len == 0 || self.max_seq_len > ENCODER_SEQ_MAX {
+            return fault(ConfigFault::SeqLen);
+        }
+        Ok(())
+    }
+
+    fn try_clone(&self) -> Result<EncoderConfig> {
+        Ok(EncoderConfig {
+            arch: self.arch,
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            num_layers: self.num_layers,
+            num_heads: self.num_heads,
+            head_dim: self.head_dim,
+            intermediate_size: self.intermediate_size,
+            norm_eps: self.norm_eps,
+            layer_window_radii: copy_of(&self.layer_window_radii)?,
+            layer_rope_theta: copy_of(&self.layer_rope_theta)?,
+            max_seq_len: self.max_seq_len,
+        })
+    }
+}
+
+/// One layer's parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncoderLayer {
+    /// The norm before attention, `hidden_size` long; `None` is the
+    /// identity.
+    pub pre_attn_norm: Option<Vec<f32>>,
+    /// `hidden` by `hidden`.
+    pub query: LinearLayer,
+    /// `hidden` by `hidden`.
+    pub key: LinearLayer,
+    /// `hidden` by `hidden`.
+    pub value: LinearLayer,
+    /// The output projection, `hidden` by `hidden`.
+    pub output: LinearLayer,
+    /// The norm before the MLP, `hidden_size` long.
+    pub mlp_norm: Vec<f32>,
+    /// `intermediate` by `hidden`, activated.
+    pub gate: LinearLayer,
+    /// `intermediate` by `hidden`.
+    pub up: LinearLayer,
+    /// `hidden` by `intermediate`.
+    pub down: LinearLayer,
+}
+
+impl EncoderLayer {
+    fn linears(&self) -> [&LinearLayer; 7] {
+        [
+            &self.query,
+            &self.key,
+            &self.value,
+            &self.output,
+            &self.gate,
+            &self.up,
+            &self.down,
+        ]
+    }
+
+    fn to_q8(&self) -> Result<EncoderLayer> {
+        Ok(EncoderLayer {
+            pre_attn_norm: copy_option(self.pre_attn_norm.as_ref())?,
+            query: self.query.to_q8()?,
+            key: self.key.to_q8()?,
+            value: self.value.to_q8()?,
+            output: self.output.to_q8()?,
+            mlp_norm: copy_of(&self.mlp_norm)?,
+            gate: self.gate.to_q8()?,
+            up: self.up.to_q8()?,
+            down: self.down.to_q8()?,
+        })
+    }
+}
+
+/// An encoder's parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncoderWeights {
+    /// `vocab_size` rows of `hidden_size`, row-major.
+    pub embeddings: Vec<f32>,
+    /// The norm after the embedding lookup, if any (`ModernBERT`'s).
+    pub embedding_norm: Option<Vec<f32>>,
+    /// One per layer.
+    pub layers: Vec<EncoderLayer>,
+    /// The norm after the last layer.
+    pub final_norm: Vec<f32>,
+}
+
+/// An encoder: a checked configuration and its parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncoderModel {
+    config: EncoderConfig,
+    weights: EncoderWeights,
+    inverse: Vec<Vec<f32>>,
+}
+
+impl EncoderModel {
+    /// An encoder, every parameter checked against the configuration.
+    ///
+    /// # Errors
+    ///
+    /// `Config` before anything else; `Shape` for a tensor of the wrong
+    /// size or a wrong layer count, `NonfiniteWeight` for a NaN or infinite
+    /// parameter, `Primitive` from the `RoPE` frequencies and
+    /// `Config(RopeTheta)` for a frequency outside (0, 1], `Resource`.
+    pub fn new(config: EncoderConfig, weights: EncoderWeights) -> Result<EncoderModel> {
+        config.validate()?;
+        let h = config.hidden_size;
+        let inter = config.intermediate_size;
+        check_param(&weights.embeddings, mul(config.vocab_size, h)?)?;
+        if let Some(n) = &weights.embedding_norm {
+            check_param(n, h)?;
+        }
+        if weights.layers.len() != config.num_layers {
+            return Err(EncoderError::Shape);
+        }
+        for layer in &weights.layers {
+            if let Some(n) = &layer.pre_attn_norm {
+                check_param(n, h)?;
+            }
+            for p in [&layer.query, &layer.key, &layer.value, &layer.output] {
+                p.check(h, h)?;
+            }
+            check_param(&layer.mlp_norm, h)?;
+            layer.gate.check(inter, h)?;
+            layer.up.check(inter, h)?;
+            layer.down.check(h, inter)?;
+        }
+        check_param(&weights.final_norm, h)?;
+        let mut inverse = Vec::new();
+        inverse
+            .try_reserve_exact(config.num_layers)
+            .map_err(|_| EncoderError::Resource)?;
+        for theta in &config.layer_rope_theta {
+            let frequencies = inverse_frequencies(*theta, config.head_dim)?;
+            if frequencies
+                .iter()
+                .any(|f| !f.is_finite() || *f <= 0.0 || *f > 1.0)
+            {
+                return Err(EncoderError::Config(ConfigFault::RopeTheta));
+            }
+            inverse.push(frequencies);
+        }
+        Ok(EncoderModel {
+            config,
+            weights,
+            inverse,
+        })
+    }
+
+    /// Its configuration.
+    #[must_use]
+    pub fn config(&self) -> &EncoderConfig {
+        &self.config
+    }
+
+    /// Its parameters.
+    #[must_use]
+    pub fn weights(&self) -> &EncoderWeights {
+        &self.weights
+    }
+
+    /// Whether every linear layer is Q8.
+    #[must_use]
+    pub fn is_q8(&self) -> bool {
+        self.weights
+            .layers
+            .iter()
+            .all(|l| l.linears().iter().all(|p| p.is_q8()))
+    }
+
+    /// The same encoder with every linear layer in Q8.
+    ///
+    /// # Errors
+    ///
+    /// As [`LinearLayer::to_q8`]; `Resource`.
+    pub fn quantize_to_q8(&self) -> Result<EncoderModel> {
+        let mut layers = Vec::new();
+        layers
+            .try_reserve_exact(self.weights.layers.len())
+            .map_err(|_| EncoderError::Resource)?;
+        for layer in &self.weights.layers {
+            layers.push(layer.to_q8()?);
+        }
+        let mut inverse = Vec::new();
+        inverse
+            .try_reserve_exact(self.inverse.len())
+            .map_err(|_| EncoderError::Resource)?;
+        for f in &self.inverse {
+            inverse.push(copy_of(f)?);
+        }
+        Ok(EncoderModel {
+            config: self.config.try_clone()?,
+            weights: EncoderWeights {
+                embeddings: copy_of(&self.weights.embeddings)?,
+                embedding_norm: copy_option(self.weights.embedding_norm.as_ref())?,
+                layers,
+                final_norm: copy_of(&self.weights.final_norm)?,
+            },
+            inverse,
+        })
+    }
+
+    fn admit(&self, token_ids: &[u32]) -> Result<usize> {
+        if token_ids.is_empty() {
+            return Err(EncoderError::EmptySequence);
+        }
+        if token_ids.len() > self.config.max_seq_len {
+            return Err(EncoderError::SequenceTooLong {
+                len: token_ids.len(),
+                limit: self.config.max_seq_len,
+            });
+        }
+        for t in token_ids {
+            if usize::try_from(*t).map_or(true, |i| i >= self.config.vocab_size) {
+                return Err(EncoderError::TokenOutOfRange {
+                    token: *t,
+                    vocab: self.config.vocab_size,
+                });
+            }
+        }
+        Ok(token_ids.len())
+    }
+
+    fn norm(&self, x: &[f32], w: &[f32], out: &mut [f32]) -> Result<()> {
+        match self.config.arch {
+            EncoderArch::UltraBert => rms_norm(x, w, self.config.norm_eps, out),
+            EncoderArch::ModernBert => layer_norm(x, Some(w), None, self.config.norm_eps, out),
+        }
+    }
+
+    fn norm_rows(&self, x: &mut [f32], w: &[f32]) -> Result<()> {
+        let h = self.config.hidden_size;
+        let mut out = zeros(h)?;
+        for r in x.chunks_exact_mut(h) {
+            self.norm(r, w, &mut out)?;
+            r.copy_from_slice(&out);
+        }
+        Ok(())
+    }
+
+    fn activation(&self, v: f32) -> Result<f32> {
+        match self.config.arch {
+            EncoderArch::UltraBert => prim::silu(v).map_err(EncoderError::Primitive),
+            EncoderArch::ModernBert => gelu(v),
+        }
+    }
+
+    /// Every position's final states, `n` rows of `hidden_size`, after the
+    /// final norm; Q8 sums through [`ScalarQ8`].
+    ///
+    /// # Errors
+    ///
+    /// `EmptySequence`, `SequenceTooLong` or `TokenOutOfRange` before any
+    /// computation; `Nonfinite` for a NaN or infinite activation;
+    /// `Primitive` or `Head` from a primitive; `Resource`.
+    pub fn forward_states(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        self.forward_states_with_q8(token_ids, &ScalarQ8)
+    }
+
+    /// [`EncoderModel::forward_states`] with every Q8 layer's integer sums
+    /// and attention's scores and weighted sums from `k`. The order is
+    /// `Session::feed`'s: `k.enter()` first, then the sequence's admission,
+    /// then the layers, each Q8 projection and each attention call entering
+    /// `k` again ([`crate::quant_i8::q8_linear_with`],
+    /// [`Q8Kernels::attn_scores_head`]). The other binary32 parts
+    /// (embeddings, norms, the softmax, activations) are this crate's,
+    /// whatever `k` is, and `k.enter()` guards their floating-point
+    /// environment too. Every backend gives the attention products' bits
+    /// exactly ([`crate::quant_i8`]), so `k` changes no bit of the result.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `k.enter()`, before anything else (an empty or
+    /// over-long sequence included); then as
+    /// [`EncoderModel::forward_states`]; a backend's own refusal.
+    pub fn forward_states_with_q8<K: Q8Kernels + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        k: &K,
+    ) -> Result<Vec<f32>> {
+        k.enter()?;
+        let seq = self.admit(token_ids)?;
+        let h = self.config.hidden_size;
+        let mut x = zeros(mul(seq, h)?)?;
+        for (dst, t) in x.chunks_exact_mut(h).zip(token_ids) {
+            let id = usize::try_from(*t).map_err(|_| EncoderError::Bound)?;
+            dst.copy_from_slice(row(&self.weights.embeddings, id, h)?);
+        }
+        if let Some(n) = &self.weights.embedding_norm {
+            self.norm_rows(&mut x, n)?;
+        }
+        for (l, layer) in self.weights.layers.iter().enumerate() {
+            self.attention(l, layer, &mut x, seq, k)?;
+            self.mlp(layer, &mut x, k)?;
+        }
+        self.norm_rows(&mut x, &self.weights.final_norm)?;
+        finite(&x)?;
+        Ok(x)
+    }
+
+    /// The pooled vector: the mean of [`EncoderModel::forward_states`]
+    /// over every position.
+    ///
+    /// # Errors
+    ///
+    /// As [`EncoderModel::forward_states`].
+    pub fn forward_hidden(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        self.forward_hidden_with_q8(token_ids, &ScalarQ8)
+    }
+
+    /// [`EncoderModel::forward_hidden`] with every Q8 layer's integer sums
+    /// from `k`.
+    ///
+    /// # Errors
+    ///
+    /// As [`EncoderModel::forward_states_with_q8`] (`Kernel` first).
+    pub fn forward_hidden_with_q8<K: Q8Kernels + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        k: &K,
+    ) -> Result<Vec<f32>> {
+        let states = self.forward_states_with_q8(token_ids, k)?;
+        let pooled =
+            head_primitives::mean_span(&states, self.config.hidden_size, 0..token_ids.len())
+                .map_err(EncoderError::Head)?;
+        finite(&pooled)?;
+        Ok(pooled)
+    }
+
+    /// The layer's queries, keys and values for every position, the
+    /// queries and keys rotated at their positions.
+    fn project<K: Q8Kernels + ?Sized>(
+        &self,
+        index: usize,
+        layer: &EncoderLayer,
+        normed: &[f32],
+        seq: usize,
+        k: &K,
+    ) -> Result<[Vec<f32>; 3]> {
+        let width = self.config.hidden_size;
+        let head_dim = self.config.head_dim;
+        let cells = mul(seq, width)?;
+        let mut queries = zeros(cells)?;
+        let mut keys = zeros(cells)?;
+        let mut values = zeros(cells)?;
+        layer
+            .query
+            .forward_batch_with_q8(k, normed, seq, &mut queries)?;
+        layer.key.forward_batch_with_q8(k, normed, seq, &mut keys)?;
+        layer
+            .value
+            .forward_batch_with_q8(k, normed, seq, &mut values)?;
+        let inverse = self.inverse.get(index).ok_or(EncoderError::Shape)?;
+        let mut cos = zeros(inverse.len())?;
+        let mut sin = zeros(inverse.len())?;
+        for i in 0..seq {
+            rotary(inverse, i, &mut cos, &mut sin)?;
+            for head in row_mut(&mut queries, i, width)?.chunks_exact_mut(head_dim) {
+                ops::rope(head, &cos, &sin);
+            }
+            for head in row_mut(&mut keys, i, width)?.chunks_exact_mut(head_dim) {
+                ops::rope(head, &cos, &sin);
+            }
+        }
+        Ok([queries, keys, values])
+    }
+
+    fn attention<K: Q8Kernels + ?Sized>(
+        &self,
+        index: usize,
+        layer: &EncoderLayer,
+        x: &mut [f32],
+        seq: usize,
+        k: &K,
+    ) -> Result<()> {
+        let width = self.config.hidden_size;
+        let head_dim = self.config.head_dim;
+        let mut normed = copy_of(x)?;
+        if let Some(norm) = &layer.pre_attn_norm {
+            self.norm_rows(&mut normed, norm)?;
+        }
+        let [queries, keys, values] = self.project(index, layer, &normed, seq, k)?;
+        // Every head's keys transposed once per layer (coordinate `d` of key
+        // `j` at `d * seq + j` within the head's block), so that a score's
+        // lanes read adjacent keys; the values are read as stored.
+        let keys_t = transpose(&keys, seq, width)?;
+        let head_block = mul(head_dim, seq)?;
+        let scale = 1.0 / prim::sqrt(ops::count(head_dim));
+        let radius = *self
+            .config
+            .layer_window_radii
+            .get(index)
+            .ok_or(EncoderError::Shape)?;
+        let mut scores = zeros(seq)?;
+        let mut mixed_all = zeros(mul(seq, width)?)?;
+        let mut projected_all = zeros(mul(seq, width)?)?;
+        for i in 0..seq {
+            let (first, past) = attended(i, seq, radius)?;
+            let window = past.checked_sub(first).ok_or(EncoderError::Shape)?;
+            let window = scores.get_mut(..window).ok_or(EncoderError::Shape)?;
+            let query = row(&queries, i, width)?;
+            let mixed = row_mut(&mut mixed_all, i, width)?;
+            for (head, out) in mixed.chunks_exact_mut(head_dim).enumerate() {
+                let query_head = row(query, head, head_dim)?;
+                // `ops::dot(q, k_j) * scale` for each `j` in `first..past`,
+                // and below `out[d] += p_j * v_j[d]` over ascending `j` from
+                // +0: the backend's lanes hold keys, then coordinates, each
+                // output's operations in this order (quant_i8, spec).
+                let keys_head = row(&keys_t, head, head_block)?;
+                k.attn_scores_head(query_head, keys_head, seq, first, scale, window)?;
+                k.softmax_slice(window)?;
+                let values_head = values
+                    .get(mul(head, head_dim)?..)
+                    .ok_or(EncoderError::Shape)?;
+                k.attn_weighted_sum_head(window, values_head, width, first, out)?;
+            }
+        }
+        layer
+            .output
+            .forward_batch_with_q8(k, &mixed_all, seq, &mut projected_all)?;
+        for (stream, add) in x.iter_mut().zip(&projected_all) {
+            *stream += add;
+        }
+        Ok(())
+    }
+
+    fn mlp<K: Q8Kernels + ?Sized>(&self, layer: &EncoderLayer, x: &mut [f32], k: &K) -> Result<()> {
+        let h = self.config.hidden_size;
+        let inter = self.config.intermediate_size;
+        let seq = x.len().checked_div(h).ok_or(EncoderError::Shape)?;
+        let mut normed = copy_of(x)?;
+        self.norm_rows(&mut normed, &layer.mlp_norm)?;
+        let mut gate = zeros(mul(seq, inter)?)?;
+        let mut up = zeros(mul(seq, inter)?)?;
+        let mut down = zeros(mul(seq, h)?)?;
+        layer
+            .gate
+            .forward_batch_with_q8(k, &normed, seq, &mut gate)?;
+        layer.up.forward_batch_with_q8(k, &normed, seq, &mut up)?;
+        match self.config.arch {
+            EncoderArch::UltraBert => k.silu_mul_slice(&mut gate, &up)?,
+            EncoderArch::ModernBert => {
+                for (g, u) in gate.iter_mut().zip(&up) {
+                    *g = self.activation(*g)? * u;
+                }
+            }
+        }
+        layer.down.forward_batch_with_q8(k, &gate, seq, &mut down)?;
+        for (xv, p) in x.iter_mut().zip(&down) {
+            *xv += p;
+        }
+        Ok(())
+    }
+}
+
+/// `PyTorch`'s affine `LayerNorm`: a weight, a bias and an epsilon.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AffineNorm {
+    /// Gamma.
+    pub weight: Vec<f32>,
+    /// Beta.
+    pub bias: Vec<f32>,
+    /// Epsilon, positive and finite.
+    pub eps: f32,
+}
+
+impl AffineNorm {
+    fn check(&self, len: usize) -> Result<()> {
+        check_param(&self.weight, len)?;
+        check_param(&self.bias, len)?;
+        if !self.eps.is_finite() || self.eps <= 0.0 {
+            return Err(EncoderError::NonfiniteWeight);
+        }
+        Ok(())
+    }
+
+    fn apply(&self, x: &[f32]) -> Result<Vec<f32>> {
+        let mut out = zeros(x.len())?;
+        layer_norm(x, Some(&self.weight), Some(&self.bias), self.eps, &mut out)?;
+        Ok(out)
+    }
+
+    fn try_clone(&self) -> Result<AffineNorm> {
+        Ok(AffineNorm {
+            weight: copy_of(&self.weight)?,
+            bias: copy_of(&self.bias)?,
+            eps: self.eps,
+        })
+    }
+}
+
+/// `LayerNorm(affine) -> Linear -> GELU -> Linear`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Projection {
+    /// The norm over the input.
+    pub norm: AffineNorm,
+    /// The first linear layer.
+    pub first: LinearLayer,
+    /// The second, over the first's GELU.
+    pub second: LinearLayer,
+}
+
+impl Projection {
+    /// Check it maps `input` values to `output` (the first layer's width
+    /// is its own); returns its output width.
+    fn check(&self, input: usize) -> Result<usize> {
+        self.norm.check(input)?;
+        self.first.check(self.first.rows(), input)?;
+        self.second.check(self.second.rows(), self.first.rows())?;
+        Ok(self.second.rows())
+    }
+
+    /// Its output for `x`.
+    ///
+    /// # Errors
+    ///
+    /// As its layers and primitives.
+    pub fn apply(&self, x: &[f32]) -> Result<Vec<f32>> {
+        self.apply_with_q8(x, &ScalarQ8)
+    }
+
+    /// Its output for `x`, Q8 layers' sums through `k`.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `k.enter()`, first; as its layers and primitives.
+    pub fn apply_with_q8<K: Q8Kernels + ?Sized>(&self, x: &[f32], k: &K) -> Result<Vec<f32>> {
+        k.enter()?;
+        let normed = self.norm.apply(x)?;
+        let mut hidden = self.first.apply_with_q8(k, &normed)?;
+        gelu_in_place(&mut hidden)?;
+        self.second.apply_with_q8(k, &hidden)
+    }
+
+    fn to_q8(&self) -> Result<Projection> {
+        Ok(Projection {
+            norm: self.norm.try_clone()?,
+            first: self.first.to_q8()?,
+            second: self.second.to_q8()?,
+        })
+    }
+
+    fn try_clone(&self) -> Result<Projection> {
+        Ok(Projection {
+            norm: self.norm.try_clone()?,
+            first: self.first.try_clone()?,
+            second: self.second.try_clone()?,
+        })
+    }
+}
+
+/// One classifier head over the pooled vector.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClassifierHead {
+    /// One linear layer.
+    Linear(LinearLayer),
+    /// `LayerNorm -> Linear -> GELU -> Linear`.
+    Mlp(Projection),
+}
+
+impl ClassifierHead {
+    fn check(&self, hidden: usize) -> Result<usize> {
+        match self {
+            ClassifierHead::Linear(l) => {
+                l.check(l.rows(), hidden)?;
+                Ok(l.rows())
+            }
+            ClassifierHead::Mlp(p) => p.check(hidden),
+        }
+    }
+
+    /// Its logits for a pooled vector.
+    ///
+    /// # Errors
+    ///
+    /// As its layers and primitives.
+    pub fn logits(&self, pooled: &[f32]) -> Result<Vec<f32>> {
+        self.logits_with_q8(pooled, &ScalarQ8)
+    }
+
+    /// Its logits for a pooled vector, Q8 layers' sums through `k`.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `k.enter()`, first; as its layers and primitives.
+    pub fn logits_with_q8<K: Q8Kernels + ?Sized>(&self, pooled: &[f32], k: &K) -> Result<Vec<f32>> {
+        k.enter()?;
+        match self {
+            ClassifierHead::Linear(l) => l.apply_with_q8(k, pooled),
+            ClassifierHead::Mlp(p) => p.apply_with_q8(pooled, k),
+        }
+    }
+
+    fn to_q8(&self) -> Result<ClassifierHead> {
+        Ok(match self {
+            ClassifierHead::Linear(l) => ClassifierHead::Linear(l.to_q8()?),
+            ClassifierHead::Mlp(p) => ClassifierHead::Mlp(p.to_q8()?),
+        })
+    }
+
+    fn try_clone(&self) -> Result<ClassifierHead> {
+        Ok(match self {
+            ClassifierHead::Linear(l) => ClassifierHead::Linear(l.try_clone()?),
+            ClassifierHead::Mlp(p) => ClassifierHead::Mlp(p.try_clone()?),
+        })
+    }
+}
+
+/// The trunk every head of a [`MultiHeadClassifier`] may share:
+/// `LayerNorm(GELU(dense(pooled)))`, that is `Linear(hidden -> m) -> GELU ->
+/// LayerNorm(m, affine)`, computed once per pooled vector. The unified
+/// `V1+A2` head's `dense`, activation and `norm`, with `m = hidden` and the
+/// norm's epsilon [`HEAD_NORM_EPS`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeadTrunk {
+    /// `m` by `hidden`; its outputs go through the erf-form GELU.
+    pub dense: LinearLayer,
+    /// The affine `LayerNorm` over the `m` activated values.
+    pub norm: AffineNorm,
+}
+
+impl HeadTrunk {
+    /// Check it reads `hidden` values; returns its output width `m`.
+    fn check(&self, hidden: usize) -> Result<usize> {
+        let mid = self.dense.rows();
+        self.dense.check(mid, hidden)?;
+        self.norm.check(mid)?;
+        Ok(mid)
+    }
+
+    /// Its output for a pooled vector: `norm(GELU(dense(pooled)))`.
+    ///
+    /// # Errors
+    ///
+    /// As its layer, the GELU and the norm.
+    pub fn apply(&self, pooled: &[f32]) -> Result<Vec<f32>> {
+        self.apply_with_q8(pooled, &ScalarQ8)
+    }
+
+    /// Its output for a pooled vector, a Q8 dense layer's sums through `k`.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `k.enter()`, first; as its layer, the GELU and the
+    /// norm.
+    pub fn apply_with_q8<K: Q8Kernels + ?Sized>(&self, pooled: &[f32], k: &K) -> Result<Vec<f32>> {
+        k.enter()?;
+        let mut hidden = self.dense.apply_with_q8(k, pooled)?;
+        gelu_in_place(&mut hidden)?;
+        self.norm.apply(&hidden)
+    }
+
+    fn to_q8(&self) -> Result<HeadTrunk> {
+        Ok(HeadTrunk {
+            dense: self.dense.to_q8()?,
+            norm: self.norm.try_clone()?,
+        })
+    }
+
+    fn try_clone(&self) -> Result<HeadTrunk> {
+        Ok(HeadTrunk {
+            dense: self.dense.try_clone()?,
+            norm: self.norm.try_clone()?,
+        })
+    }
+}
+
+/// A head and its name (a question set's question, for example).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedHead {
+    /// Its name: nonempty, unique in its classifier.
+    pub name: String,
+    /// The head.
+    pub head: ClassifierHead,
+}
+
+/// Named heads over one encoder's pooled vector, read directly or through
+/// one shared [`HeadTrunk`] (`UltraBERT`'s unified `V1+A2`: a trunk and one
+/// linear head per question set).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiHeadClassifier {
+    hidden: usize,
+    trunk: Option<HeadTrunk>,
+    heads: Vec<NamedHead>,
+}
+
+impl MultiHeadClassifier {
+    /// Heads over a pooled vector `hidden` wide, each reading it directly.
+    ///
+    /// # Errors
+    ///
+    /// `HeadCount` for no head, too many, or a head whose outputs are past
+    /// `ENCODER_HEAD_OUTPUTS_MAX`; `HeadName` for an empty or repeated
+    /// name; `Shape` or `NonfiniteWeight` from a head's parameters (a head
+    /// that does not read `hidden` values included).
+    pub fn new(hidden: usize, heads: Vec<NamedHead>) -> Result<MultiHeadClassifier> {
+        MultiHeadClassifier::build(hidden, None, heads)
+    }
+
+    /// Heads behind a shared trunk: the trunk reads the pooled vector,
+    /// `hidden` wide, once, and every head reads the trunk's `m` outputs.
+    ///
+    /// # Errors
+    ///
+    /// As [`MultiHeadClassifier::new`], every head checked against `m`;
+    /// `Shape` or `NonfiniteWeight` from the trunk (a dense layer that does
+    /// not read `hidden` values, a norm that is not `m` long, a NaN or
+    /// infinite parameter, an epsilon that is not positive and finite).
+    pub fn with_trunk(
+        hidden: usize,
+        trunk: HeadTrunk,
+        heads: Vec<NamedHead>,
+    ) -> Result<MultiHeadClassifier> {
+        MultiHeadClassifier::build(hidden, Some(trunk), heads)
+    }
+
+    fn build(
+        hidden: usize,
+        trunk: Option<HeadTrunk>,
+        heads: Vec<NamedHead>,
+    ) -> Result<MultiHeadClassifier> {
+        if heads.is_empty() || heads.len() > ENCODER_HEADS_MAX {
+            return Err(EncoderError::HeadCount);
+        }
+        let width = match &trunk {
+            Some(t) => t.check(hidden)?,
+            None => hidden,
+        };
+        for (i, h) in heads.iter().enumerate() {
+            if h.name.is_empty() || heads.iter().take(i).any(|o| o.name == h.name) {
+                return Err(EncoderError::HeadName);
+            }
+            let outputs = h.head.check(width)?;
+            if outputs > ENCODER_HEAD_OUTPUTS_MAX {
+                return Err(EncoderError::HeadCount);
+            }
+        }
+        Ok(MultiHeadClassifier {
+            hidden,
+            trunk,
+            heads,
+        })
+    }
+
+    /// The pooled width it reads.
+    #[must_use]
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    /// The shared trunk, if any.
+    #[must_use]
+    pub fn trunk(&self) -> Option<&HeadTrunk> {
+        self.trunk.as_ref()
+    }
+
+    /// Its heads, in order.
+    #[must_use]
+    pub fn heads(&self) -> &[NamedHead] {
+        &self.heads
+    }
+
+    /// `f` over what the heads read: the trunk's output, computed once, or
+    /// the pooled vector itself.
+    fn read<T, K: Q8Kernels + ?Sized>(
+        &self,
+        pooled: &[f32],
+        k: &K,
+        f: impl FnOnce(&[f32]) -> Result<T>,
+    ) -> Result<T> {
+        if pooled.len() != self.hidden {
+            return Err(EncoderError::Shape);
+        }
+        match &self.trunk {
+            Some(t) => f(&t.apply_with_q8(pooled, k)?),
+            None => f(pooled),
+        }
+    }
+
+    /// Every head's logits, in order.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` for a pooled vector of the wrong width; as the trunk and the
+    /// heads.
+    pub fn logits(&self, pooled: &[f32]) -> Result<Vec<Vec<f32>>> {
+        self.logits_with_q8(pooled, &ScalarQ8)
+    }
+
+    /// Every head's logits, in order, Q8 layers' sums through `k`.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `k.enter()`, first; as
+    /// [`MultiHeadClassifier::logits`].
+    pub fn logits_with_q8<K: Q8Kernels + ?Sized>(
+        &self,
+        pooled: &[f32],
+        k: &K,
+    ) -> Result<Vec<Vec<f32>>> {
+        k.enter()?;
+        self.read(pooled, k, |x| {
+            let mut out = Vec::new();
+            out.try_reserve_exact(self.heads.len())
+                .map_err(|_| EncoderError::Resource)?;
+            for h in &self.heads {
+                out.push(h.head.logits_with_q8(x, k)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// One head's logits, by name.
+    ///
+    /// # Errors
+    ///
+    /// `HeadName` if no head has that name; as [`MultiHeadClassifier::logits`].
+    pub fn head_logits(&self, name: &str, pooled: &[f32]) -> Result<Vec<f32>> {
+        self.head_logits_with_q8(name, pooled, &ScalarQ8)
+    }
+
+    /// One head's logits, by name, Q8 layers' sums through `k`.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `k.enter()`, first; as
+    /// [`MultiHeadClassifier::head_logits`].
+    pub fn head_logits_with_q8<K: Q8Kernels + ?Sized>(
+        &self,
+        name: &str,
+        pooled: &[f32],
+        k: &K,
+    ) -> Result<Vec<f32>> {
+        k.enter()?;
+        if pooled.len() != self.hidden {
+            return Err(EncoderError::Shape);
+        }
+        let head = &self
+            .heads
+            .iter()
+            .find(|h| h.name == name)
+            .ok_or(EncoderError::HeadName)?
+            .head;
+        self.read(pooled, k, |x| head.logits_with_q8(x, k))
+    }
+
+    /// The same heads (and trunk) with every linear layer in Q8; the
+    /// trunk's norm stays binary32.
+    ///
+    /// # Errors
+    ///
+    /// As [`LinearLayer::to_q8`]; `Resource`.
+    pub fn quantize_to_q8(&self) -> Result<MultiHeadClassifier> {
+        self.copy(true)
+    }
+
+    fn try_clone(&self) -> Result<MultiHeadClassifier> {
+        self.copy(false)
+    }
+
+    /// A copy, its linear layers converted to Q8 or kept as they are.
+    fn copy(&self, q8: bool) -> Result<MultiHeadClassifier> {
+        let trunk = match &self.trunk {
+            Some(t) if q8 => Some(t.to_q8()?),
+            Some(t) => Some(t.try_clone()?),
+            None => None,
+        };
+        let mut heads = Vec::new();
+        heads
+            .try_reserve_exact(self.heads.len())
+            .map_err(|_| EncoderError::Resource)?;
+        for h in &self.heads {
+            let mut name = String::new();
+            name.try_reserve_exact(h.name.len())
+                .map_err(|_| EncoderError::Resource)?;
+            name.push_str(&h.name);
+            let head = if q8 {
+                h.head.to_q8()?
+            } else {
+                h.head.try_clone()?
+            };
+            heads.push(NamedHead { name, head });
+        }
+        Ok(MultiHeadClassifier {
+            hidden: self.hidden,
+            trunk,
+            heads,
+        })
+    }
+}
+
+/// An encoder and its named heads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiHeadModel {
+    encoder: EncoderModel,
+    classifier: MultiHeadClassifier,
+}
+
+impl MultiHeadModel {
+    /// The two, their widths checked.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` if the classifier does not read the encoder's width.
+    pub fn new(encoder: EncoderModel, classifier: MultiHeadClassifier) -> Result<MultiHeadModel> {
+        if classifier.hidden != encoder.config.hidden_size {
+            return Err(EncoderError::Shape);
+        }
+        Ok(MultiHeadModel {
+            encoder,
+            classifier,
+        })
+    }
+
+    /// The encoder.
+    #[must_use]
+    pub fn encoder(&self) -> &EncoderModel {
+        &self.encoder
+    }
+
+    /// The heads.
+    #[must_use]
+    pub fn classifier(&self) -> &MultiHeadClassifier {
+        &self.classifier
+    }
+
+    /// Every head's logits for one sequence.
+    ///
+    /// # Errors
+    ///
+    /// As [`EncoderModel::forward_hidden`] and [`MultiHeadClassifier::logits`].
+    pub fn classify(&self, token_ids: &[u32]) -> Result<Vec<Vec<f32>>> {
+        self.classify_with_q8(token_ids, &ScalarQ8)
+    }
+
+    /// Every head's logits for one sequence, every Q8 layer's (encoder's
+    /// and heads') sums through `k`.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `k.enter()`, before anything else; as
+    /// [`MultiHeadModel::classify`].
+    pub fn classify_with_q8<K: Q8Kernels + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        k: &K,
+    ) -> Result<Vec<Vec<f32>>> {
+        k.enter()?;
+        let pooled = self.encoder.forward_hidden_with_q8(token_ids, k)?;
+        self.classifier.logits_with_q8(&pooled, k)
+    }
+
+    /// The same model with every linear layer in Q8.
+    ///
+    /// # Errors
+    ///
+    /// As the two parts' `quantize_to_q8`.
+    pub fn quantize_to_q8(&self) -> Result<MultiHeadModel> {
+        Ok(MultiHeadModel {
+            encoder: self.encoder.quantize_to_q8()?,
+            classifier: self.classifier.quantize_to_q8()?,
+        })
+    }
+
+    /// The same model with the encoder's linear layers in Q8 and the
+    /// classifier (trunk and heads) copied as it is, so binary32 heads stay
+    /// binary32: the recommended default (see the module's documentation).
+    ///
+    /// # Errors
+    ///
+    /// As [`EncoderModel::quantize_to_q8`]; `Resource`.
+    pub fn quantize_encoder_to_q8(&self) -> Result<MultiHeadModel> {
+        Ok(MultiHeadModel {
+            encoder: self.encoder.quantize_to_q8()?,
+            classifier: self.classifier.try_clone()?,
+        })
+    }
+}
+
+/// The dynamic option head: a scene scored against options (see the
+/// module's documentation).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OptionHead {
+    hidden: usize,
+    proj: usize,
+    scene: Projection,
+    option: Projection,
+    scorer_first: LinearLayer,
+    scorer_second: LinearLayer,
+    norm_eps: f32,
+}
+
+impl OptionHead {
+    /// The head over a pooled vector `hidden` wide: `scene` and `option`
+    /// each map it to the projection width `p` (`LayerNorm(hidden) ->
+    /// Linear(hidden -> inner) -> GELU -> Linear(inner -> p)`, each
+    /// projection's inner width its own), `scorer_first` is `p` by `4p` and
+    /// `scorer_second` 1 by `p`; `norm_eps` is the parameter-free norms'
+    /// epsilon ([`HEAD_NORM_EPS`] in `PyTorch`).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` for any layer of the wrong size (two projections to
+    /// different widths included), `NonfiniteWeight` for a NaN or infinite
+    /// parameter or epsilon, `Bound` if `4p` overflows.
+    pub fn new(
+        hidden: usize,
+        scene: Projection,
+        option: Projection,
+        scorer_first: LinearLayer,
+        scorer_second: LinearLayer,
+        norm_eps: f32,
+    ) -> Result<OptionHead> {
+        let proj = scene.check(hidden)?;
+        if option.check(hidden)? != proj {
+            return Err(EncoderError::Shape);
+        }
+        scorer_first.check(proj, mul(proj, 4)?)?;
+        scorer_second.check(1, proj)?;
+        if !norm_eps.is_finite() || norm_eps <= 0.0 {
+            return Err(EncoderError::NonfiniteWeight);
+        }
+        Ok(OptionHead {
+            hidden,
+            proj,
+            scene,
+            option,
+            scorer_first,
+            scorer_second,
+            norm_eps,
+        })
+    }
+
+    /// The pooled width it reads.
+    #[must_use]
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    /// The projection width `p`: an option vector's length.
+    #[must_use]
+    pub fn proj_size(&self) -> usize {
+        self.proj
+    }
+
+    /// The scene's projection.
+    #[must_use]
+    pub fn scene_projection(&self) -> &Projection {
+        &self.scene
+    }
+
+    /// The option's projection.
+    #[must_use]
+    pub fn option_projection(&self) -> &Projection {
+        &self.option
+    }
+
+    /// The scorer's first layer, `p` by `4p`.
+    #[must_use]
+    pub fn scorer_first(&self) -> &LinearLayer {
+        &self.scorer_first
+    }
+
+    /// The scorer's second layer, 1 by `p`.
+    #[must_use]
+    pub fn scorer_second(&self) -> &LinearLayer {
+        &self.scorer_second
+    }
+
+    /// The parameter-free norms' epsilon.
+    #[must_use]
+    pub fn norm_eps(&self) -> f32 {
+        self.norm_eps
+    }
+
+    fn plain_norm(&self, x: &[f32]) -> Result<Vec<f32>> {
+        let mut out = zeros(x.len())?;
+        layer_norm(x, None, None, self.norm_eps, &mut out)?;
+        Ok(out)
+    }
+
+    /// `s = ln_s(scene_proj(pooled))`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` for a pooled vector of the wrong width; as its layers.
+    pub fn scene_vector(&self, pooled: &[f32]) -> Result<Vec<f32>> {
+        self.scene_vector_with_q8(pooled, &ScalarQ8)
+    }
+
+    /// `s = ln_s(scene_proj(pooled))`, Q8 layers' sums through `k`.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `k.enter()`, first; as [`OptionHead::scene_vector`].
+    pub fn scene_vector_with_q8<K: Q8Kernels + ?Sized>(
+        &self,
+        pooled: &[f32],
+        k: &K,
+    ) -> Result<Vec<f32>> {
+        k.enter()?;
+        if pooled.len() != self.hidden {
+            return Err(EncoderError::Shape);
+        }
+        self.plain_norm(&self.scene.apply_with_q8(pooled, k)?)
+    }
+
+    /// `a = ln_a(opt_proj(pooled))`: an option's vector, cached by callers.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` for a pooled vector of the wrong width; as its layers.
+    pub fn option_vector(&self, pooled: &[f32]) -> Result<Vec<f32>> {
+        self.option_vector_with_q8(pooled, &ScalarQ8)
+    }
+
+    /// `a = ln_a(opt_proj(pooled))`, Q8 layers' sums through `k`.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `k.enter()`, first; as [`OptionHead::option_vector`].
+    pub fn option_vector_with_q8<K: Q8Kernels + ?Sized>(
+        &self,
+        pooled: &[f32],
+        k: &K,
+    ) -> Result<Vec<f32>> {
+        k.enter()?;
+        if pooled.len() != self.hidden {
+            return Err(EncoderError::Shape);
+        }
+        self.plain_norm(&self.option.apply_with_q8(pooled, k)?)
+    }
+
+    /// `scorer([s, a, s * a, |s - a|])`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` unless both are `p` long, `Nonfinite` for a NaN or infinite
+    /// value; as its layers.
+    pub fn score(&self, s: &[f32], a: &[f32]) -> Result<f32> {
+        self.score_with_q8(s, a, &ScalarQ8)
+    }
+
+    /// `scorer([s, a, s * a, |s - a|])`, Q8 layers' sums through `k`.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `k.enter()`, first; as [`OptionHead::score`].
+    pub fn score_with_q8<K: Q8Kernels + ?Sized>(&self, s: &[f32], a: &[f32], k: &K) -> Result<f32> {
+        k.enter()?;
+        if s.len() != self.proj || a.len() != self.proj {
+            return Err(EncoderError::Shape);
+        }
+        finite(s)?;
+        finite(a)?;
+        let mut features = Vec::new();
+        features
+            .try_reserve_exact(mul(self.proj, 4)?)
+            .map_err(|_| EncoderError::Resource)?;
+        features.extend_from_slice(s);
+        features.extend_from_slice(a);
+        features.extend(s.iter().zip(a).map(|(x, y)| x * y));
+        features.extend(s.iter().zip(a).map(|(x, y)| (x - y).abs()));
+        let mut hidden = self.scorer_first.apply_with_q8(k, &features)?;
+        gelu_in_place(&mut hidden)?;
+        let out = self.scorer_second.apply_with_q8(k, &hidden)?;
+        match out.as_slice() {
+            [score] => Ok(*score),
+            _ => Err(EncoderError::Shape),
+        }
+    }
+
+    /// The same head with every linear layer in Q8.
+    ///
+    /// # Errors
+    ///
+    /// As [`LinearLayer::to_q8`]; `Resource`.
+    pub fn quantize_to_q8(&self) -> Result<OptionHead> {
+        Ok(OptionHead {
+            hidden: self.hidden,
+            proj: self.proj,
+            scene: self.scene.to_q8()?,
+            option: self.option.to_q8()?,
+            scorer_first: self.scorer_first.to_q8()?,
+            scorer_second: self.scorer_second.to_q8()?,
+            norm_eps: self.norm_eps,
+        })
+    }
+
+    fn try_clone(&self) -> Result<OptionHead> {
+        Ok(OptionHead {
+            hidden: self.hidden,
+            proj: self.proj,
+            scene: self.scene.try_clone()?,
+            option: self.option.try_clone()?,
+            scorer_first: self.scorer_first.try_clone()?,
+            scorer_second: self.scorer_second.try_clone()?,
+            norm_eps: self.norm_eps,
+        })
+    }
+}
+
+/// An encoder and its option head (`ModernBERT`'s `horizon-small`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OptionModel {
+    encoder: EncoderModel,
+    head: OptionHead,
+}
+
+impl OptionModel {
+    /// The two, their widths checked.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` if the head does not read the encoder's width.
+    pub fn new(encoder: EncoderModel, head: OptionHead) -> Result<OptionModel> {
+        if head.hidden != encoder.config.hidden_size {
+            return Err(EncoderError::Shape);
+        }
+        Ok(OptionModel { encoder, head })
+    }
+
+    /// The encoder.
+    #[must_use]
+    pub fn encoder(&self) -> &EncoderModel {
+        &self.encoder
+    }
+
+    /// The head.
+    #[must_use]
+    pub fn head(&self) -> &OptionHead {
+        &self.head
+    }
+
+    /// One option's vector, to cache: `a` for the option's tokens.
+    ///
+    /// # Errors
+    ///
+    /// As [`EncoderModel::forward_hidden`] and [`OptionHead::option_vector`].
+    pub fn encode_option(&self, opt_token_ids: &[u32]) -> Result<Vec<f32>> {
+        self.encode_option_with_q8(opt_token_ids, &ScalarQ8)
+    }
+
+    /// One option's vector, to cache, every Q8 layer's sums through `k`.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `k.enter()`, before anything else; as
+    /// [`OptionModel::encode_option`].
+    pub fn encode_option_with_q8<K: Q8Kernels + ?Sized>(
+        &self,
+        opt_token_ids: &[u32],
+        k: &K,
+    ) -> Result<Vec<f32>> {
+        k.enter()?;
+        let pooled = self.encoder.forward_hidden_with_q8(opt_token_ids, k)?;
+        self.head.option_vector_with_q8(&pooled, k)
+    }
+
+    /// One scene's score against each cached option vector, in order. The
+    /// options are checked before the scene is encoded.
+    ///
+    /// # Errors
+    ///
+    /// `Options` for no option or more than `ENCODER_OPTIONS_MAX`; `Shape`
+    /// or `Nonfinite` for an option vector; as
+    /// [`EncoderModel::forward_hidden`] and [`OptionHead::score`].
+    pub fn score_scene_against_options(
+        &self,
+        scene_token_ids: &[u32],
+        cached_options: &[Vec<f32>],
+    ) -> Result<Vec<f32>> {
+        self.score_scene_against_options_with_q8(scene_token_ids, cached_options, &ScalarQ8)
+    }
+
+    /// One scene's score against each cached option vector, in order, every
+    /// Q8 layer's sums through `k`. `k.enter()` first, then the options
+    /// are checked, then the scene is encoded.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `k.enter()`, before anything else; as
+    /// [`OptionModel::score_scene_against_options`].
+    pub fn score_scene_against_options_with_q8<K: Q8Kernels + ?Sized>(
+        &self,
+        scene_token_ids: &[u32],
+        cached_options: &[Vec<f32>],
+        k: &K,
+    ) -> Result<Vec<f32>> {
+        k.enter()?;
+        if cached_options.is_empty() || cached_options.len() > ENCODER_OPTIONS_MAX {
+            return Err(EncoderError::Options);
+        }
+        for a in cached_options {
+            if a.len() != self.head.proj {
+                return Err(EncoderError::Shape);
+            }
+            finite(a)?;
+        }
+        let pooled = self.encoder.forward_hidden_with_q8(scene_token_ids, k)?;
+        let s = self.head.scene_vector_with_q8(&pooled, k)?;
+        let mut scores = Vec::new();
+        scores
+            .try_reserve_exact(cached_options.len())
+            .map_err(|_| EncoderError::Resource)?;
+        for a in cached_options {
+            scores.push(self.head.score_with_q8(&s, a, k)?);
+        }
+        Ok(scores)
+    }
+
+    /// The same model with every linear layer in Q8.
+    ///
+    /// # Errors
+    ///
+    /// As the two parts' `quantize_to_q8`.
+    pub fn quantize_to_q8(&self) -> Result<OptionModel> {
+        Ok(OptionModel {
+            encoder: self.encoder.quantize_to_q8()?,
+            head: self.head.quantize_to_q8()?,
+        })
+    }
+
+    /// The same model with the encoder's linear layers in Q8 and the option
+    /// head copied as it is, so a binary32 head stays binary32: the
+    /// recommended default (see the module's documentation).
+    ///
+    /// # Errors
+    ///
+    /// As [`EncoderModel::quantize_to_q8`]; `Resource`.
+    pub fn quantize_encoder_to_q8(&self) -> Result<OptionModel> {
+        Ok(OptionModel {
+            encoder: self.encoder.quantize_to_q8()?,
+            head: self.head.try_clone()?,
+        })
+    }
+}
+
+/// A vector of `len` finite values from a checkpoint (`F32` or `BF16`).
+///
+/// # Errors
+///
+/// `Safetensors` from the read, `Shape` unless its shape is `[len]`.
+pub fn load_vector(set: &ShardSet<'_>, name: &str, len: usize) -> Result<Vec<f32>> {
+    let t = set
+        .tensor(name)
+        .ok_or(EncoderError::Safetensors(SafetensorsError::Missing))?;
+    if t.shape() != [len] {
+        return Err(EncoderError::Shape);
+    }
+    t.to_f32().map_err(EncoderError::Safetensors)
+}
+
+/// A binary32 linear layer from a checkpoint: a `[rows, cols]` weight
+/// (`F32` or `BF16`, widened exactly) and an optional `[rows]` bias.
+///
+/// # Errors
+///
+/// `Safetensors` from a read, `Shape` for a tensor of another shape; as
+/// [`LinearLayer::f32`].
+pub fn load_linear(
+    set: &ShardSet<'_>,
+    weight: &str,
+    bias: Option<&str>,
+    rows: usize,
+    cols: usize,
+) -> Result<LinearLayer> {
+    let t = set
+        .tensor(weight)
+        .ok_or(EncoderError::Safetensors(SafetensorsError::Missing))?;
+    if t.shape() != [rows, cols] {
+        return Err(EncoderError::Shape);
+    }
+    let w = t.to_f32().map_err(EncoderError::Safetensors)?;
+    let b = bias.map(|n| load_vector(set, n, rows)).transpose()?;
+    LinearLayer::f32(w, b, rows, cols)
+}
+
+/// A Q8 linear layer from a checkpoint: an `I8` `[rows, cols]` weight, a
+/// `[rows]` scale vector and an optional `[rows]` bias.
+///
+/// # Errors
+///
+/// `Safetensors` from a read, `Shape` for a tensor of another shape; as
+/// [`Q8Matrix::from_parts`].
+pub fn load_q8_linear(
+    set: &ShardSet<'_>,
+    weight: &str,
+    scales: &str,
+    bias: Option<&str>,
+    rows: usize,
+    cols: usize,
+) -> Result<LinearLayer> {
+    let t = set
+        .tensor(weight)
+        .ok_or(EncoderError::Safetensors(SafetensorsError::Missing))?;
+    if t.shape() != [rows, cols] {
+        return Err(EncoderError::Shape);
+    }
+    let w = t.to_i8().map_err(EncoderError::Safetensors)?;
+    let s = load_vector(set, scales, rows)?;
+    let matrix = Q8Matrix::from_parts(w, s, rows, cols)?;
+    let bias = bias.map(|n| load_vector(set, n, rows)).transpose()?;
+    let layer = LinearLayer::Q8 { matrix, bias };
+    layer.check(rows, cols)?;
+    Ok(layer)
+}
+
+// ---------------------------------------------------------------------------
+// Pre-quantized checkpoints.
+// ---------------------------------------------------------------------------
+
+/// The suffix of a pre-quantized weight's scale tensor: the `I8` weight `W`
+/// is read with the `F32` `[rows]` tensor `W.q8_scale` beside it.
+pub const Q8_SCALE_SUFFIX: &str = ".q8_scale";
+
+/// How the linear layers' weights are read from a checkpoint
+/// ([`load_linear_as`], [`load_linear_slice_as`]). Biases are binary32 in
+/// every mode, and in every mode a `.q8_scale` beside a weight or a bias read
+/// as binary32 is `OrphanScale`. Embeddings and norms are read by
+/// [`load_vector`] whatever the mode; [`check_q8_pairs`] refuses a scale
+/// beside one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WeightLoadMode {
+    /// `F32` or `BF16` weights, widened exactly ([`load_linear`],
+    /// [`load_linear_slice`]); an `I8` weight is `Safetensors(WrongDtype)`.
+    FloatOnly,
+    /// Pre-quantized weights only ([`load_linear_q8`],
+    /// [`load_linear_q8_slice`]); an `F32` or `BF16` weight is
+    /// `Safetensors(WrongDtype)`.
+    Q8Only,
+    /// Each weight by its own type: `I8` with its scale as `Q8Only` reads
+    /// it, `F32` or `BF16` as `FloatOnly` does.
+    Auto,
+}
+
+/// `weight` and the suffix, allocated fallibly.
+fn scale_name(weight: &str) -> Result<String> {
+    let mut name = String::new();
+    name.try_reserve_exact(weight.len().saturating_add(Q8_SCALE_SUFFIX.len()))
+        .map_err(|_| EncoderError::Resource)?;
+    name.push_str(weight);
+    name.push_str(Q8_SCALE_SUFFIX);
+    Ok(name)
+}
+
+/// Refuse a `.q8_scale` beside a tensor about to be read as binary32.
+fn refuse_orphan_scale(set: &ShardSet<'_>, name: &str) -> Result<()> {
+    if set.tensor(&scale_name(name)?).is_some() {
+        return Err(EncoderError::OrphanScale);
+    }
+    Ok(())
+}
+
+/// Rows `start..start + rows` of a tensor of `total` rows: at least one
+/// row, the end within `total`.
+fn row_range(total: usize, start: usize, rows: usize) -> Result<Range<usize>> {
+    if rows == 0 {
+        return Err(EncoderError::Shape);
+    }
+    let end = start.checked_add(rows).ok_or(EncoderError::Bound)?;
+    if end > total {
+        return Err(EncoderError::Shape);
+    }
+    Ok(start..end)
+}
+
+/// The rows of a matrix `cols` wide as a range of its elements.
+fn element_range(rows: &Range<usize>, cols: usize) -> Result<Range<usize>> {
+    Ok(mul(rows.start, cols)?..mul(rows.end, cols)?)
+}
+
+/// The `[total, cols]` weight's row count, or `Shape`.
+fn matrix_rows(shape: &[usize], cols: usize) -> Result<usize> {
+    match shape {
+        [total, c] if *c == cols => Ok(*total),
+        _ => Err(EncoderError::Shape),
+    }
+}
+
+/// Whether every little-endian binary32 in `bytes` is a usable Q8 scale:
+/// finite and above zero, as [`Q8Matrix::from_parts`] requires (so `-0` is
+/// refused and a positive subnormal admitted).
+fn scales_admitted(bytes: &[u8]) -> bool {
+    let (scales, rest) = bytes.as_chunks::<4>();
+    rest.is_empty()
+        && scales.iter().all(|c| {
+            let s = f32::from_le_bytes(*c);
+            s.is_finite() && s > 0.0
+        })
+}
+
+/// The `I8` byte of -128, which the symmetric range never writes.
+const Q8_FORBIDDEN_BYTE: u8 = i8::MIN.cast_unsigned();
+
+/// Rows `range` of a `[total]` bias, read as [`load_vector`] reads it, with
+/// no scale beside it.
+fn bias_rows(
+    set: &ShardSet<'_>,
+    name: &str,
+    total: usize,
+    range: Range<usize>,
+) -> Result<Vec<f32>> {
+    refuse_orphan_scale(set, name)?;
+    let all = load_vector(set, name, total)?;
+    copy_of(all.get(range).ok_or(EncoderError::Shape)?)
+}
+
+/// Rows `start..start + rows` of the `I8` weight and of its scale: the
+/// whole tensor and the whole scale vector are checked first, so a
+/// malformed row anywhere refuses every slice of it. With `whole`, the
+/// weight must be exactly `[rows, cols]`.
+fn q8_rows(
+    set: &ShardSet<'_>,
+    weight: &str,
+    bias: Option<&str>,
+    start: usize,
+    rows: usize,
+    cols: usize,
+    whole: bool,
+) -> Result<LinearLayer> {
+    let t = set
+        .tensor(weight)
+        .ok_or(EncoderError::Safetensors(SafetensorsError::Missing))?;
+    if t.dtype() != Dtype::I8 {
+        return Err(EncoderError::Safetensors(SafetensorsError::WrongDtype));
+    }
+    let total = matrix_rows(t.shape(), cols)?;
+    if whole && total != rows {
+        return Err(EncoderError::Shape);
+    }
+    let range = row_range(total, start, rows)?;
+    let s = set
+        .tensor(&scale_name(weight)?)
+        .ok_or(EncoderError::Safetensors(SafetensorsError::Missing))?;
+    if s.dtype() != Dtype::F32 {
+        return Err(EncoderError::Safetensors(SafetensorsError::WrongDtype));
+    }
+    if s.shape() != [total] {
+        return Err(EncoderError::Shape);
+    }
+    if t.bytes().contains(&Q8_FORBIDDEN_BYTE) {
+        return Err(EncoderError::QuantRange);
+    }
+    if !scales_admitted(s.bytes()) {
+        return Err(EncoderError::QuantScale);
+    }
+    let bias = bias
+        .map(|n| bias_rows(set, n, total, range.clone()))
+        .transpose()?;
+    let stored = t
+        .bytes()
+        .get(element_range(&range, cols)?)
+        .ok_or(EncoderError::Shape)?;
+    let mut weights = Vec::new();
+    weights
+        .try_reserve_exact(stored.len())
+        .map_err(|_| EncoderError::Resource)?;
+    weights.extend(stored.iter().map(|b| i8::from_le_bytes([*b])));
+    let scale_bytes = s
+        .bytes()
+        .get(mul(range.start, 4)?..mul(range.end, 4)?)
+        .ok_or(EncoderError::Shape)?;
+    let mut scales = Vec::new();
+    scales
+        .try_reserve_exact(rows)
+        .map_err(|_| EncoderError::Resource)?;
+    scales.extend(
+        scale_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c)),
+    );
+    let matrix = Q8Matrix::from_parts(weights, scales, rows, cols)?;
+    let layer = LinearLayer::Q8 { matrix, bias };
+    layer.check(rows, cols)?;
+    Ok(layer)
+}
+
+/// A pre-quantized linear layer: the `I8` `[rows, cols]` weight
+/// `weight_name`, its `F32` `[rows]` scales `weight_name.q8_scale`, and an
+/// optional `[rows]` bias (`F32` or `BF16`, finite), read straight into
+/// [`LinearLayer::Q8`] with no binary32 copy of the weight.
+///
+/// # Errors
+///
+/// In this order: `Safetensors(Missing)` for no weight,
+/// `Safetensors(WrongDtype)` for a weight that is not `I8`, `Shape` unless it
+/// is `[rows, cols]`; `Safetensors(Missing)` for no scale,
+/// `Safetensors(WrongDtype)` for a scale that is not `F32`, `Shape` unless it
+/// is `[rows]`; `QuantRange` for a stored -128; `QuantScale` for a scale that
+/// is NaN, infinite, zero or negative; for the bias `OrphanScale` if a scale
+/// stands beside it, then as [`load_vector`]; as [`Q8Matrix::from_parts`]
+/// (`Shape` or `Bound` for a dimension of zero or past its bound);
+/// `Resource`.
+pub fn load_linear_q8(
+    shards: &ShardSet<'_>,
+    weight_name: &str,
+    bias_name: Option<&str>,
+    rows: usize,
+    cols: usize,
+) -> Result<LinearLayer> {
+    q8_rows(shards, weight_name, bias_name, 0, rows, cols, true)
+}
+
+/// Rows `row_start..row_start + rows` of a fused pre-quantized `[total,
+/// cols]` weight, its scales' same rows and its bias's: `ModernBERT`'s `Wqkv`
+/// as `query`, `key` and `value` (`row_start` 0, `hidden` and `2 * hidden`)
+/// and `Wi` as `gate` and `up`. Q8 is row-wise, so each part is the layer
+/// [`LinearLayer::to_q8`] makes of that part alone, bit for bit. The whole
+/// tensor and its whole scale vector are checked, not only the rows read.
+///
+/// # Errors
+///
+/// As [`load_linear_q8`], except that the weight must be `[total, cols]`
+/// and the scale and bias `[total]`; `Shape` for no row or rows past
+/// `total`, `Bound` if `row_start + rows` overflows.
+pub fn load_linear_q8_slice(
+    shards: &ShardSet<'_>,
+    weight_name: &str,
+    bias_name: Option<&str>,
+    row_start: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<LinearLayer> {
+    q8_rows(shards, weight_name, bias_name, row_start, rows, cols, false)
+}
+
+/// Rows `row_start..row_start + rows` of a fused binary32 `[total, cols]`
+/// weight (`F32` or `BF16`, widened exactly and checked finite whole) and of
+/// its optional `[total]` bias: the binary32 twin of
+/// [`load_linear_q8_slice`].
+///
+/// # Errors
+///
+/// In this order: `Safetensors(Missing)` for no weight,
+/// `Safetensors(WrongDtype)` for an `I8` one; `Shape` unless it is `[total,
+/// cols]`, for no row or rows past `total`; `Bound` if `row_start + rows`
+/// overflows; `OrphanScale` if a scale stands beside the weight;
+/// `Safetensors` from the read (`Nonfinite` for any NaN or infinite value of
+/// the whole tensor); for the bias `OrphanScale`, then as [`load_vector`];
+/// as [`LinearLayer::f32`].
+pub fn load_linear_slice(
+    shards: &ShardSet<'_>,
+    weight_name: &str,
+    bias_name: Option<&str>,
+    row_start: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<LinearLayer> {
+    let t = shards
+        .tensor(weight_name)
+        .ok_or(EncoderError::Safetensors(SafetensorsError::Missing))?;
+    if t.dtype() == Dtype::I8 {
+        return Err(EncoderError::Safetensors(SafetensorsError::WrongDtype));
+    }
+    let total = matrix_rows(t.shape(), cols)?;
+    let range = row_range(total, row_start, rows)?;
+    refuse_orphan_scale(shards, weight_name)?;
+    let all = t.to_f32().map_err(EncoderError::Safetensors)?;
+    let w = copy_of(
+        all.get(element_range(&range, cols)?)
+            .ok_or(EncoderError::Shape)?,
+    )?;
+    let b = bias_name
+        .map(|n| bias_rows(shards, n, total, range))
+        .transpose()?;
+    LinearLayer::f32(w, b, rows, cols)
+}
+
+/// A linear layer in `mode`: an `I8` weight as [`load_linear_q8`] reads it
+/// (`Q8Only`, `Auto`), an `F32` or `BF16` one as [`load_linear`] does
+/// (`FloatOnly`, `Auto`), after refusing a scale beside it or its bias.
+///
+/// # Errors
+///
+/// `Safetensors(Missing)` for no weight; `Safetensors(WrongDtype)` for a
+/// weight the mode does not read; `OrphanScale` for a scale beside a
+/// binary32 weight or a bias; as [`load_linear_q8`] or [`load_linear`].
+pub fn load_linear_as(
+    shards: &ShardSet<'_>,
+    mode: WeightLoadMode,
+    weight_name: &str,
+    bias_name: Option<&str>,
+    rows: usize,
+    cols: usize,
+) -> Result<LinearLayer> {
+    if read_as_q8(shards, mode, weight_name)? {
+        return load_linear_q8(shards, weight_name, bias_name, rows, cols);
+    }
+    refuse_orphan_scale(shards, weight_name)?;
+    if let Some(b) = bias_name {
+        refuse_orphan_scale(shards, b)?;
+    }
+    load_linear(shards, weight_name, bias_name, rows, cols)
+}
+
+/// Rows of a fused linear layer in `mode`: [`load_linear_q8_slice`] or
+/// [`load_linear_slice`] by the weight's type, as [`load_linear_as`]
+/// chooses.
+///
+/// # Errors
+///
+/// `Safetensors(Missing)` for no weight; `Safetensors(WrongDtype)` for a
+/// weight the mode does not read; as the slice loader chosen.
+pub fn load_linear_slice_as(
+    shards: &ShardSet<'_>,
+    mode: WeightLoadMode,
+    weight_name: &str,
+    bias_name: Option<&str>,
+    row_start: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<LinearLayer> {
+    if read_as_q8(shards, mode, weight_name)? {
+        load_linear_q8_slice(shards, weight_name, bias_name, row_start, rows, cols)
+    } else {
+        load_linear_slice(shards, weight_name, bias_name, row_start, rows, cols)
+    }
+}
+
+/// Whether `mode` reads the weight as Q8 (`I8`) or binary32 (`F32`,
+/// `BF16`); a weight the mode does not read is `Safetensors(WrongDtype)`.
+fn read_as_q8(set: &ShardSet<'_>, mode: WeightLoadMode, weight: &str) -> Result<bool> {
+    let t = set
+        .tensor(weight)
+        .ok_or(EncoderError::Safetensors(SafetensorsError::Missing))?;
+    match (mode, t.dtype()) {
+        (WeightLoadMode::Q8Only | WeightLoadMode::Auto, Dtype::I8) => Ok(true),
+        (WeightLoadMode::FloatOnly | WeightLoadMode::Auto, Dtype::F32 | Dtype::Bf16) => Ok(false),
+        _ => Err(EncoderError::Safetensors(SafetensorsError::WrongDtype)),
+    }
+}
+
+/// Hold a whole checkpoint to the pre-quantized pairing, before any layer
+/// is read: every `I8` tensor is a `[rows, cols]` weight with no -128 and an
+/// `F32` `[rows]` scale beside it whose every value is finite and above
+/// zero, and every `.q8_scale` stands beside an `I8` weight. A checkpoint
+/// with no `I8` tensor and no scale (a binary32 one) passes unread.
+///
+/// # Errors
+///
+/// For a scale: `OrphanScale` if no `I8` tensor of its base name exists,
+/// `Shape` if that weight is not of rank two or the scale is not `[rows]`,
+/// `Safetensors(WrongDtype)` for a scale that is not `F32`, `QuantScale` for
+/// a value that is not finite and above zero. For an `I8` tensor: `Shape`
+/// unless it is of rank two, `QuantRange` for a stored -128,
+/// `Safetensors(Missing)` for no scale; `Resource`.
+pub fn check_q8_pairs(shards: &ShardSet<'_>) -> Result<()> {
+    for name in shards.names() {
+        let t = shards
+            .tensor(name)
+            .ok_or(EncoderError::Safetensors(SafetensorsError::Missing))?;
+        if let Some(base) = name.strip_suffix(Q8_SCALE_SUFFIX) {
+            let w = shards
+                .tensor(base)
+                .filter(|w| w.dtype() == Dtype::I8)
+                .ok_or(EncoderError::OrphanScale)?;
+            let rows = match w.shape() {
+                [rows, _] => *rows,
+                _ => return Err(EncoderError::Shape),
+            };
+            if t.dtype() != Dtype::F32 {
+                return Err(EncoderError::Safetensors(SafetensorsError::WrongDtype));
+            }
+            if t.shape() != [rows] {
+                return Err(EncoderError::Shape);
+            }
+            if !scales_admitted(t.bytes()) {
+                return Err(EncoderError::QuantScale);
+            }
+        } else if t.dtype() == Dtype::I8 {
+            if !matches!(t.shape(), [_, _]) {
+                return Err(EncoderError::Shape);
+            }
+            if t.bytes().contains(&Q8_FORBIDDEN_BYTE) {
+                return Err(EncoderError::QuantRange);
+            }
+            if shards.tensor(&scale_name(name)?).is_none() {
+                return Err(EncoderError::Safetensors(SafetensorsError::Missing));
+            }
+        }
+    }
+    Ok(())
 }

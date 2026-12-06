@@ -897,7 +897,7 @@ fn contract_mut<'a>(ir: &'a mut PolicyIr, tool: &str) -> &'a mut Contract {
 
 /// An IR built by hand past the codec, whose remedy or clause the codec
 /// refuses, decides as if the contract had neither rule: each only relaxes,
-/// so dropping both fails closed (the security read's F2). Each case would
+/// so dropping both fails closed. Each case would
 /// have been `Allow` had the evaluator read the rule.
 #[test]
 fn an_invalid_hand_built_v2_rule_relaxes_nothing() {
@@ -1916,8 +1916,8 @@ fn only_the_listed_audience_crosses_and_only_to_public() {
 /// A contract's `forwards` narrows the label its requirements read, never
 /// what may cross: every part of the trajectory's own audience must be in
 /// `from_audience`, and so must every part of it as `forwards` narrows it
-/// (the security read's F1: a narrowing turned `internal` and extra
-/// readers into a listed `self`).
+/// (a narrowing must not turn `internal` and extra readers into a listed
+/// `self`).
 #[test]
 fn a_contract_s_forwards_never_makes_an_unlisted_audience_cross() {
     let tool = |tool: &str, forwards: &str, from: &str| {
