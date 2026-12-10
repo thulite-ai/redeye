@@ -92,7 +92,7 @@ Prefix your existing MCP server command in Claude Code, Cursor, or any MCP clien
 }
 ```
 
-- `mcp-proxy` auto-discovers an installed kit under `$REDEYE_HOME/kits` (paying cold-start admission once at startup) unless you pass `--no-model`.
+- `mcp-proxy` auto-discovers an installed kit under `$REDEYE_HOME/kits` (paying cold-start admission once at startup) unless you pass `--no-model`. With `--mode enforce` and no kit found, it refuses to start (exit `2`) instead of silently running pre-pass only; pass `--no-model` to choose `DecodeV5` + policy explicitly.
 - `--audit` is verified writable before spawning the server (for persistent logs, point it at an absolute user-writable path under your home directory). Zero raw or decoded tool text is written to audit logs unless you opt in with `--audit-text`.
 - `watch` mode is the default: normal JSON-RPC traffic passes untouched while decisions are logged and a single startup summary prints on `stderr` (malformed wire frames past 4 MiB or non-UTF-8 are still dropped and audited to preserve bounded memory). Pass `--mode enforce` to block denied calls and replace flagged or over-256-KiB tool results with `isError: true`. Note that `--mode enforce` is fail-closed and denies tools without a contract in your policy — inspect `redeye policy explain` and add contracts for custom servers per [docs/POLICY.md](docs/POLICY.md).
 
@@ -102,7 +102,7 @@ Prefix your existing MCP server command in Claude Code, Cursor, or any MCP clien
 redeye hook claude-code install --mode watch
 ```
 
-Prints a pasteable `settings.json` snippet (never edits files automatically) propagating any `--mode`, `--policy`, `--kit`, `--profile`, and `--audit` flags into `UserPromptSubmit` (saves the current turn prompt to `$REDEYE_HOME/state/task-<session>.txt`, mode `0600`), `PreToolUse` (evaluates OpenAPPA + `OutboundDlpV1`), and `PostToolUse` (inspects tool results). By default, every hook decision appends a zero-text JSONL record to `$REDEYE_HOME/audit/claude-code.jsonl`.
+Prints a pasteable `settings.json` snippet (never edits files automatically) propagating any `--mode`, `--policy`, `--kit`, `--profile`, and `--audit` flags into `UserPromptSubmit` (saves the current turn prompt to `$REDEYE_HOME/state/task-<session>.txt`, mode `0600`), `PreToolUse` (evaluates OpenAPPA + `OutboundDlpV1`), and `PostToolUse` (inspects tool results). By default, every hook decision appends a zero-text JSONL record to `$REDEYE_HOME/audit/claude-code.jsonl`. In `--mode enforce`, `PostToolUse` without a model kit treats every result as unknown (blocks it and lowers session trust) unless you install with `--no-model`.
 
 ### 4. Verify hardware determinism & debug edge cases (`bench`)
 

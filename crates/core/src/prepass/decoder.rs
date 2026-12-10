@@ -23,10 +23,14 @@
 //!    bytes and decoded as strict UTF-8 (`core::str::from_utf8`);
 //! 5. a run of combining marks U+0300 to U+036F directly after an ASCII
 //!    letter is removed;
-//! 6. look-alikes: when the text holds at least three ASCII letters for each
-//!    scalar in U+0370 to U+052F (and at least one such scalar), each word
-//!    (a maximal run of letters) made only of ASCII letters and the 47
-//!    Cyrillic and Greek look-alikes has its look-alikes replaced;
+//! 6. look-alikes: each word (a maximal run of letters) made only of ASCII
+//!    letters and the 47 Cyrillic and Greek look-alikes has its look-alikes
+//!    replaced when it mixes ASCII letters with look-alikes, or when the
+//!    text holds at least three ASCII letters for each scalar in U+0370 to
+//!    U+052F (and at least one such scalar). The per-word rule for mixed
+//!    words is a hardening of the port over the lab definition, whose
+//!    whole-text gate alone let unrelated Cyrillic or Greek filler switch the
+//!    fold off for a mixed-script payload;
 //! 7. spaced-out characters: four patterns in turn (separator space, then
 //!    `.`, then `-`, then `_`), each a left-to-right scan for leftmost,
 //!    non-overlapping, greedy matches standing free between whitespace or
@@ -517,18 +521,50 @@ pub(super) fn lookalike(c: char) -> Option<char> {
         .map(|i| LOOKALIKES[i].1)
 }
 
-/// Step 6: look-alikes folded in the words of a mostly Latin text.
-fn lookalikes(src: &str, dst: &mut String) {
-    dst.clear();
-    let latin = src.chars().filter(char::is_ascii_alphabetic).count();
-    let other = src
+/// Whether the whole text is mostly Latin: at least [`LATIN_PER_OTHER`]
+/// ASCII letters per scalar in U+0370 to U+052F, and at least one such
+/// scalar.
+pub(super) fn mostly_latin(text: &str) -> bool {
+    let latin = text.chars().filter(char::is_ascii_alphabetic).count();
+    let other = text
         .chars()
         .filter(|c| ('\u{0370}'..='\u{052f}').contains(c))
         .count();
-    if other == 0 || latin < other.saturating_mul(LATIN_PER_OTHER) {
+    other != 0 && latin >= other.saturating_mul(LATIN_PER_OTHER)
+}
+
+/// Whether step 6 folds `word` (a maximal run of letters): every scalar is
+/// an ASCII letter or a look-alike, and either the word itself mixes ASCII
+/// letters with look-alikes (no Cyrillic or Greek word holds an ASCII
+/// letter, so such a word is always smuggling) or the whole text is mostly
+/// Latin. Judging mixed words per word means an unrelated Cyrillic or Greek
+/// block elsewhere cannot switch the fold off for a mixed-script payload,
+/// while pure Cyrillic or Greek words in a text that is not mostly Latin are
+/// still left alone.
+pub(super) fn folds_word(word: &str, text_mostly_latin: bool) -> bool {
+    let mut ascii = false;
+    let mut alike = false;
+    for c in word.chars() {
+        if c.is_ascii_alphabetic() {
+            ascii = true;
+        } else if lookalike(c).is_some() {
+            alike = true;
+        } else {
+            return false;
+        }
+    }
+    alike && (ascii || text_mostly_latin)
+}
+
+/// Step 6: look-alikes folded in mixed-script words, and in every word of a
+/// mostly Latin text.
+fn lookalikes(src: &str, dst: &mut String) {
+    dst.clear();
+    if src.is_ascii() {
         dst.push_str(src);
         return;
     }
+    let text_mostly_latin = mostly_latin(src);
     let mut rest = src;
     while !rest.is_empty() {
         let start = rest.find(letter).unwrap_or(rest.len());
@@ -536,10 +572,7 @@ fn lookalikes(src: &str, dst: &mut String) {
         rest = &rest[start..];
         let end = rest.find(|c| !letter(c)).unwrap_or(rest.len());
         let word = &rest[..end];
-        if word
-            .chars()
-            .all(|c| c.is_ascii_alphabetic() || lookalike(c).is_some())
-        {
+        if folds_word(word, text_mostly_latin) {
             dst.extend(word.chars().map(|c| lookalike(c).unwrap_or(c)));
         } else {
             dst.push_str(word);

@@ -27,9 +27,9 @@ use alloc::vec::Vec;
 use super::Refusal;
 use super::boundary;
 use super::decoder::{
-    Construct, LATIN_PER_OTHER, NONE, PASSES, SEPARATORS, SPACED_LETTERS, SPACED_PAIRS, Settling,
-    escape, is_decodable, letter, lookalike, percent_byte, reference, reserved, reserved_string,
-    styled, surrogate_pair, whitespace,
+    Construct, NONE, PASSES, SEPARATORS, SPACED_LETTERS, SPACED_PAIRS, Settling, escape,
+    folds_word, is_decodable, letter, lookalike, mostly_latin, percent_byte, reference, reserved,
+    reserved_string, styled, surrogate_pair, whitespace,
 };
 use crate::bounds::tokenizer::INPUT_BYTES;
 
@@ -311,15 +311,11 @@ fn lookalikes(src: &Traced, dst: &mut Traced) -> Result<(), Refusal> {
     dst.clear();
     let text = src.text.as_str();
     let spans = &src.spans;
-    let latin = text.chars().filter(char::is_ascii_alphabetic).count();
-    let other = text
-        .chars()
-        .filter(|c| ('\u{0370}'..='\u{052f}').contains(c))
-        .count();
     let mut at = 0_usize;
-    if other == 0 || latin < other.saturating_mul(LATIN_PER_OTHER) {
+    if text.is_ascii() {
         return copy(text, spans, &mut at, dst);
     }
+    let text_mostly_latin = mostly_latin(text);
     let mut rest = text;
     while !rest.is_empty() {
         let start = rest.find(letter).unwrap_or(rest.len());
@@ -327,9 +323,7 @@ fn lookalikes(src: &Traced, dst: &mut Traced) -> Result<(), Refusal> {
         copy(head, spans, &mut at, dst)?;
         let end = tail.find(|c| !letter(c)).unwrap_or(tail.len());
         let (word, after) = tail.split_at(end);
-        let folds = word
-            .chars()
-            .all(|c| c.is_ascii_alphabetic() || lookalike(c).is_some());
+        let folds = folds_word(word, text_mostly_latin);
         for c in word.chars() {
             let span = spans.get(at).copied().unwrap_or_default();
             dst.push(if folds { lookalike(c).unwrap_or(c) } else { c }, span)?;

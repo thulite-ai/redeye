@@ -116,10 +116,16 @@ impl Call<'_> {
     /// # Errors
     ///
     /// [`DenyReason::Bound`] past [`CALL_ARGUMENTS_MAX`],
-    /// [`ARGUMENT_VALUES_MAX`] or [`ARGUMENT_BYTES_MAX`].
+    /// [`ARGUMENT_VALUES_MAX`] or [`ARGUMENT_BYTES_MAX`], and
+    /// [`DenyReason::ArgumentSchema`] when two arguments share a name (a
+    /// selector or sanitizer would judge one value while a last-wins tool
+    /// could receive another).
     pub fn digest(&self) -> Result<DigestBytes, DenyReason> {
         if self.arguments.len() > CALL_ARGUMENTS_MAX || self.tool.len() > ARGUMENT_BYTES_MAX {
             return Err(DenyReason::Bound);
+        }
+        if self.has_duplicate_argument() {
+            return Err(DenyReason::ArgumentSchema);
         }
         let mut out = Out::new();
         out.bytes(self.tool.as_bytes()).count(self.arguments.len());
@@ -152,6 +158,19 @@ impl Call<'_> {
             }
         }
         Ok(tagged(DigestTag::Action, out.as_slice()))
+    }
+
+    /// Whether two arguments share a name. At most [`CALL_ARGUMENTS_MAX`]
+    /// arguments are ever compared (the bound is checked first everywhere
+    /// this is read), so the pairwise scan is bounded.
+    #[must_use]
+    pub fn has_duplicate_argument(&self) -> bool {
+        self.arguments.iter().enumerate().any(|(i, argument)| {
+            self.arguments
+                .iter()
+                .skip(i.saturating_add(1))
+                .any(|other| other.name == argument.name)
+        })
     }
 }
 
@@ -304,7 +323,8 @@ pub enum Selected {
 pub enum DenyReason {
     /// No explicit contract matched and there is no wildcard.
     NoContract,
-    /// The selected contract's selector met an argument of the wrong shape.
+    /// The selected contract's selector met an argument of the wrong shape,
+    /// or two arguments share a name.
     ArgumentSchema,
     /// The call is past a bound.
     Bound,
@@ -449,10 +469,18 @@ fn matches(contract: &Contract, call: &Call<'_>) -> Match {
 ///
 /// # Errors
 ///
-/// [`DenyReason::ArgumentSchema`] if the first contract whose tool matches
-/// and whose earlier selectors hold meets an argument of the wrong shape, and
-/// [`DenyReason::NoContract`] if nothing matches and there is no wildcard.
+/// [`DenyReason::ArgumentSchema`] if two arguments share a name or the first
+/// contract whose tool matches and whose earlier selectors hold meets an
+/// argument of the wrong shape, [`DenyReason::Bound`] past
+/// [`CALL_ARGUMENTS_MAX`], and [`DenyReason::NoContract`] if nothing matches
+/// and there is no wildcard.
 pub fn select(ir: &PolicyIr, call: &Call<'_>) -> Result<Selected, DenyReason> {
+    if call.arguments.len() > CALL_ARGUMENTS_MAX {
+        return Err(DenyReason::Bound);
+    }
+    if call.has_duplicate_argument() {
+        return Err(DenyReason::ArgumentSchema);
+    }
     for (index, contract) in ir.contracts.iter().enumerate() {
         match matches(contract, call) {
             Match::Yes => {

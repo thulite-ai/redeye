@@ -2278,3 +2278,51 @@ fn an_annotated_contract_never_crosses_or_remedies() {
         ask(&["confirm_change"])
     );
 }
+
+#[test]
+fn duplicate_argument_names_refuse_and_never_smuggle_past_a_selector() {
+    // Audit F-12fdd45111: a selector read only the first of two arguments
+    // with one name, so a last-wins tool could receive the other value.
+    let src = r#"[policy]
+version = 2
+trust_chain = ["suspicious", "trusted"]
+
+[[policy.tool]]
+name = "host/mail/send(to:*@example.com)"
+"#;
+    let ir = import_v2(src.as_bytes()).unwrap().ir;
+    let digest = ir.digest().unwrap();
+    let root = Trajectory::root(&ir);
+    let call_of = |arguments: &[Argument<'_>]| -> Outcome {
+        let call = Call {
+            tool: "host/mail/send",
+            arguments,
+        };
+        decide(&ir, &digest, &root, &call, &[], Some(clean())).outcome
+    };
+    let allowed = Argument {
+        name: "to",
+        value: ArgValue::Str("a@example.com"),
+    };
+    let evil = Argument {
+        name: "to",
+        value: ArgValue::Str("x@attacker.test"),
+    };
+    assert_eq!(call_of(&[allowed]), Outcome::Allow);
+    assert_eq!(call_of(&[evil]), Outcome::Deny(DenyReason::NoContract));
+    for smuggled in [[allowed, evil], [evil, allowed]] {
+        assert_eq!(
+            call_of(&smuggled),
+            Outcome::Deny(DenyReason::ArgumentSchema)
+        );
+        let call = Call {
+            tool: "host/mail/send",
+            arguments: &smuggled,
+        };
+        assert_eq!(call.digest(), Err(DenyReason::ArgumentSchema));
+        assert_eq!(
+            redeye_core::eval::select(&ir, &call),
+            Err(DenyReason::ArgumentSchema)
+        );
+    }
+}

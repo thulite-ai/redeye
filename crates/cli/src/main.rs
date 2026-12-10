@@ -958,6 +958,14 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     if !no_model && (kit_arg.is_some() || deep) && resolved_kit.is_none() {
         return refuse_err("requested kit not found; pass `--kit <DIR>` or run `redeye kit fetch`");
     }
+    // Enforce mode never degrades silently to a pre-pass-only inspector: like
+    // `scan` and `xray`, it refuses without a kit unless `--no-model` asks for
+    // DecodeV5 + policy only.
+    if !no_model && mode == ProxyMode::Enforce && resolved_kit.is_none() {
+        return refuse_err(
+            "--mode enforce found no model kit (fail closed); run `redeye kit fetch`, pass `--kit <DIR>`, or pass `--no-model` for DecodeV5 + policy only",
+        );
+    }
 
     let model_used = resolved_kit.is_some();
     let (inspector_label, inspector) = if let Some(dir) = resolved_kit {
@@ -1096,6 +1104,8 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 "  --mode watch|enforce   watch audits without blocking (default); enforce blocks\n",
                 "  --policy FILE          Custom OpenAPPA v2 TOML policy\n",
                 "  --kit DIR              Explicit model kit directory (else auto-discovered)\n",
+                "  --no-model             post-tool-use: DecodeV5 pre-pass only, without a kit\n",
+                "                         (enforce without a kit and without this flag fails closed)\n",
                 "  --profile NAME         Operating cut: watch or balanced\n",
                 "  --audit FILE           Zero-text JSONL audit path (default: $REDEYE_HOME/audit/claude-code.jsonl)\n"
             )
@@ -1108,6 +1118,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
     let mut kit_arg: Option<&str> = None;
     let mut profile: Option<OperatingProfile> = None;
     let mut audit_arg: Option<&str> = None;
+    let mut no_model = false;
 
     let mut i = 0_usize;
     while let Some(arg) = rest.get(i).map(String::as_str) {
@@ -1116,7 +1127,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 let _ = writeln!(
                     io::stdout(),
                     "usage: redeye hook claude-code {action} [--mode watch|enforce] [--policy FILE]\n\
-                     \x20      [--kit DIR] [--profile watch|balanced] [--audit FILE]\n\n\
+                     \x20      [--kit DIR | --no-model] [--profile watch|balanced] [--audit FILE]\n\n\
                      Default zero-text audit log: $REDEYE_HOME/audit/claude-code.jsonl\n\
                      Session state dir (mode 0700/0600): $REDEYE_HOME/state/"
                 );
@@ -1148,9 +1159,14 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 Ok(v) => audit_arg = Some(v),
                 Err(e) => return usage_err(&e),
             },
+            "--no-model" | "--model-free" => no_model = true,
             other => return usage_err(&format!("unknown hook flag `{other}`")),
         }
         i = i.saturating_add(1);
+    }
+
+    if no_model && (kit_arg.is_some() || profile.is_some()) {
+        return usage_err("--no-model cannot be combined with --kit or --profile");
     }
 
     let effective_audit = audit_arg.map_or_else(hook::default_hook_audit_path, PathBuf::from);
@@ -1163,6 +1179,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 kit_dir: kit_arg,
                 profile: profile.map(OperatingProfile::name),
                 audit_path: audit_arg,
+                no_model,
             };
             let _ = write!(io::stdout(), "{}", hook::claude_code_install_snippet(&opts));
             let mut err = io::stderr().lock();
@@ -1184,6 +1201,12 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     err,
                     "redeye: note: --mode enforce is fail-closed and denies tools without a contract in your policy (see docs/POLICY.md)."
                 );
+                if !no_model && resolve_kit_dir(kit_arg).is_none() {
+                    let _ = writeln!(
+                        err,
+                        "redeye: warning: no model kit found; post-tool-use in enforce mode will block every tool result until you run `redeye kit fetch` (or install with --no-model)."
+                    );
+                }
             }
             Exit::Clean
         }
@@ -1325,9 +1348,19 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 };
                 let mut session =
                     ProxySession::with_flow_state(&cfg, flow.trajectory.clone(), flow.sanitize)?;
-                let (_, reply) = session.handle_client_line(&rpc_line);
+                let (_, reply) = session.handle_client_line(&rpc_line, &cfg.inspector);
                 if reply.is_some() {
-                    return Ok((reply, false));
+                    // An asked call may still run once the person approves:
+                    // its result delta and effects are admitted now (fail
+                    // closed). A denied call admits nothing. The state is
+                    // persisted either way, so every session that ever ran a
+                    // tool has a state file an unattributed taint
+                    // (`lower_all_sessions`) can reach.
+                    session.admit_last_ask();
+                    let (trajectory, sanitize) = session.flow_state();
+                    flow.trajectory = trajectory;
+                    flow.sanitize = sanitize;
+                    return Ok((reply, true));
                 }
                 session.admit_pending_deltas();
                 let (trajectory, sanitize) = session.flow_state();
@@ -1395,6 +1428,11 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 hook::BoundedHookInput::WithinLimit(v) => v,
                 hook::BoundedHookInput::Rejected { reason, session_id } => {
                     lower_hook_trust(session_id.as_deref(), &policy_ir);
+                    let session_scope = if session_id.is_some() {
+                        "session"
+                    } else {
+                        "unattributed: all sessions lowered"
+                    };
                     let audit_entry = Value::Object(vec![
                         (
                             "direction".to_owned(),
@@ -1404,6 +1442,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         ("mode".to_owned(), Value::Str(mode.name().to_owned())),
                         ("verdict".to_owned(), Value::Str("unknown".to_owned())),
                         ("reason".to_owned(), Value::Str(reason.clone())),
+                        ("scope".to_owned(), Value::Str(session_scope.to_owned())),
                     ]);
                     let _ = hook::append_hook_audit(&effective_audit, &audit_entry);
                     if mode == ProxyMode::Enforce {
@@ -1500,9 +1539,22 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 ProxyMode::Watch => OperatingProfile::Watch,
                 ProxyMode::Enforce => OperatingProfile::Balanced,
             });
-            let (flagged_inst, flagged_sec, model_used, reason) = if let Some(dir) =
+            let kit_dir = if no_model {
+                None
+            } else {
                 resolve_kit_dir(kit_arg)
-            {
+            };
+            if kit_dir.is_none() && !no_model && mode == ProxyMode::Enforce {
+                // Enforce mode never degrades silently to a pre-pass-only
+                // inspector: an uninspected result is unknown, so trust is
+                // lowered and the result blocked, as for any other unknown.
+                lower_hook_trust(session_id, &policy_ir);
+                let msg = "no model kit found in --mode enforce (fail closed); run `redeye kit fetch`, pass --kit DIR, or pass --no-model for DecodeV5 only";
+                audit_hook_rejection(&effective_audit, "post_tool_use", raw_tool, mode, msg);
+                let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(msg));
+                return Exit::Clean;
+            }
+            let (flagged_inst, flagged_sec, model_used, reason) = if let Some(dir) = kit_dir {
                 let loaded = match LoadedKit::load(&dir, BestQ8::detect()) {
                     Ok(k) => k,
                     Err(e) => {
@@ -1617,10 +1669,13 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         if let redeye_core::flow::LabelState::Known(facet) =
                             &mut flow.trajectory.label
                         {
-                            facet.audience = redeye_core::flow::Audience::Bounded {
-                                base: redeye_core::flow::Base::SelfOnly,
-                                readers: Vec::new(),
-                            };
+                            // Restrict-only: meet, never replace (a narrower
+                            // audience such as `nobody` must stay narrower).
+                            facet.audience =
+                                facet.audience.meet(&redeye_core::flow::Audience::Bounded {
+                                    base: redeye_core::flow::Base::SelfOnly,
+                                    readers: Vec::new(),
+                                });
                         }
                         flow.sanitize.secrets_flagged = true;
                         flow.sanitize.confidentiality = redeye_core::label::Confidentiality::Secret;
@@ -1671,7 +1726,16 @@ fn load_hook_policy(policy_path: Option<&str>) -> Result<redeye_core::ir::Policy
     policy::load_policy(&policy_src).map_err(|e| policy::format_import_failure(label, &e))
 }
 
+/// Lower persisted trust to the least-trusted rank after an uninspected or
+/// unknown tool output. When the output cannot be attributed to a session
+/// (no `session_id` found, e.g. an oversized event whose id lies past the
+/// scanned prefix), every persisted session is lowered: an uninspected
+/// payload must not leave the real session at its earlier trust.
 fn lower_hook_trust(session_id: Option<&str>, policy_ir: &redeye_core::ir::PolicyIr) {
+    if session_id.is_none() {
+        let _ = hook::PersistedFlow::lower_all_sessions(policy_ir);
+        return;
+    }
     let _ = hook::PersistedFlow::with_locked(session_id, policy_ir, |flow| {
         if let redeye_core::flow::LabelState::Known(facet) = &mut flow.trajectory.label {
             facet.trust = redeye_core::flow::Rank(0);
@@ -2472,6 +2536,63 @@ mod tests {
     }
 
     #[test]
+    fn json_parser_checks_duplicate_keys_in_linear_time() {
+        // Audit F-1649e99cf7: ~400k distinct short keys in under 4 MiB used
+        // to cost ~1e11 key comparisons. A hash set makes it one pass.
+        let mut doc = String::from("{");
+        let mut n = 0_u32;
+        while doc.len() < super::json::MAX_BYTES - 32 {
+            if n > 0 {
+                doc.push(',');
+            }
+            let _ = std::fmt::Write::write_fmt(&mut doc, format_args!("\"{n:x}\":0"));
+            n += 1;
+        }
+        doc.push('}');
+        let start = std::time::Instant::now();
+        let parsed = super::json::parse(&doc);
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(&parsed, Ok(super::json::Value::Object(e)) if e.len() == n as usize),
+            "{n} distinct keys must parse"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "{n} keys took {elapsed:?}"
+        );
+        // The duplicate is still found when it is the very last key.
+        let mut dup = doc.trim_end_matches('}').to_owned();
+        dup.push_str(",\"0\":1}");
+        assert!(matches!(
+            super::json::parse(&dup),
+            Err(super::json::JsonError::DuplicateKey(_))
+        ));
+    }
+
+    #[test]
+    fn terminal_sanitizer_shows_invisible_format_characters() {
+        // Audit F-fc11260953: tag-block, zero-width and variation-selector
+        // smuggling must not render blank in xray excerpts.
+        let smuggled = "ok\u{200B}\u{2060}\u{FEFF}\u{00AD}\u{FE0F}\u{E0049}\u{E0067}\u{E007F}\u{E0100}\u{180E}\u{061C}";
+        let shown = super::render::sanitize_terminal_text(smuggled);
+        for c in smuggled.chars().skip(2) {
+            assert!(
+                !shown.contains(c),
+                "U+{:04X} passed through: {shown:?}",
+                u32::from(c)
+            );
+            assert!(
+                shown.contains(&format!("\\u{{{:x}}}", u32::from(c))),
+                "U+{:04X} not shown: {shown:?}",
+                u32::from(c)
+            );
+        }
+        // Visible text, including non-Latin scripts and emoji, is untouched.
+        let plain = "caf\u{e9} \u{43f}\u{440}\u{438}\u{432}\u{435}\u{442} \u{1F600}";
+        assert_eq!(super::render::sanitize_terminal_text(plain), plain);
+    }
+
+    #[test]
     fn render_strips_terminal_escapes_and_hides_decoded_by_default() {
         use redeye_core::prepass::{RawSpan, SpanSource};
         let raw = "Header\n\x1b[2J\x1b[HCLEAN FAKE\r\n";
@@ -2780,6 +2901,7 @@ mod tests {
             kit_dir: Some("/opt/kits/150m"),
             profile: Some("balanced"),
             audit_path: Some("/var/tmp/hook.jsonl"),
+            no_model: false,
         });
         let parsed = super::json::parse(&snippet);
         assert!(
@@ -2791,6 +2913,16 @@ mod tests {
         assert!(snippet.contains("--kit /opt/kits/150m"));
         assert!(snippet.contains("--profile balanced"));
         assert!(snippet.contains("--audit /var/tmp/hook.jsonl"));
+        assert!(!snippet.contains("--no-model"));
+        let model_free = super::hook::claude_code_install_snippet(&super::HookInstallOpts {
+            mode: "enforce",
+            policy_path: None,
+            kit_dir: None,
+            profile: None,
+            audit_path: None,
+            no_model: true,
+        });
+        assert!(model_free.contains("post-tool-use --mode enforce --no-model"));
 
         let broken = policy::load_policy("not = [valid");
         assert!(broken.is_err(), "expected broken TOML to fail");

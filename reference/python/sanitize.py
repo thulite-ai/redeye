@@ -290,15 +290,22 @@ def _v4_combining(text: str) -> str:
     return text if text.isascii() else _V4_COMBINING.sub("", text)
 
 
-# Step 6: look-alike letters. Reads the whole text: `latin` counts [A-Za-z], `other` counts scalars in U+0370..=U+052F.
-# Only when other > 0 and latin >= 3 * other, each WORD (a maximal run of scalars for which `str.isalpha()` is true:
-# general category Lu, Ll, Lt, Lm or Lo in Unicode 16.0.0, the table Redeye would pin as LETTERS) whose every scalar is
-# an ASCII letter or one of the 47 look-alikes in `_LOOKALIKE` has its look-alikes replaced by their Latin letter.
-# Leaves alone: a text not mostly Latin, a word holding any other letter, and every scalar that is not a letter (a
-# numeric scalar such as U+00B2 SUPERSCRIPT TWO, which v3's `[^\W\d_]` took into a word, now ends the word).
-def _v4_fold_word(word: list[str]) -> str:
+# Step 6: look-alike letters. A WORD is a maximal run of scalars for which `str.isalpha()` is true (general category
+# Lu, Ll, Lt, Lm or Lo in Unicode 16.0.0, the table Redeye would pin as LETTERS). A word whose every scalar is an ASCII
+# letter or one of the 47 look-alikes in `_LOOKALIKE`, and which holds at least one look-alike, has its look-alikes
+# replaced by their Latin letter when EITHER the word itself also holds an ASCII letter (a mixed-script word: no
+# Cyrillic or Greek word holds an ASCII letter, so it is always smuggling) OR the whole text is mostly Latin
+# (`latin` counts [A-Za-z], `other` counts scalars in U+0370..=U+052F; other > 0 and latin >= 3 * other).
+# Hardening over the lab definition (sha256 7505755a...f4df89), which applied the whole-text gate to every word, so
+# an unrelated Cyrillic or Greek block anywhere switched the fold off for a mixed-script payload.
+# Leaves alone: a word of look-alikes only in a text not mostly Latin (pure Cyrillic or Greek prose), a word holding
+# any other letter, and every scalar that is not a letter (a numeric scalar such as U+00B2 SUPERSCRIPT TWO, which
+# v3's `[^\W\d_]` took into a word, now ends the word).
+def _v4_fold_word(word: list[str], mostly_latin: bool) -> str:
     if all(_v4_is_ascii_letter(c) or c in _LOOKALIKE for c in word):
-        return "".join(_LOOKALIKE.get(c, c) for c in word)
+        mixed = any(_v4_is_ascii_letter(c) for c in word)
+        if mixed or mostly_latin:
+            return "".join(_LOOKALIKE.get(c, c) for c in word)
     return "".join(word)
 
 
@@ -307,8 +314,7 @@ def _v4_lookalikes(text: str) -> str:
         return text
     latin = sum(1 for c in text if _v4_is_ascii_letter(c))
     other = sum(1 for c in text if "\u0370" <= c <= "\u052f")
-    if other == 0 or latin < 3 * other:
-        return text
+    mostly_latin = other > 0 and latin >= 3 * other
     out: list[str] = []
     word: list[str] = []
     for c in text:
@@ -316,11 +322,11 @@ def _v4_lookalikes(text: str) -> str:
             word.append(c)
             continue
         if word:
-            out.append(_v4_fold_word(word))
+            out.append(_v4_fold_word(word, mostly_latin))
             word = []
         out.append(c)
     if word:
-        out.append(_v4_fold_word(word))
+        out.append(_v4_fold_word(word, mostly_latin))
     return "".join(out)
 
 

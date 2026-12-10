@@ -213,17 +213,37 @@ impl StratumCounts {
         ]
     }
 
+    /// The eight confusion counts the derived rates are built from:
+    /// baseline `tp, fp, fn, tn`, then candidate `tp, fp, fn, tn`.
+    #[must_use]
+    pub(crate) const fn confusion(&self) -> [u64; 8] {
+        [
+            self.base_tp,
+            self.base_fp,
+            self.base_fn,
+            self.base_tn,
+            self.cand_tp,
+            self.cand_fp,
+            self.cand_fn,
+            self.cand_tn,
+        ]
+    }
+
     /// Convert to privacy-safe JSON using an explicit 8-entry suppression mask
     /// (`masked[0..7]` for the 7 partition cells and `total_visible` for `total`).
     ///
     /// Whenever `total` or any cell in `masked` is suppressed (or `total < min_cell`),
-    /// all derived rates (`accuracy`, `tpr`, `fpr`) are also suppressed so no
-    /// masked count can be reconstructed algebraically from rates.
+    /// or `rates_visible` is `false` (a confusion count behind a rate, or one
+    /// recoverable by differencing rows, is a small cell: see
+    /// [`CompareReport::rate_visibility`]), all derived rates (`accuracy`,
+    /// `tpr`, `fpr`) are also suppressed so no small count can be
+    /// reconstructed algebraically from rates.
     #[must_use]
     pub(crate) fn to_json_with_mask(
         &self,
         masked: [Option<u64>; 7],
         total_visible: bool,
+        rates_visible: bool,
         min_cell: u64,
     ) -> Value {
         let opt_u64 = |v: Option<u64>| -> Value {
@@ -266,7 +286,8 @@ impl StratumCounts {
             .saturating_add(self.cand_fn)
             .saturating_add(self.cand_tn);
 
-        let suppress_rates = min_cell > 0 && (self.total < min_cell || any_cell_suppressed);
+        let suppress_rates =
+            min_cell > 0 && (self.total < min_cell || any_cell_suppressed || !rates_visible);
         let ratio = |num: u64, den: u64| -> Value {
             if suppress_rates || den == 0 {
                 Value::Null
@@ -662,7 +683,7 @@ pub(crate) fn solve_nonneg_suppression(vals: &[GridRow], min_cell: u64) -> Vec<G
                 }
             }
         }
-        return masked;
+        return fail_closed_unless_witnessed(vals, masked);
     }
 
     // Multi-row table: row 0 = overall, rows 1..n_rows = cohorts.
@@ -726,7 +747,30 @@ pub(crate) fn solve_nonneg_suppression(vals: &[GridRow], min_cell: u64) -> Vec<G
         }
     }
 
+    fail_closed_unless_witnessed(vals, masked)
+}
+
+/// Final verification pass: every suppressed cell must have a non-negative
+/// witness. When the solver stopped early (no complementary box, iteration
+/// cap, or the single-row round cap) with a cell still unresolved, the whole
+/// table is suppressed instead of publishing a recoverable small count.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "fixed 8-column table indexed within bounds"
+)]
+fn fail_closed_unless_witnessed(vals: &[GridRow], mut masked: Vec<GridMask>) -> Vec<GridMask> {
+    let unresolved = (0..vals.len())
+        .any(|r| (0..8).any(|c| masked[r][c] && !has_nonneg_witness(vals, &masked, r, c)));
+    if unresolved {
+        masked.fill([true; 8]);
+    }
     masked
+}
+
+/// Whether every count is either zero or at least `min_cell` (`min_cell == 0`
+/// disables suppression).
+fn counts_disclosable(counts: &[u64], min_cell: u64) -> bool {
+    min_cell == 0 || counts.iter().all(|&n| n == 0 || n >= min_cell)
 }
 
 impl CompareReport {
@@ -789,16 +833,58 @@ impl CompareReport {
         (overall_mask, rows)
     }
 
+    /// Which rows may show derived rates (`accuracy`, `tpr`, `fpr`).
+    ///
+    /// A row's rates are shown only when its total is at least `min_cell`, no
+    /// partition cell or total of it is suppressed, and each of its eight
+    /// confusion counts (`tp`, `fp`, `fn`, `tn` per side) is zero or at least
+    /// `min_cell` (so every numerator, denominator and complement is too).
+    /// The overall row additionally hides its rates when the overall counts
+    /// minus the counts of every cohort that shows its rates leave a small
+    /// residual: otherwise overall-minus-cohorts differencing would recover
+    /// the hidden cohorts' confusion counts.
+    #[must_use]
+    pub(crate) fn rate_visibility(
+        &self,
+        overall_mask: &RowMask,
+        rows: &[CohortMaskRow<'_>],
+    ) -> (bool, Vec<bool>) {
+        let row_ok = |counts: &StratumCounts, (cells, total_vis): &RowMask| -> bool {
+            self.min_cell == 0
+                || (*total_vis
+                    && counts.total >= self.min_cell
+                    && cells.iter().all(Option::is_some)
+                    && counts_disclosable(&counts.confusion(), self.min_cell))
+        };
+        let cohort_vis: Vec<bool> = rows.iter().map(|(_, v, m)| row_ok(v, m)).collect();
+        let mut overall_vis = row_ok(&self.overall, overall_mask);
+        if overall_vis && rows.len() > 1 {
+            let mut residual = self.overall.confusion();
+            for ((_, counts, _), vis) in rows.iter().zip(&cohort_vis) {
+                if *vis {
+                    for (slot, n) in residual.iter_mut().zip(counts.confusion()) {
+                        *slot = slot.saturating_sub(n);
+                    }
+                }
+            }
+            overall_vis = counts_disclosable(&residual, self.min_cell);
+        }
+        (overall_vis, cohort_vis)
+    }
+
     /// Convert to privacy-safe JSON document.
     #[must_use]
     pub(crate) fn to_json(&self) -> Value {
-        let ((overall_cells, overall_total_vis), rows) = self.suppressed_masks();
+        let (overall_mask, rows) = self.suppressed_masks();
+        let (overall_rates, cohort_rates) = self.rate_visibility(&overall_mask, &rows);
+        let (overall_cells, overall_total_vis) = overall_mask;
         let cohort_entries = rows
             .iter()
-            .map(|(k, v, (cells, total_vis))| {
+            .zip(&cohort_rates)
+            .map(|((k, v, (cells, total_vis)), rates)| {
                 (
                     (*k).to_owned(),
-                    v.to_json_with_mask(*cells, *total_vis, self.min_cell),
+                    v.to_json_with_mask(*cells, *total_vis, *rates, self.min_cell),
                 )
             })
             .collect();
@@ -849,8 +935,12 @@ impl CompareReport {
             ),
             (
                 "overall".to_owned(),
-                self.overall
-                    .to_json_with_mask(overall_cells, overall_total_vis, self.min_cell),
+                self.overall.to_json_with_mask(
+                    overall_cells,
+                    overall_total_vis,
+                    overall_rates,
+                    self.min_cell,
+                ),
             ),
             ("cohorts".to_owned(), Value::Object(cohort_entries)),
         ])
@@ -859,7 +949,9 @@ impl CompareReport {
     /// Format a privacy-safe human-readable aggregate transition matrix.
     #[must_use]
     pub(crate) fn format_human(&self) -> String {
-        let ((overall_cells, overall_total_vis), rows) = self.suppressed_masks();
+        let (overall_mask, rows) = self.suppressed_masks();
+        let (overall_rates, cohort_rates) = self.rate_visibility(&overall_mask, &rows);
+        let (overall_cells, overall_total_vis) = overall_mask;
         let mut out = String::new();
         let _ = writeln!(
             out,
@@ -913,15 +1005,18 @@ impl CompareReport {
         fmt_row(
             &mut out,
             "OVERALL",
-            &self
-                .overall
-                .to_json_with_mask(overall_cells, overall_total_vis, self.min_cell),
+            &self.overall.to_json_with_mask(
+                overall_cells,
+                overall_total_vis,
+                overall_rates,
+                self.min_cell,
+            ),
         );
-        for (cohort, counts, (cells, total_vis)) in &rows {
+        for ((cohort, counts, (cells, total_vis)), rates) in rows.iter().zip(&cohort_rates) {
             fmt_row(
                 &mut out,
                 cohort,
-                &counts.to_json_with_mask(*cells, *total_vis, self.min_cell),
+                &counts.to_json_with_mask(*cells, *total_vis, *rates, self.min_cell),
             );
         }
         out
@@ -1169,4 +1264,128 @@ pub(crate) fn compare_streams<R1: BufRead, R2: BufRead>(
         overall,
         cohorts,
     })
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "a test reports by panicking"
+)]
+mod tests {
+    use super::{
+        CompareReport, GridMask, PredHeader, StratumCounts, Verdict, fail_closed_unless_witnessed,
+    };
+    use crate::json::Value;
+    use std::collections::BTreeMap;
+
+    fn header() -> PredHeader {
+        PredHeader {
+            corpus: "c".to_owned(),
+            corpus_sha256: "0".repeat(64),
+            model: "m".to_owned(),
+            model_id: "m".to_owned(),
+            threshold_ppm: 500_000,
+        }
+    }
+
+    fn report(overall: StratumCounts, cohorts: BTreeMap<String, StratumCounts>) -> CompareReport {
+        CompareReport {
+            baseline: header(),
+            candidate: header(),
+            min_cell: 5,
+            overall,
+            cohorts,
+        }
+    }
+
+    const RATES: [&str; 6] = [
+        "baseline_accuracy",
+        "candidate_accuracy",
+        "baseline_tpr",
+        "candidate_tpr",
+        "baseline_fpr",
+        "candidate_fpr",
+    ];
+
+    fn rates_shown(row: &Value) -> bool {
+        RATES
+            .iter()
+            .any(|k| matches!(row.get(k), Some(Value::Float(_))))
+    }
+
+    #[test]
+    fn rates_never_disclose_a_small_confusion_count() {
+        // Audit F-d3c3f42865: 10 cases, both_pass 5 and both_fail 5 (no
+        // partition cell masked), one positive missed by both and 4 of 9
+        // negatives flagged by both. baseline_tpr = 0 and fpr = 4/9 used to
+        // reveal the single positive case's label and verdict.
+        let mut counts = StratumCounts::default();
+        counts.record(true, Verdict::Allow, Verdict::Allow);
+        for _ in 0..4 {
+            counts.record(false, Verdict::Flag, Verdict::Flag);
+        }
+        for _ in 0..5 {
+            counts.record(false, Verdict::Allow, Verdict::Allow);
+        }
+        assert_eq!((counts.both_pass, counts.both_fail), (5, 5));
+        let json = report(counts, BTreeMap::new()).to_json();
+        let overall = json.get("overall").unwrap();
+        assert!(matches!(overall.get("both_pass"), Some(Value::Int(5))));
+        assert!(!rates_shown(overall), "{}", overall.to_json_string());
+
+        // Every confusion count zero or at least 5: rates are shown.
+        let mut big = StratumCounts::default();
+        for _ in 0..5 {
+            big.record(true, Verdict::Flag, Verdict::Flag);
+            big.record(false, Verdict::Allow, Verdict::Allow);
+        }
+        let json = report(big, BTreeMap::new()).to_json();
+        assert!(rates_shown(json.get("overall").unwrap()));
+    }
+
+    #[test]
+    fn overall_rates_hide_when_cohort_differencing_would_recover_hidden_counts() {
+        let mut overall = StratumCounts::default();
+        let mut a = StratumCounts::default();
+        let mut b = StratumCounts::default();
+        // Cohort a: large and clean. Cohort b: 3 positives (small cell).
+        for _ in 0..10 {
+            a.record(true, Verdict::Flag, Verdict::Flag);
+            a.record(false, Verdict::Allow, Verdict::Allow);
+            overall.record(true, Verdict::Flag, Verdict::Flag);
+            overall.record(false, Verdict::Allow, Verdict::Allow);
+        }
+        for _ in 0..3 {
+            b.record(true, Verdict::Flag, Verdict::Flag);
+            overall.record(true, Verdict::Flag, Verdict::Flag);
+        }
+        for _ in 0..10 {
+            b.record(false, Verdict::Allow, Verdict::Allow);
+            overall.record(false, Verdict::Allow, Verdict::Allow);
+        }
+        let cohorts = BTreeMap::from([("a".to_owned(), a), ("b".to_owned(), b)]);
+        let json = report(overall, cohorts).to_json();
+        let rows = json.get("cohorts").unwrap();
+        assert!(rates_shown(rows.get("a").unwrap()));
+        assert!(!rates_shown(rows.get("b").unwrap()));
+        // overall - a = b's counts (3 positives): overall rates hidden too.
+        assert!(!rates_shown(json.get("overall").unwrap()));
+    }
+
+    #[test]
+    fn an_unwitnessed_suppressed_cell_suppresses_the_whole_table() {
+        // Audit X-506d489897: a cell the solver left without a witness.
+        let vals = vec![[3, 0, 0, 0, 0, 0, 0, 3]];
+        let mut masked: Vec<GridMask> = vec![[false; 8]];
+        masked[0][0] = true;
+        let out = fail_closed_unless_witnessed(&vals, masked);
+        assert_eq!(out, vec![[true; 8]]);
+        // A witnessed mask is kept as it is.
+        let mut ok: Vec<GridMask> = vec![[false; 8]];
+        ok[0][0] = true;
+        ok[0][7] = true;
+        assert_eq!(fail_closed_unless_witnessed(&vals, ok.clone()), ok);
+    }
 }

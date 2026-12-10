@@ -72,6 +72,15 @@ sanitizer = { kind = "outbound_dlp_v1", target = "fetch_url", arguments = ["url"
 delta = { trust = "suspicious" }
 
 # ---- own: local workspace and private file reads ----
+#
+# Workspace reads narrow the audience to `self` (what they return is private)
+# but deliberately keep trust: Read/Grep/Glob/LS are the coding agent's most
+# frequent calls, and lowering trust here would turn every later edit into a
+# confirmation. Injected text inside a workspace file is the PostToolUse
+# inspector's job (docs/THREAT-MODEL.md, item 1), and in `--mode enforce` an
+# inspector without a model kit fails closed. Deployments that treat the
+# workspace itself as outside-authored (a freshly cloned or downloaded tree)
+# should add `trust = "suspicious"` to both deltas below.
 
 [[policy.tool]]
 name = "mcp/filesystem/read_file"
@@ -152,6 +161,9 @@ requires.trust = "reviewed"
 requires.trust_remedy = "confirm_change"
 requires.attention = ["confirm_change"]
 effects = ["runs"]
+# A command's output can carry outside text (curl, gh, git log) or private
+# data (cat .env): it lowers trust and narrows the audience, fail closed.
+delta = { audience = ["self"], trust = "suspicious" }
 
 # ---- delegate: sub-agent and secondary-model calls ----
 
@@ -162,6 +174,9 @@ tags = ["delegate"]
 requires.trust = "reviewed"
 requires.trust_remedy = "confirm_delegate"
 effects = ["delegates"]
+# A sub-agent's result may hold anything it read: treat it as untrusted and
+# private, fail closed.
+delta = { audience = ["self"], trust = "suspicious" }
 
 # ---- wildcard: never a permissive fall-through; route through annotator ----
 

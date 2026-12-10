@@ -5,13 +5,15 @@
 //! (`PreToolUse` `permissionDecision` and `PostToolUse` `decision: "block"`)
 //! are honored only when the hook exits with status `0`.
 //!
-//! OpenAPPA session flow state (`trust`, `audience`, `secrets_flagged`,
+//! OpenAPPA session flow state (the whole flow facet: `trust`, the
+//! `audience` base and literal readers, the completed effects or their
+//! overflow; the reserved effects; `secrets_flagged` and
 //! `sanitized_calls_used`) is persisted per `session_id` under
 //! `$REDEYE_HOME/state/flow-<session_id>.json` with `0700`/`0600` owner-only
 //! permissions, serialized via an exclusive advisory file lock (`File::lock`)
 //! and atomic temp-file + `rename` writes so concurrent hooks never lose
-//! updates or observe half-written files. A present but unreadable or
-//! corrupted state file fails closed.
+//! updates or observe half-written files. A present but unreadable, corrupted
+//! or legacy (pre-`redeye-hook-flow-v2`) state file fails closed.
 
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -19,10 +21,12 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use redeye_core::bounds::{EFFECTS_MAX, READERS_MAX};
 use redeye_core::eval::{SanitizeContext, Trajectory};
-use redeye_core::flow::{Audience, Base, LabelState, Rank};
+use redeye_core::flow::{Audience, Base, Effects, LabelState, Rank, UnknownReason};
 use redeye_core::ir::PolicyIr;
 use redeye_core::label::Confidentiality;
+use redeye_core::name::{Name, name_set};
 
 use crate::json::{self, Value};
 
@@ -41,6 +45,8 @@ pub(crate) struct HookInstallOpts<'a> {
     pub profile: Option<&'a str>,
     /// Optional explicit zero-text JSONL audit file path.
     pub audit_path: Option<&'a str>,
+    /// Run `post-tool-use` without a model kit (`--no-model`).
+    pub no_model: bool,
 }
 
 fn shell_quote(s: &str) -> String {
@@ -75,6 +81,9 @@ pub(crate) fn claude_code_install_snippet(opts: &HookInstallOpts<'_>) -> String 
     if let Some(k) = opts.kit_dir {
         let q = shell_quote(k);
         let _ = write!(post_cmd, " --kit {q}");
+    }
+    if opts.no_model {
+        post_cmd.push_str(" --no-model");
     }
     if let Some(prof) = opts.profile {
         let q = shell_quote(prof);
@@ -320,9 +329,124 @@ pub(crate) struct PersistedFlow {
     pub sanitize: SanitizeContext,
 }
 
+/// The persisted flow state's format tag. A state file without it (the
+/// legacy format, which kept only trust and a self-only bit) is refused:
+/// what it dropped cannot be restored, so it is never read as wider.
+const FLOW_STATE_FORMAT: &str = "redeye-hook-flow-v2";
+
+/// Every [`UnknownReason`], for restoring one by its stable name.
+const UNKNOWN_REASONS: [UnknownReason; 14] = [
+    UnknownReason::Missing,
+    UnknownReason::DescriptorTorn,
+    UnknownReason::Version,
+    UnknownReason::DescriptorMismatch,
+    UnknownReason::ObjectMismatch,
+    UnknownReason::LabelMismatch,
+    UnknownReason::PolicyMismatch,
+    UnknownReason::ForeignScope,
+    UnknownReason::StoreUnauthenticated,
+    UnknownReason::RankUnresolved,
+    UnknownReason::Bound,
+    UnknownReason::Incomplete,
+    UnknownReason::Unaccounted,
+    UnknownReason::PriorUnrecorded,
+];
+
+fn corrupt(what: &str) -> String {
+    format!("corrupted hook flow state ({what}); refusing")
+}
+
+fn names_json(names: &[Name]) -> Value {
+    Value::Array(
+        names
+            .iter()
+            .map(|n| Value::Str(n.as_str().to_owned()))
+            .collect(),
+    )
+}
+
+/// A name list from the state file, sorted and deduplicated within `max`.
+fn names_from_json(val: Option<&Value>, max: usize, what: &str) -> Result<Vec<Name>, String> {
+    let Some(Value::Array(items)) = val else {
+        return Err(corrupt(what));
+    };
+    let mut names = Vec::with_capacity(items.len().min(max.saturating_add(1)));
+    for item in items {
+        let text = item.as_str().ok_or_else(|| corrupt(what))?;
+        names.push(Name::new(text).map_err(|_| corrupt(what))?);
+    }
+    name_set(names, max).map_err(|_| corrupt(what))
+}
+
+fn audience_json(audience: &Audience) -> Value {
+    match audience {
+        Audience::Public => Value::Str("public".to_owned()),
+        Audience::Bounded { base, readers } => Value::Object(vec![
+            (
+                "base".to_owned(),
+                Value::Str(
+                    match base {
+                        Base::Nobody => "nobody",
+                        Base::SelfOnly => "self",
+                        Base::Internal => "internal",
+                    }
+                    .to_owned(),
+                ),
+            ),
+            ("readers".to_owned(), names_json(readers)),
+        ]),
+    }
+}
+
+fn audience_from_json(val: Option<&Value>) -> Result<Audience, String> {
+    match val {
+        Some(Value::Str(s)) if s == "public" => Ok(Audience::Public),
+        Some(obj @ Value::Object(_)) => {
+            let base = match obj.get("base").and_then(Value::as_str) {
+                Some("nobody") => Base::Nobody,
+                Some("self") => Base::SelfOnly,
+                Some("internal") => Base::Internal,
+                _ => return Err(corrupt("audience base")),
+            };
+            let readers = names_from_json(obj.get("readers"), READERS_MAX, "audience readers")?;
+            Ok(Audience::Bounded { base, readers })
+        }
+        _ => Err(corrupt("missing audience")),
+    }
+}
+
+fn effects_json(effects: &Effects) -> Value {
+    match effects {
+        Effects::Listed(names) => names_json(names),
+        Effects::Overflow => Value::Str("overflow".to_owned()),
+    }
+}
+
+fn effects_from_json(val: Option<&Value>) -> Result<Effects, String> {
+    match val {
+        Some(Value::Str(s)) if s == "overflow" => Ok(Effects::Overflow),
+        Some(Value::Array(items)) => {
+            let mut names = Vec::with_capacity(items.len().min(EFFECTS_MAX.saturating_add(1)));
+            for item in items {
+                let text = item.as_str().ok_or_else(|| corrupt("effects"))?;
+                names.push(Name::new(text).map_err(|_| corrupt("effects"))?);
+            }
+            // Past the bound the union is the overflow, never truncated.
+            Ok(Effects::from_names(names))
+        }
+        _ => Err(corrupt("missing effects")),
+    }
+}
+
 impl PersistedFlow {
     /// Load persisted flow state strictly (fails closed if the state file
-    /// exists on disk but cannot be read or parsed).
+    /// exists on disk but cannot be read or parsed, or is in the legacy
+    /// format).
+    ///
+    /// The stored facet is restored restrict-only onto the policy's root:
+    /// trust takes the lesser rank, the audience the meet, the effects the
+    /// union, so a state file can narrow a session but never widen it past a
+    /// genuine new root.
     fn load_strict(path: &Path, policy: &PolicyIr) -> Result<Self, String> {
         let mut trajectory = Trajectory::root(policy);
         let mut sanitize = SanitizeContext {
@@ -343,43 +467,56 @@ impl PersistedFlow {
         let val = json::parse(&raw)
             .map_err(|e| format!("corrupted hook flow state ({}); refusing", e.name()))?;
         if !matches!(val, Value::Object(_)) {
-            return Err("corrupted hook flow state (non-object); refusing".to_owned());
+            return Err(corrupt("non-object"));
         }
-        let trust_rank = val
-            .get("trust_rank")
-            .and_then(Value::as_u64)
-            .and_then(|r| u8::try_from(r).ok())
-            .ok_or_else(|| "corrupted hook flow state (missing trust_rank); refusing".to_owned())?;
-        let audience_self = val
-            .get("audience_self_only")
-            .and_then(Value::as_bool)
-            .ok_or_else(|| {
-                "corrupted hook flow state (missing audience_self_only); refusing".to_owned()
-            })?;
+        if val.get("format").and_then(Value::as_str) != Some(FLOW_STATE_FORMAT) {
+            return Err(format!(
+                "legacy or unknown hook flow state format in `{}` cannot be restored faithfully; refusing (remove the file to start the session afresh)",
+                path.display()
+            ));
+        }
         let secrets_flagged = val
             .get("secrets_flagged")
             .and_then(Value::as_bool)
-            .ok_or_else(|| {
-                "corrupted hook flow state (missing secrets_flagged); refusing".to_owned()
-            })?;
+            .ok_or_else(|| corrupt("missing secrets_flagged"))?;
         let sanitized_calls_used = val
             .get("sanitized_calls_used")
             .and_then(Value::as_u64)
             .and_then(|n| u16::try_from(n).ok())
-            .ok_or_else(|| {
-                "corrupted hook flow state (missing sanitized_calls_used); refusing".to_owned()
-            })?;
+            .ok_or_else(|| corrupt("missing sanitized_calls_used"))?;
+        let reserved = names_from_json(val.get("reserved"), EFFECTS_MAX, "reserved effects")?;
 
-        if let LabelState::Known(facet) = &mut trajectory.label {
-            let max_rank = facet.trust.0;
-            facet.trust = Rank(trust_rank.min(max_rank));
-            if audience_self {
-                facet.audience = Audience::Bounded {
-                    base: Base::SelfOnly,
-                    readers: Vec::new(),
+        let label = match val.get("label").and_then(Value::as_str) {
+            Some("known") => {
+                let trust_rank = val
+                    .get("trust_rank")
+                    .and_then(Value::as_u64)
+                    .and_then(|r| u8::try_from(r).ok())
+                    .ok_or_else(|| corrupt("missing trust_rank"))?;
+                let audience = audience_from_json(val.get("audience"))?;
+                let effects = effects_from_json(val.get("effects"))?;
+                let LabelState::Known(mut facet) = trajectory.label.clone() else {
+                    return Err(corrupt("root label"));
                 };
+                facet.trust = facet.trust.min(Rank(trust_rank));
+                facet.audience = facet.audience.meet(&audience);
+                facet.effects = facet.effects.union(&effects);
+                LabelState::Known(facet)
             }
-        }
+            Some("pending") => LabelState::Pending,
+            Some("incomplete") => LabelState::Incomplete,
+            Some("unknown") => {
+                let name = val.get("unknown_reason").and_then(Value::as_str);
+                let reason = UNKNOWN_REASONS
+                    .into_iter()
+                    .find(|r| Some(r.name()) == name)
+                    .ok_or_else(|| corrupt("unknown_reason"))?;
+                LabelState::Unknown(reason)
+            }
+            _ => return Err(corrupt("label")),
+        };
+        trajectory.label = label;
+        trajectory.reserved = reserved;
         if secrets_flagged {
             sanitize.secrets_flagged = true;
             sanitize.confidentiality = Confidentiality::Secret;
@@ -392,35 +529,88 @@ impl PersistedFlow {
     }
 
     fn serialize(&self) -> String {
-        let (trust_rank, audience_self_only) = match &self.trajectory.label {
+        let mut fields = vec![(
+            "format".to_owned(),
+            Value::Str(FLOW_STATE_FORMAT.to_owned()),
+        )];
+        match &self.trajectory.label {
             LabelState::Known(facet) => {
-                let is_self = matches!(
-                    facet.audience,
-                    Audience::Bounded {
-                        base: Base::SelfOnly,
-                        ..
-                    }
-                );
-                (i64::from(facet.trust.0), is_self)
+                fields.push(("label".to_owned(), Value::Str("known".to_owned())));
+                fields.push((
+                    "trust_rank".to_owned(),
+                    Value::Int(i64::from(facet.trust.0)),
+                ));
+                fields.push(("audience".to_owned(), audience_json(&facet.audience)));
+                fields.push(("effects".to_owned(), effects_json(&facet.effects)));
             }
-            LabelState::Unknown(_) | LabelState::Pending | LabelState::Incomplete => (0, true),
-        };
-        let obj = Value::Object(vec![
-            ("trust_rank".to_owned(), Value::Int(trust_rank)),
-            (
-                "audience_self_only".to_owned(),
-                Value::Bool(audience_self_only),
-            ),
-            (
-                "secrets_flagged".to_owned(),
-                Value::Bool(self.sanitize.secrets_flagged),
-            ),
-            (
-                "sanitized_calls_used".to_owned(),
-                Value::Int(i64::from(self.sanitize.sanitized_calls_used)),
-            ),
-        ]);
-        obj.to_json_string()
+            LabelState::Pending => {
+                fields.push(("label".to_owned(), Value::Str("pending".to_owned())));
+            }
+            LabelState::Incomplete => {
+                fields.push(("label".to_owned(), Value::Str("incomplete".to_owned())));
+            }
+            LabelState::Unknown(reason) => {
+                fields.push(("label".to_owned(), Value::Str("unknown".to_owned())));
+                fields.push((
+                    "unknown_reason".to_owned(),
+                    Value::Str(reason.name().to_owned()),
+                ));
+            }
+        }
+        fields.push(("reserved".to_owned(), names_json(&self.trajectory.reserved)));
+        fields.push((
+            "secrets_flagged".to_owned(),
+            Value::Bool(self.sanitize.secrets_flagged),
+        ));
+        fields.push((
+            "sanitized_calls_used".to_owned(),
+            Value::Int(i64::from(self.sanitize.sanitized_calls_used)),
+        ));
+        Value::Object(fields).to_json_string()
+    }
+
+    /// Lower trust to the least-trusted rank in every persisted session (and
+    /// the shared `default` state). Used when an uninspected tool output
+    /// reached a session that cannot be identified: every session that may
+    /// have received it is treated as having read untrusted text.
+    ///
+    /// Returns how many sessions were lowered; sessions whose state is
+    /// unreadable already fail closed on their own.
+    pub(crate) fn lower_all_sessions(policy: &PolicyIr) -> usize {
+        let (dir, _) = state_dir_and_name(None);
+        let mut names = vec!["default".to_owned()];
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                let Some(name) = file_name
+                    .to_str()
+                    .and_then(|n| n.strip_prefix("flow-"))
+                    .and_then(|n| n.strip_suffix(".json"))
+                else {
+                    continue;
+                };
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    && !names.iter().any(|n| n == name)
+                {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        names
+            .iter()
+            .filter(|name| {
+                Self::with_locked(Some(name.as_str()), policy, |flow| {
+                    if let LabelState::Known(facet) = &mut flow.trajectory.label {
+                        facet.trust = Rank(0);
+                    }
+                    Ok(((), true))
+                })
+                .is_ok()
+            })
+            .count()
     }
 
     /// Execute a read-modify-write transaction over `session_id`'s flow state
@@ -857,4 +1047,134 @@ pub(crate) fn post_tool_block_response(reason: &str) -> String {
         ("reason".to_owned(), Value::Str(reason.to_owned())),
     ])
     .to_json_string()
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test reports by panicking"
+)]
+mod tests {
+    use super::{PersistedFlow, write_private_file};
+    use redeye_core::eval::{SanitizeContext, Trajectory};
+    use redeye_core::flow::{Audience, Base, Effects, FlowFacet, LabelState, Rank, UnknownReason};
+    use redeye_core::label::Confidentiality;
+    use redeye_core::name::Name;
+    use std::path::PathBuf;
+
+    fn policy() -> redeye_core::ir::PolicyIr {
+        crate::policy::load_policy(include_str!("../../../policies/mcp-default.toml")).unwrap()
+    }
+
+    fn temp_state(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "redeye-hook-unit-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        dir.join("flow-test.json")
+    }
+
+    fn names(list: &[&str]) -> Vec<Name> {
+        list.iter().map(|n| Name::new(n).unwrap()).collect()
+    }
+
+    fn round_trip(tag: &str, flow: &PersistedFlow) -> Result<PersistedFlow, String> {
+        let path = temp_state(tag);
+        write_private_file(&path, &flow.serialize()).unwrap();
+        let loaded = PersistedFlow::load_strict(&path, &policy());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        loaded
+    }
+
+    #[test]
+    fn the_whole_flow_facet_survives_a_hook_call() {
+        // Audit X-15abd46b32: an internal audience with readers, completed
+        // and reserved effects used to reset on every hook invocation.
+        let flow = PersistedFlow {
+            trajectory: Trajectory {
+                label: LabelState::Known(FlowFacet {
+                    trust: Rank(1),
+                    audience: Audience::Bounded {
+                        base: Base::Internal,
+                        readers: names(&["alice@example.com", "bob@example.com"]),
+                    },
+                    effects: Effects::Listed(names(&["fetched", "writes"])),
+                }),
+                reserved: names(&["sends"]),
+            },
+            sanitize: SanitizeContext {
+                confidentiality: Confidentiality::Secret,
+                secrets_flagged: true,
+                sanitized_calls_used: 3,
+            },
+        };
+        let back = round_trip("full", &flow).unwrap();
+        assert_eq!(back.trajectory, flow.trajectory);
+        assert_eq!(back.sanitize, flow.sanitize);
+
+        for audience in [
+            Audience::Public,
+            Audience::nobody(),
+            Audience::Bounded {
+                base: Base::SelfOnly,
+                readers: Vec::new(),
+            },
+        ] {
+            let mut f = flow.clone();
+            f.trajectory.label = LabelState::Known(FlowFacet {
+                trust: Rank(0),
+                audience,
+                effects: Effects::Overflow,
+            });
+            assert_eq!(
+                round_trip("aud", &f).unwrap().trajectory,
+                f.trajectory,
+                "audience and overflow must survive"
+            );
+        }
+        for label in [
+            LabelState::Pending,
+            LabelState::Incomplete,
+            LabelState::Unknown(UnknownReason::Bound),
+            LabelState::Unknown(UnknownReason::PriorUnrecorded),
+        ] {
+            let mut f = flow.clone();
+            f.trajectory.label = label;
+            assert_eq!(round_trip("label", &f).unwrap().trajectory, f.trajectory);
+        }
+    }
+
+    #[test]
+    fn legacy_corrupt_or_widening_state_never_loads_wider() {
+        let ir = policy();
+        let load = |tag: &str, text: &str| {
+            let path = temp_state(tag);
+            write_private_file(&path, text).unwrap();
+            let loaded = PersistedFlow::load_strict(&path, &ir);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            loaded
+        };
+        // The legacy format dropped what it could not store: refused.
+        let legacy = r#"{"trust_rank":2,"audience_self_only":false,"secrets_flagged":false,"sanitized_calls_used":0}"#;
+        assert!(load("legacy", legacy).unwrap_err().contains("legacy"));
+        for corrupt in [
+            "{\"trust_rank\":",
+            "[]",
+            r#"{"format":"redeye-hook-flow-v2"}"#,
+            r#"{"format":"redeye-hook-flow-v2","label":"known","trust_rank":1,"audience":"everyone","effects":[],"reserved":[],"secrets_flagged":false,"sanitized_calls_used":0}"#,
+            r#"{"format":"redeye-hook-flow-v2","label":"known","trust_rank":1,"audience":"public","effects":[" bad name"],"reserved":[],"secrets_flagged":false,"sanitized_calls_used":0}"#,
+            r#"{"format":"redeye-hook-flow-v2","label":"unknown","unknown_reason":"made-up","reserved":[],"secrets_flagged":false,"sanitized_calls_used":0}"#,
+        ] {
+            assert!(load("corrupt", corrupt).is_err(), "{corrupt}");
+        }
+        // A rank past the policy's chain cannot widen trust past the root.
+        let wide = r#"{"format":"redeye-hook-flow-v2","label":"known","trust_rank":250,"audience":"public","effects":[],"reserved":[],"secrets_flagged":false,"sanitized_calls_used":0}"#;
+        let got = load("wide", wide).unwrap();
+        assert_eq!(got.trajectory, Trajectory::root(&ir));
+    }
 }

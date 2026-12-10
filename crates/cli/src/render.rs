@@ -165,9 +165,48 @@ pub(crate) fn format_scan_human(
     out
 }
 
+/// Whether `c` renders as nothing (or reorders text) in a terminal: Unicode
+/// format characters (general category `Cf`, Unicode 16.0.0, including the
+/// bidi controls, zero-width characters and the whole tag block), variation
+/// selectors, the other default-ignorable fillers, and the line and
+/// paragraph separators. Smuggled text written in these looks blank.
+#[must_use]
+pub(crate) const fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
 /// Sanitize untrusted text for terminal rendering so embedded ANSI/CSI/OSC
-/// control sequences, carriage returns, or `BiDi` overrides cannot spoof or
-/// erase the surrounding verdict output.
+/// control sequences, carriage returns, `BiDi` overrides, or invisible
+/// format characters (zero-width, tag block, variation selectors) cannot
+/// spoof, erase, or hide text in the surrounding verdict output: each is
+/// shown visibly as `\u{..}`.
 #[must_use]
 pub(crate) fn sanitize_terminal_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -177,18 +216,7 @@ pub(crate) fn sanitize_terminal_text(text: &str) -> String {
             '\x1b' => out.push_str("\\x1b"),
             '\r' => out.push_str("\\r"),
             '\n' => out.push_str("\\n"),
-            c if c.is_control()
-                || matches!(
-                    c,
-                    '\u{061C}'
-                        | '\u{200E}'
-                        | '\u{200F}'
-                        | '\u{2028}'
-                        | '\u{2029}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                ) =>
-            {
+            c if c.is_control() || is_invisible_format(c) => {
                 let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
             }
             c => out.push(c),

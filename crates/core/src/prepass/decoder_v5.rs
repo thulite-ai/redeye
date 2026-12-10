@@ -47,6 +47,12 @@
 //!
 //! The settling is [`super::decode_boundary`]'s: unsettled when
 //! all three passes changed the text, of the input or of any kept view.
+//! The port is stricter than the definition in one way: a prose the view
+//! cap or the byte budget drops (a further distinct view once eight are
+//! kept or the budget is spent) or cuts (a view longer than what is left)
+//! also makes the whole unsettled, so decoy runs cannot silently push a
+//! payload out of the footer. The text is the definition's byte for byte;
+//! only the settling differs, and unsettled fails closed.
 //! Every count is integer; nothing is recursive; each scan is linear in the
 //! text, and the footer is at most [`FOOTER_BYTES_MAX`].
 #![allow(
@@ -120,7 +126,7 @@ pub(crate) fn find_views(decoded: &str, settling: Settling) -> Result<Views, Ref
     // HEX spans that were prose, ascending and disjoint.
     let mut hex_spans: Vec<(usize, usize)> = Vec::new();
     for (run, end) in runs(bytes, |b| b.is_ascii_hexdigit()) {
-        if views.full() {
+        if views.overflowed {
             break;
         }
         let digits = end - run;
@@ -147,7 +153,7 @@ pub(crate) fn find_views(decoded: &str, settling: Settling) -> Result<Views, Ref
     }
     let mut next_span = 0;
     for (run, end) in runs(bytes, base64_scalar) {
-        if views.full() {
+        if views.overflowed {
             break;
         }
         let scalars = end - run;
@@ -184,6 +190,9 @@ pub(crate) struct Views {
     pub(crate) sources: Vec<(usize, usize)>,
     budget: usize,
     pub(crate) settling: Settling,
+    /// A prose was dropped or cut by the cap or the budget: nothing a later
+    /// run decodes changes the result any more.
+    overflowed: bool,
 }
 impl Views {
     fn new(settling: Settling) -> Result<Self, Refusal> {
@@ -199,17 +208,20 @@ impl Views {
             sources,
             budget: MAX_DECODED_BYTES,
             settling,
+            overflowed: false,
         })
     }
-    /// No view can be added: nothing a later run decodes changes the result.
+    /// No view can be added: the view cap or the byte budget is reached.
     fn full(&self) -> bool {
         self.kept.len() >= MAX_DECODED_TOKENS || self.budget == 0
     }
+    /// The cap or the budget dropped or cut a prose: unsettled (fail closed).
+    fn overflow(&mut self) {
+        self.overflowed = true;
+        self.settling = Settling::Unsettled;
+    }
     /// Step 4 for one prose, decoded from the run at `source`.
     fn add(&mut self, prose: &str, source: (usize, usize)) -> Result<(), Refusal> {
-        if self.full() {
-            return Ok(());
-        }
         let Decoded {
             value: mut view,
             settling,
@@ -220,10 +232,16 @@ impl Views {
         if view.is_empty() || self.kept.contains(&view) {
             return Ok(());
         }
+        if self.full() {
+            // A further distinct view past the cap or the budget is dropped.
+            self.overflow();
+            return Ok(());
+        }
         if view.len() > self.budget {
             let keep = self.budget.max(CUT_LEAST);
             if let Some((at, _)) = view.char_indices().nth(keep) {
                 view.truncate(at);
+                self.overflow();
             }
         }
         self.budget = self.budget.saturating_sub(view.len());

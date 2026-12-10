@@ -7,7 +7,7 @@ Redeye imports a bounded subset of OpenAPPA TOML contracts (`appa-static-v1` and
 Every agent turn carries a flow facet composed of:
 
 - **Trust rank** (ordered chain declared in `[policy].trust_chain`, e.g. `["suspicious", "reviewed", "trusted"]`): reading untrusted external output or flagging an injection lowers trust toward the least-trusted rank.
-- **Audience** (set of permitted disclosure scopes, e.g. `public`, `internal`, `self`): reading local workspace files or detecting credentials narrows audience via set intersection (`meet`).
+- **Audience** (set of permitted disclosure scopes, e.g. `public`, `internal`, `self`): reading local workspace files, running a shell command, delegating to a sub-agent, or detecting credentials narrows audience via set intersection (`meet`). In the bundled policy, workspace reads (`read_file`, `list_directory`) narrow only the audience and keep trust, by design (see the comment in `policies/mcp-default.toml`); `shell/exec` and `agent/delegate` results also lower trust to `suspicious`.
 - **Effects** (monotonic set of declared side effects accumulated in the turn, e.g. `writes`, `sends`, `deletes`, `runs`).
 - **Attention marks** (explicit user confirmation requirements such as `confirm_send` or `confirm_change`).
 

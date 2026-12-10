@@ -61,6 +61,14 @@
 //!    ([`SanitizeReason::LocalPathOrPrivateHost`],
 //!    [`SanitizeReason::CredentialUrl`]).
 //!
+//! [`credential_in`] reads only rule 5's first two classes (a key's
+//! armour, a credential prefix, a `Bearer` or `Basic` credential, a
+//! `password=`-style assignment) over text of any length and characters,
+//! for a front end that judges longer text, such as a client's reply to a
+//! server's request, than a query or URL may be. It skips rules 1 to 4, 6
+//! and the entropy rules, which read such text as one too long or too
+//! random to leave.
+//!
 //! [`check_call_arguments`] holds a whole call: every argument must be one
 //! the clause names and a string or strings, judged over every argument
 //! after the argument-count bound, before any item count or string; then
@@ -320,6 +328,22 @@ pub fn check_call_arguments(
             verdict(call_arguments(target, call, checked_args))
         }
     }
+}
+
+/// The credential `text` carries by `OutboundDlpV1`'s content rule, its
+/// armour and credential classes only: [`SanitizeReason::PrivateKeyHeader`]
+/// or [`SanitizeReason::SecretPrefix`], or `None`. Any length and any
+/// characters: each pass reads each byte a bounded number of times, so the
+/// work is linear in `text`. No size, character, place or entropy rule is
+/// read, so `None` is no verdict that `text` may leave.
+#[must_use]
+pub fn credential_in(text: &str) -> Option<SanitizeReason> {
+    let bytes = text.as_bytes();
+    if armour(bytes) {
+        return Some(SanitizeReason::PrivateKeyHeader);
+    }
+    (prefixed(bytes) || auth_scheme(bytes) || assignment(bytes))
+        .then_some(SanitizeReason::SecretPrefix)
 }
 
 const fn verdict(result: Result<(), SanitizeReason>) -> SanitizeVerdict {

@@ -4,6 +4,7 @@
 //! limits, rejects malformed UTF-8 escapes, duplicate/invalid syntax, and
 //! trailing bytes, and never panics on untrusted input.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 /// Maximum nesting depth for JSON objects and arrays.
@@ -310,6 +311,10 @@ impl Parser<'_> {
             let _ = self.bump()?;
             return Ok(Value::Object(entries));
         }
+        // Keys already seen in this object: one hash lookup per key keeps the
+        // duplicate check linear, so a 4 MiB object of short distinct keys
+        // cannot stall the hook or the proxy quadratically.
+        let mut seen: HashSet<String> = HashSet::new();
         loop {
             self.skip_ws();
             if self.peek() != Some(b'"') {
@@ -317,7 +322,7 @@ impl Parser<'_> {
             }
             let key_pos = self.pos;
             let key = self.parse_string()?;
-            if entries.iter().any(|(existing, _)| existing == &key) {
+            if !seen.insert(key.clone()) {
                 return Err(JsonError::DuplicateKey(key_pos));
             }
             self.skip_ws();
