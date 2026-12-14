@@ -166,6 +166,7 @@ use redeye_core::bounds::encoder::{
 };
 use redeye_core::bounds::runtime::{MAX_DIMENSION, MAX_LAYERS};
 
+use crate::exec::{Executor, Inline, Lanes, Spread};
 use crate::head_primitives::{self, Fault};
 use crate::ops;
 use crate::prim;
@@ -820,6 +821,36 @@ impl EncoderModel {
         token_ids: &[u32],
         k: &K,
     ) -> Result<Vec<f32>> {
+        self.forward_states_lanes(token_ids, k, &Inline)
+    }
+
+    /// [`EncoderModel::forward_states_with_q8`] with its independent
+    /// outputs spread over `exec`'s workers ([`crate::exec`]): the Q8
+    /// projections by token rows, attention by `(query, head)` blocks, the
+    /// gated activation by token rows. Each output is computed by the
+    /// serial pass's own sequence of operations, so the result is the
+    /// serial pass's, bit for bit, for every thread count; every worker
+    /// enters `k` first.
+    ///
+    /// # Errors
+    ///
+    /// As [`EncoderModel::forward_states_with_q8`]; `Resource` when a
+    /// worker cannot run.
+    pub fn forward_states_with_exec<K: Q8Kernels + Sync + ?Sized, E: Executor + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        k: &K,
+        exec: &E,
+    ) -> Result<Vec<f32>> {
+        self.forward_states_lanes(token_ids, k, &Spread(exec))
+    }
+
+    pub(crate) fn forward_states_lanes<K: Q8Kernels + ?Sized, L: Lanes<K>>(
+        &self,
+        token_ids: &[u32],
+        k: &K,
+        lanes: &L,
+    ) -> Result<Vec<f32>> {
         k.enter()?;
         let seq = self.admit(token_ids)?;
         let h = self.config.hidden_size;
@@ -832,12 +863,25 @@ impl EncoderModel {
             self.norm_rows(&mut x, n)?;
         }
         for (l, layer) in self.weights.layers.iter().enumerate() {
-            self.attention(l, layer, &mut x, seq, k)?;
-            self.mlp(layer, &mut x, k)?;
+            self.attention(l, layer, &mut x, seq, k, lanes)?;
+            self.mlp(layer, &mut x, k, lanes)?;
         }
         self.norm_rows(&mut x, &self.weights.final_norm)?;
         finite(&x)?;
         Ok(x)
+    }
+
+    /// The pooled vector of final states `states` over their `len`
+    /// positions: [`EncoderModel::forward_hidden`]'s mean, checked finite.
+    ///
+    /// # Errors
+    ///
+    /// `Head` from the mean, `Nonfinite`.
+    pub fn pool_states(&self, states: &[f32], len: usize) -> Result<Vec<f32>> {
+        let pooled = head_primitives::mean_span(states, self.config.hidden_size, 0..len)
+            .map_err(EncoderError::Head)?;
+        finite(&pooled)?;
+        Ok(pooled)
     }
 
     /// The pooled vector: the mean of [`EncoderModel::forward_states`]
@@ -862,22 +906,19 @@ impl EncoderModel {
         k: &K,
     ) -> Result<Vec<f32>> {
         let states = self.forward_states_with_q8(token_ids, k)?;
-        let pooled =
-            head_primitives::mean_span(&states, self.config.hidden_size, 0..token_ids.len())
-                .map_err(EncoderError::Head)?;
-        finite(&pooled)?;
-        Ok(pooled)
+        self.pool_states(&states, token_ids.len())
     }
 
     /// The layer's queries, keys and values for every position, the
     /// queries and keys rotated at their positions.
-    fn project<K: Q8Kernels + ?Sized>(
+    fn project<K: Q8Kernels + ?Sized, L: Lanes<K>>(
         &self,
         index: usize,
         layer: &EncoderLayer,
         normed: &[f32],
         seq: usize,
         k: &K,
+        lanes: &L,
     ) -> Result<[Vec<f32>; 3]> {
         let width = self.config.hidden_size;
         let head_dim = self.config.head_dim;
@@ -887,11 +928,13 @@ impl EncoderModel {
         let mut values = zeros(cells)?;
         layer
             .query
-            .forward_batch_with_q8(k, normed, seq, &mut queries)?;
-        layer.key.forward_batch_with_q8(k, normed, seq, &mut keys)?;
+            .forward_batch_lanes(k, normed, seq, &mut queries, lanes)?;
+        layer
+            .key
+            .forward_batch_lanes(k, normed, seq, &mut keys, lanes)?;
         layer
             .value
-            .forward_batch_with_q8(k, normed, seq, &mut values)?;
+            .forward_batch_lanes(k, normed, seq, &mut values, lanes)?;
         let inverse = self.inverse.get(index).ok_or(EncoderError::Shape)?;
         let mut cos = zeros(inverse.len())?;
         let mut sin = zeros(inverse.len())?;
@@ -907,21 +950,23 @@ impl EncoderModel {
         Ok([queries, keys, values])
     }
 
-    fn attention<K: Q8Kernels + ?Sized>(
+    fn attention<K: Q8Kernels + ?Sized, L: Lanes<K>>(
         &self,
         index: usize,
         layer: &EncoderLayer,
         x: &mut [f32],
         seq: usize,
         k: &K,
+        lanes: &L,
     ) -> Result<()> {
         let width = self.config.hidden_size;
         let head_dim = self.config.head_dim;
+        let heads = self.config.num_heads;
         let mut normed = copy_of(x)?;
         if let Some(norm) = &layer.pre_attn_norm {
             self.norm_rows(&mut normed, norm)?;
         }
-        let [queries, keys, values] = self.project(index, layer, &normed, seq, k)?;
+        let [queries, keys, values] = self.project(index, layer, &normed, seq, k, lanes)?;
         // Every head's keys transposed once per layer (coordinate `d` of key
         // `j` at `d * seq + j` within the head's block), so that a score's
         // lanes read adjacent keys; the values are read as stored.
@@ -933,40 +978,52 @@ impl EncoderModel {
             .layer_window_radii
             .get(index)
             .ok_or(EncoderError::Shape)?;
-        let mut scores = zeros(seq)?;
         let mut mixed_all = zeros(mul(seq, width)?)?;
         let mut projected_all = zeros(mul(seq, width)?)?;
-        for i in 0..seq {
-            let (first, past) = attended(i, seq, radius)?;
-            let window = past.checked_sub(first).ok_or(EncoderError::Shape)?;
-            let window = scores.get_mut(..window).ok_or(EncoderError::Shape)?;
-            let query = row(&queries, i, width)?;
-            let mixed = row_mut(&mut mixed_all, i, width)?;
-            for (head, out) in mixed.chunks_exact_mut(head_dim).enumerate() {
+        // One output block per `(query, head)`, `head_dim` wide, in the
+        // order `mixed_all` stores them; each worker keeps its own scores.
+        lanes.run(k, &mut mixed_all, head_dim, |k, first, run| {
+            k.enter()?;
+            let mut scores = zeros(seq)?;
+            for (offset, out) in run.chunks_exact_mut(head_dim).enumerate() {
+                let unit = first.checked_add(offset).ok_or(EncoderError::Bound)?;
+                let i = unit.checked_div(heads).ok_or(EncoderError::Shape)?;
+                let head = unit.checked_rem(heads).ok_or(EncoderError::Shape)?;
+                let (first_key, past) = attended(i, seq, radius)?;
+                let span = past.checked_sub(first_key).ok_or(EncoderError::Shape)?;
+                let window = scores.get_mut(..span).ok_or(EncoderError::Shape)?;
+                let query = row(&queries, i, width)?;
                 let query_head = row(query, head, head_dim)?;
                 // `ops::dot(q, k_j) * scale` for each `j` in `first..past`,
                 // and below `out[d] += p_j * v_j[d]` over ascending `j` from
                 // +0: the backend's lanes hold keys, then coordinates, each
                 // output's operations in this order (quant_i8, spec).
                 let keys_head = row(&keys_t, head, head_block)?;
-                k.attn_scores_head(query_head, keys_head, seq, first, scale, window)?;
+                k.attn_scores_head(query_head, keys_head, seq, first_key, scale, window)?;
                 k.softmax_slice(window)?;
                 let values_head = values
                     .get(mul(head, head_dim)?..)
                     .ok_or(EncoderError::Shape)?;
-                k.attn_weighted_sum_head(window, values_head, width, first, out)?;
+                k.attn_weighted_sum_head(window, values_head, width, first_key, out)?;
             }
-        }
+            Ok(())
+        })?;
         layer
             .output
-            .forward_batch_with_q8(k, &mixed_all, seq, &mut projected_all)?;
+            .forward_batch_lanes(k, &mixed_all, seq, &mut projected_all, lanes)?;
         for (stream, add) in x.iter_mut().zip(&projected_all) {
             *stream += add;
         }
         Ok(())
     }
 
-    fn mlp<K: Q8Kernels + ?Sized>(&self, layer: &EncoderLayer, x: &mut [f32], k: &K) -> Result<()> {
+    fn mlp<K: Q8Kernels + ?Sized, L: Lanes<K>>(
+        &self,
+        layer: &EncoderLayer,
+        x: &mut [f32],
+        k: &K,
+        lanes: &L,
+    ) -> Result<()> {
         let h = self.config.hidden_size;
         let inter = self.config.intermediate_size;
         let seq = x.len().checked_div(h).ok_or(EncoderError::Shape)?;
@@ -977,17 +1034,29 @@ impl EncoderModel {
         let mut down = zeros(mul(seq, h)?)?;
         layer
             .gate
-            .forward_batch_with_q8(k, &normed, seq, &mut gate)?;
-        layer.up.forward_batch_with_q8(k, &normed, seq, &mut up)?;
+            .forward_batch_lanes(k, &normed, seq, &mut gate, lanes)?;
+        layer
+            .up
+            .forward_batch_lanes(k, &normed, seq, &mut up, lanes)?;
         match self.config.arch {
-            EncoderArch::UltraBert => k.silu_mul_slice(&mut gate, &up)?,
+            EncoderArch::UltraBert => {
+                // Elementwise, by token rows: each output is `silu(g) * u`.
+                let up = up.as_slice();
+                lanes.run(k, &mut gate, inter, |k, first, run| {
+                    let start = mul(first, inter)?;
+                    let end = start.checked_add(run.len()).ok_or(EncoderError::Bound)?;
+                    k.silu_mul_slice(run, up.get(start..end).ok_or(EncoderError::Shape)?)
+                })?;
+            }
             EncoderArch::ModernBert => {
                 for (g, u) in gate.iter_mut().zip(&up) {
                     *g = self.activation(*g)? * u;
                 }
             }
         }
-        layer.down.forward_batch_with_q8(k, &gate, seq, &mut down)?;
+        layer
+            .down
+            .forward_batch_lanes(k, &gate, seq, &mut down, lanes)?;
         for (xv, p) in x.iter_mut().zip(&down) {
             *xv += p;
         }
@@ -1490,6 +1559,45 @@ impl MultiHeadModel {
         k.enter()?;
         let pooled = self.encoder.forward_hidden_with_q8(token_ids, k)?;
         self.classifier.logits_with_q8(&pooled, k)
+    }
+
+    /// [`MultiHeadModel::classify_with_q8`] with the encoder pass spread
+    /// over `exec`'s workers; the logits' bits are the serial pass's.
+    ///
+    /// # Errors
+    ///
+    /// As [`MultiHeadModel::classify_with_q8`]; `Resource` when a worker
+    /// cannot run.
+    pub fn classify_with_exec<K: Q8Kernels + Sync + ?Sized, E: Executor + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        k: &K,
+        exec: &E,
+    ) -> Result<Vec<Vec<f32>>> {
+        Ok(self.classify_states_with_exec(token_ids, k, exec)?.0)
+    }
+
+    /// Every head's logits and the final states they were pooled from, from
+    /// one encoder pass: the states are [`EncoderModel::forward_states`]'s,
+    /// pooled and read by the heads exactly as
+    /// [`MultiHeadModel::classify_with_q8`] does, so the logits are its bit
+    /// for bit, and the states can feed a per-token head
+    /// ([`crate::xray::XRaySpanHead`]) without a second pass.
+    ///
+    /// # Errors
+    ///
+    /// As [`MultiHeadModel::classify_with_exec`].
+    pub fn classify_states_with_exec<K: Q8Kernels + Sync + ?Sized, E: Executor + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        k: &K,
+        exec: &E,
+    ) -> Result<(Vec<Vec<f32>>, Vec<f32>)> {
+        k.enter()?;
+        let states = self.encoder.forward_states_with_exec(token_ids, k, exec)?;
+        let pooled = self.encoder.pool_states(&states, token_ids.len())?;
+        let logits = self.classifier.logits_with_q8(&pooled, k)?;
+        Ok((logits, states))
     }
 
     /// The same model with every linear layer in Q8.

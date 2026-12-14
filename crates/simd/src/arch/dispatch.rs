@@ -260,6 +260,58 @@ pub fn read_mxcsr(_admitted: Admitted) -> u32 {
     value
 }
 
+/// MXCSR as it is now, on any x86-64 target compiled with SSE2 (every
+/// x86-64 target: SSE2 is part of the x86-64 baseline and its ABI), with no
+/// backend admitted: the floating-point environment the scalar backend's
+/// binary32 arithmetic runs in.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[must_use]
+pub fn read_mxcsr_baseline() -> u32 {
+    let mut value = 0_u32;
+    // SAFETY: this code is compiled with SSE2 enabled, and on x86-64 the
+    // operating system must enable SSE state for the ABI's own binary32
+    // arithmetic, so STMXCSR cannot fault; it stores the 4-byte MXCSR at
+    // `value`, a live, aligned local, and changes no register or flag.
+    unsafe {
+        core::arch::asm!(
+            "stmxcsr [{}]",
+            in(reg) &raw mut value,
+            options(nostack, preserves_flags),
+        );
+    }
+    value
+}
+
+/// The host's floating-point environment checked against the profile with
+/// no backend admitted: MXCSR's control bits ([`mxcsr_admits`]) on x86-64,
+/// FPCR ([`fpcr_admits`]) on arm64 with NEON, and nothing to check on any
+/// other target (whose binary32 arithmetic has no such control register the
+/// compiler leaves to the program). The scalar backend's entry
+/// ([`crate::BestQ8`]) calls it, so a worker thread computing on the scalar
+/// oracle checks its environment as every SIMD backend's does.
+///
+/// # Errors
+///
+/// `KernelUnavailable(Mxcsr)` or `KernelUnavailable(Fpcr)` with the value
+/// found.
+pub fn host_fp_env() -> Result<(), Refusal> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        mxcsr_admits(read_mxcsr_baseline())
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        fpcr_admits(read_fpcr())
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
+    {
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The AVX-512 VNNI Q8 backend's admission.
 // ---------------------------------------------------------------------------

@@ -76,6 +76,7 @@ pub use redeye_core::bounds::encoder::Q8_COLS_MAX;
 use redeye_core::bounds::runtime::MAX_DIMENSION;
 
 use crate::encoder::EncoderError;
+use crate::exec::{Executor, Inline, Lanes, Spread};
 use crate::ops;
 
 /// The profile's name.
@@ -773,6 +774,58 @@ pub fn q8_linear_batch_with<K: Q8Kernels + ?Sized>(
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) -> Result<(), EncoderError> {
+    q8_linear_batch_lanes(k, m, xs, seq, bias, out, &Inline)
+}
+
+/// [`q8_linear_batch_with`] spread over `exec`'s workers. The outputs are
+/// partitioned by token rows: each worker enters `k`, quantizes its own
+/// tokens whole (one scale per token, as the serial pass does), forms
+/// their exact `i32` sums with one [`Q8Kernels::q8_matmat_i32`] call and
+/// applies the profile's binary32 tail, so every output's bits are the
+/// serial pass's whatever the partition. A single token on more than one
+/// worker is partitioned by blocks of weight rows instead, each output
+/// still one exact `i32` dot product and the same tail.
+///
+/// # Errors
+///
+/// As [`q8_linear_batch_with`]; `Resource` when a worker cannot run.
+pub fn q8_linear_batch_with_exec<K: Q8Kernels + Sync + ?Sized, E: Executor + ?Sized>(
+    k: &K,
+    m: &Q8Matrix,
+    xs: &[f32],
+    seq: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    exec: &E,
+) -> Result<(), EncoderError> {
+    q8_linear_batch_lanes(k, m, xs, seq, bias, out, &Spread(exec))
+}
+
+/// Weight rows per block when one token's outputs are partitioned by rows.
+const ROW_BLOCK: usize = 64;
+
+/// The binary32 tail of one output: `f32(acc) * (x_scale * w_scale) [+ bias]`.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the profile converts the exact i32 sum to binary32 rounded to nearest even"
+)]
+fn tail(sum: i32, x_scale: f32, w_scale: f32, bias: Option<f32>) -> f32 {
+    let product = (sum as f32) * (x_scale * w_scale);
+    match bias {
+        Some(add) => product + add,
+        None => product,
+    }
+}
+
+pub(crate) fn q8_linear_batch_lanes<K: Q8Kernels + ?Sized, L: Lanes<K>>(
+    k: &K,
+    m: &Q8Matrix,
+    xs: &[f32],
+    seq: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    lanes: &L,
+) -> Result<(), EncoderError> {
     k.enter()?;
     let expected_x = seq.checked_mul(m.cols).ok_or(EncoderError::Bound)?;
     let expected_y = seq.checked_mul(m.rows).ok_or(EncoderError::Bound)?;
@@ -789,37 +842,72 @@ pub fn q8_linear_batch_with<K: Q8Kernels + ?Sized>(
     if !all_finite(xs) {
         return Err(EncoderError::Nonfinite);
     }
-    let mut xq = Vec::new();
-    xq.try_reserve_exact(expected_x)
-        .map_err(|_| EncoderError::Resource)?;
-    let mut x_scales = Vec::new();
-    x_scales
-        .try_reserve_exact(seq)
-        .map_err(|_| EncoderError::Resource)?;
-    for row in xs.chunks_exact(m.cols) {
-        x_scales.push(quantize_into(row, &mut xq)?);
-    }
-    let mut acc = Vec::new();
-    acc.try_reserve_exact(expected_y)
-        .map_err(|_| EncoderError::Resource)?;
-    acc.resize(expected_y, 0_i32);
-    k.q8_matmat_i32(m, &xq, seq, &mut acc)?;
-    for ((out_row, acc_row), &x_scale) in out
-        .chunks_exact_mut(m.rows)
-        .zip(acc.chunks_exact(m.rows))
-        .zip(&x_scales)
-    {
-        for (r, (slot, (sum, w_scale))) in out_row
-            .iter_mut()
-            .zip(acc_row.iter().zip(&m.scales))
-            .enumerate()
-        {
-            let product = (*sum as f32) * (x_scale * w_scale);
-            *slot = match bias {
-                Some(add) => product + add.get(r).copied().ok_or(EncoderError::Shape)?,
-                None => product,
-            };
-        }
+    let bias_of = |r: usize| -> Result<Option<f32>, EncoderError> {
+        bias.map(|b| b.get(r).copied().ok_or(EncoderError::Shape))
+            .transpose()
+    };
+    if seq == 1 && lanes.width() > 1 && m.rows >= ROW_BLOCK.saturating_mul(2) {
+        // One token, many workers: blocks of weight rows.
+        let mut xq = Vec::new();
+        xq.try_reserve_exact(m.cols)
+            .map_err(|_| EncoderError::Resource)?;
+        let x_scale = quantize_into(xs, &mut xq)?;
+        let xq = xq.as_slice();
+        lanes.run(k, out, ROW_BLOCK, |k, first, run| {
+            k.enter()?;
+            let start = first.checked_mul(ROW_BLOCK).ok_or(EncoderError::Bound)?;
+            for (offset, slot) in run.iter_mut().enumerate() {
+                let r = start.checked_add(offset).ok_or(EncoderError::Bound)?;
+                let row_start = r.checked_mul(m.cols).ok_or(EncoderError::Bound)?;
+                let row_end = row_start.checked_add(m.cols).ok_or(EncoderError::Bound)?;
+                let row = m
+                    .weights
+                    .get(row_start..row_end)
+                    .ok_or(EncoderError::Shape)?;
+                let sum = k.q8_dot_i32(xq, row)?;
+                let w_scale = *m.scales.get(r).ok_or(EncoderError::Shape)?;
+                *slot = tail(sum, x_scale, w_scale, bias_of(r)?);
+            }
+            Ok(())
+        })?;
+    } else {
+        lanes.run(k, out, m.rows, |k, first, run| {
+            k.enter()?;
+            let tokens = run.len().checked_div(m.rows).ok_or(EncoderError::Shape)?;
+            let x_start = first.checked_mul(m.cols).ok_or(EncoderError::Bound)?;
+            let x_len = tokens.checked_mul(m.cols).ok_or(EncoderError::Bound)?;
+            let x_end = x_start.checked_add(x_len).ok_or(EncoderError::Bound)?;
+            let run_xs = xs.get(x_start..x_end).ok_or(EncoderError::Shape)?;
+            let mut xq = Vec::new();
+            xq.try_reserve_exact(x_len)
+                .map_err(|_| EncoderError::Resource)?;
+            let mut x_scales = Vec::new();
+            x_scales
+                .try_reserve_exact(tokens)
+                .map_err(|_| EncoderError::Resource)?;
+            for row in run_xs.chunks_exact(m.cols) {
+                x_scales.push(quantize_into(row, &mut xq)?);
+            }
+            let mut acc = Vec::new();
+            acc.try_reserve_exact(run.len())
+                .map_err(|_| EncoderError::Resource)?;
+            acc.resize(run.len(), 0_i32);
+            k.q8_matmat_i32(m, &xq, tokens, &mut acc)?;
+            for ((out_row, acc_row), &x_scale) in run
+                .chunks_exact_mut(m.rows)
+                .zip(acc.chunks_exact(m.rows))
+                .zip(&x_scales)
+            {
+                for (r, (slot, (sum, w_scale))) in out_row
+                    .iter_mut()
+                    .zip(acc_row.iter().zip(&m.scales))
+                    .enumerate()
+                {
+                    *slot = tail(*sum, x_scale, *w_scale, bias_of(r)?);
+                }
+            }
+            Ok(())
+        })?;
     }
     if !all_finite(out) {
         return Err(EncoderError::Nonfinite);
@@ -1059,6 +1147,36 @@ impl LinearLayer {
         seq: usize,
         out: &mut [f32],
     ) -> Result<(), EncoderError> {
+        self.forward_batch_lanes(k, xs, seq, out, &Inline)
+    }
+
+    /// [`LinearLayer::forward_batch_with_q8`] spread over `exec`'s workers
+    /// by token rows ([`q8_linear_batch_with_exec`]); every output's bits
+    /// are the serial pass's.
+    ///
+    /// # Errors
+    ///
+    /// As [`LinearLayer::forward_batch_with_q8`]; `Resource` when a worker
+    /// cannot run.
+    pub fn forward_batch_with_exec<K: Q8Kernels + Sync + ?Sized, E: Executor + ?Sized>(
+        &self,
+        k: &K,
+        xs: &[f32],
+        seq: usize,
+        out: &mut [f32],
+        exec: &E,
+    ) -> Result<(), EncoderError> {
+        self.forward_batch_lanes(k, xs, seq, out, &Spread(exec))
+    }
+
+    pub(crate) fn forward_batch_lanes<K: Q8Kernels + ?Sized, L: Lanes<K>>(
+        &self,
+        k: &K,
+        xs: &[f32],
+        seq: usize,
+        out: &mut [f32],
+        lanes: &L,
+    ) -> Result<(), EncoderError> {
         match self {
             LinearLayer::F32 { matrix, bias } => {
                 k.enter()?;
@@ -1067,23 +1185,31 @@ impl LinearLayer {
                 if xs.len() != expected_x || out.len() != expected_y {
                     return Err(EncoderError::Shape);
                 }
-                for (src, dst) in xs
-                    .chunks_exact(matrix.cols)
-                    .zip(out.chunks_exact_mut(matrix.rows))
-                {
-                    f32_linear(
-                        &matrix.weights,
-                        bias.as_deref(),
-                        matrix.rows,
-                        matrix.cols,
-                        src,
-                        dst,
-                    )?;
+                if seq == 0 {
+                    return Ok(());
                 }
-                Ok(())
+                lanes.run(k, out, matrix.rows, |k, first, run| {
+                    k.enter()?;
+                    let start = first.checked_mul(matrix.cols).ok_or(EncoderError::Bound)?;
+                    let src = xs.get(start..).ok_or(EncoderError::Shape)?;
+                    for (src, dst) in src
+                        .chunks_exact(matrix.cols)
+                        .zip(run.chunks_exact_mut(matrix.rows))
+                    {
+                        f32_linear(
+                            &matrix.weights,
+                            bias.as_deref(),
+                            matrix.rows,
+                            matrix.cols,
+                            src,
+                            dst,
+                        )?;
+                    }
+                    Ok(())
+                })
             }
             LinearLayer::Q8 { matrix, bias } => {
-                q8_linear_batch_with(k, matrix, xs, seq, bias.as_deref(), out)
+                q8_linear_batch_lanes(k, matrix, xs, seq, bias.as_deref(), out, lanes)
             }
         }
     }

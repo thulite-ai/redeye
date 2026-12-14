@@ -12,6 +12,7 @@ use crate::{
     FOOTER_BYTES_MAX, Merge, Ranked, Refusal, TokenSpan, Work, bpe, map_prepass_refusal, pretoken,
     unicode_data,
 };
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use redeye_core::bounds::tokenizer::{
     ARTIFACT_BYTES, INPUT_BYTES, SPECIALS, TABLE_RESERVATION_BYTES, TOKENIZER_TABLE_MERGES,
@@ -95,10 +96,11 @@ pub struct Framing {
     pub pad: Option<u32>,
 }
 
-/// An admitted `NATBPE02` table, borrowing the exact digest input.
+/// An admitted `NATBPE02` table, borrowing the exact digest input
+/// ([`EncoderBpe::new`]) or owning it ([`EncoderBpe::new_owned`]).
 #[derive(Debug)]
 pub struct EncoderBpe<'a> {
-    bytes: &'a [u8],
+    bytes: Cow<'a, [u8]>,
     kind: PreTokenizerKind,
     vocab_size: u32,
     base: [u32; BASE_SLOTS],
@@ -114,11 +116,25 @@ impl<'a> EncoderBpe<'a> {
     /// the length its bounded counts give, checked before anything is reserved.
     /// # Errors
     /// Named table refusals; no count is truncated or silently ignored.
+    pub fn new(bytes: &'a [u8]) -> Result<Self, Refusal> {
+        Self::admit_table(Cow::Borrowed(bytes))
+    }
+
+    /// [`EncoderBpe::new`] over owned bytes: the same admission, and a table
+    /// that lives as long as its owner, so a caller admits it once and
+    /// encodes with it any number of times without parsing it again.
+    /// # Errors
+    /// As [`EncoderBpe::new`].
+    pub fn new_owned(bytes: Vec<u8>) -> Result<EncoderBpe<'static>, Refusal> {
+        EncoderBpe::admit_table(Cow::Owned(bytes))
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "single linear format admission keeps layout order visible"
     )]
-    pub fn new(bytes: &'a [u8]) -> Result<Self, Refusal> {
+    fn admit_table(owned: Cow<'a, [u8]>) -> Result<Self, Refusal> {
+        let bytes: &[u8] = &owned;
         if bytes.len() > ARTIFACT_BYTES {
             return Err(Refusal::TokenizerTableTooLarge);
         }
@@ -220,23 +236,24 @@ impl<'a> EncoderBpe<'a> {
         if r.at != bytes.len() {
             return Err(Refusal::TokenizerMalformed);
         }
+        let digest = sha256(bytes);
         Ok(Self {
-            bytes,
+            bytes: owned,
             kind,
             vocab_size,
             base,
             specials,
             lookup,
-            digest: sha256(bytes),
+            digest,
             cls,
             sep,
             pad,
         })
     }
-    /// Exact canonical bytes borrowed at admission.
+    /// Exact canonical bytes admitted.
     #[must_use]
-    pub const fn bytes(&self) -> &'a [u8] {
-        self.bytes
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
     /// SHA-256 over `bytes()` itself, without a wrapper or domain prefix.
     #[must_use]

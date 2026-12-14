@@ -35,6 +35,7 @@ use redeye_core::bounds::runtime::MAX_DIMENSION;
 use crate::encoder::{
     AffineNorm, EncoderError, EncoderModel, HEAD_NORM_EPS, load_linear, load_vector,
 };
+use crate::exec::{Executor, Inline, Lanes, Spread};
 use crate::head_primitives::{self, Fault};
 use crate::prim::{self, Primitive};
 use crate::quant_i8::{LinearLayer, Q8Kernels, ScalarQ8};
@@ -276,6 +277,34 @@ impl XRaySpanHead {
         seq_len: usize,
         k: &K,
     ) -> Result<Vec<f32>> {
+        self.score_tokens_lanes(hidden_states, seq_len, k, &Inline)
+    }
+
+    /// [`XRaySpanHead::score_tokens_with_q8`] with the tokens spread over
+    /// `exec`'s workers; each token's logits are computed alone, by the
+    /// serial pass's operations, so every bit is the serial pass's.
+    ///
+    /// # Errors
+    ///
+    /// As [`XRaySpanHead::score_tokens_with_q8`]; `Resource` when a worker
+    /// cannot run.
+    pub fn score_tokens_with_exec<K: Q8Kernels + Sync + ?Sized, E: Executor + ?Sized>(
+        &self,
+        hidden_states: &[f32],
+        seq_len: usize,
+        k: &K,
+        exec: &E,
+    ) -> Result<Vec<f32>> {
+        self.score_tokens_lanes(hidden_states, seq_len, k, &Spread(exec))
+    }
+
+    fn score_tokens_lanes<K: Q8Kernels + ?Sized, L: Lanes<K>>(
+        &self,
+        hidden_states: &[f32],
+        seq_len: usize,
+        k: &K,
+        lanes: &L,
+    ) -> Result<Vec<f32>> {
         k.enter()?;
         if seq_len == 0 {
             return Err(EncoderError::EmptySequence);
@@ -291,27 +320,38 @@ impl XRaySpanHead {
             return Err(EncoderError::Shape);
         }
         finite(hidden_states)?;
+        let width = self.n_questions();
         let mut out = Vec::new();
-        reserve(&mut out, mul(seq_len, self.n_questions())?)?;
-        for state in hidden_states.chunks_exact(hidden) {
-            let normed = head_primitives::layer_norm(
-                state,
-                &self.norm.weight,
-                &self.norm.bias,
-                self.norm.eps,
-            )
-            .map_err(head_fault)?;
-            let mut mid = self.fc1.apply_with_q8(k, &normed)?;
-            for v in &mut mid {
-                if !v.is_finite() {
-                    return Err(EncoderError::Nonfinite);
+        reserve(&mut out, mul(seq_len, width)?)?;
+        out.resize(mul(seq_len, width)?, 0.0);
+        lanes.run(k, &mut out, width, |k, first, run| {
+            k.enter()?;
+            let start = mul(first, hidden)?;
+            let states = hidden_states.get(start..).ok_or(EncoderError::Shape)?;
+            for (state, slot) in states.chunks_exact(hidden).zip(run.chunks_exact_mut(width)) {
+                let normed = head_primitives::layer_norm(
+                    state,
+                    &self.norm.weight,
+                    &self.norm.bias,
+                    self.norm.eps,
+                )
+                .map_err(head_fault)?;
+                let mut mid = self.fc1.apply_with_q8(k, &normed)?;
+                for v in &mut mid {
+                    if !v.is_finite() {
+                        return Err(EncoderError::Nonfinite);
+                    }
+                    *v = prim::gelu(*v).map_err(EncoderError::Primitive)?;
                 }
-                *v = prim::gelu(*v).map_err(EncoderError::Primitive)?;
+                let logits = self.fc2.apply_with_q8(k, &mid)?;
+                finite(&logits)?;
+                if logits.len() != slot.len() {
+                    return Err(EncoderError::Shape);
+                }
+                slot.copy_from_slice(&logits);
             }
-            let logits = self.fc2.apply_with_q8(k, &mid)?;
-            finite(&logits)?;
-            out.extend_from_slice(&logits);
-        }
+            Ok(())
+        })?;
         Ok(out)
     }
 

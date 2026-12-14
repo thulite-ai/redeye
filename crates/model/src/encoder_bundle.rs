@@ -75,6 +75,10 @@
 //! it pins; it is a check that the whole pipeline is the one expected, not
 //! a proof of every input.
 
+/// Every head's logits, and every token's `X-Ray` logits when asked, from
+/// one encoder pass ([`AdmittedMultiHeadEncoder::score_with_xray`]).
+pub type HeadsAndXRay = (Vec<Vec<f32>>, Option<Vec<f32>>);
+
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -87,6 +91,7 @@ use crate::encoder::{
     OptionHead, OptionModel, Projection, Q8_SCALE_SUFFIX, WeightLoadMode, check_q8_pairs,
     load_linear_as, load_linear_slice_as, load_vector,
 };
+use crate::exec::Executor;
 use crate::quant_i8::{LinearLayer, Q8Kernels};
 use crate::safetensors::{Dtype, SafetensorsError, ShardSet};
 
@@ -967,6 +972,67 @@ impl<K: Q8Kernels> AdmittedMultiHeadEncoder<K> {
         head: &crate::xray::XRaySpanHead,
     ) -> Result<Vec<f32>, EncoderError> {
         head.score_encoder_with_q8(self.admitted.model().encoder(), token_ids, &self.k)
+    }
+
+    /// [`AdmittedMultiHeadEncoder::score`] with the encoder pass spread over
+    /// `exec`'s workers ([`crate::exec`]); every logit's bits are the serial
+    /// pass's.
+    ///
+    /// # Errors
+    ///
+    /// As [`AdmittedMultiHeadEncoder::score`]; `Resource` when a worker
+    /// cannot run.
+    pub fn score_with_exec<E: Executor + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        exec: &E,
+    ) -> Result<Vec<Vec<f32>>, EncoderError>
+    where
+        K: Sync,
+    {
+        self.admitted
+            .model()
+            .classify_with_exec(token_ids, &self.k, exec)
+    }
+
+    /// Every head's logits and, when `xray` is given, every token's X-Ray
+    /// logits, from ONE encoder pass: the final states are computed once,
+    /// pooled into the heads exactly as [`AdmittedMultiHeadEncoder::score`]
+    /// does (so the head logits are its, bit for bit, with or without
+    /// `xray`) and read by the X-Ray head as
+    /// [`AdmittedMultiHeadEncoder::score_xray`] does (so the token logits
+    /// are its, bit for bit).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` for an X-Ray head whose hidden size is not the encoder's,
+    /// before anything runs; as [`AdmittedMultiHeadEncoder::score`] and
+    /// [`crate::xray::XRaySpanHead::score_tokens_with_q8`].
+    pub fn score_with_xray<E: Executor + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        xray: Option<&crate::xray::XRaySpanHead>,
+        exec: &E,
+    ) -> Result<HeadsAndXRay, EncoderError>
+    where
+        K: Sync,
+    {
+        if let Some(head) = xray
+            && head.hidden() != self.config().hidden_size
+        {
+            return Err(EncoderError::Shape);
+        }
+        let (logits, states) = self
+            .admitted
+            .model()
+            .classify_states_with_exec(token_ids, &self.k, exec)?;
+        let tokens = match xray {
+            Some(head) => {
+                Some(head.score_tokens_with_exec(&states, token_ids.len(), &self.k, exec)?)
+            }
+            None => None,
+        };
+        Ok((logits, tokens))
     }
 
     /// The encoder's configuration.

@@ -45,13 +45,23 @@
 //!
 //! No error value holds text or a token id.
 //!
-//! Note: nothing selects it, and nothing calls it outside tests.
+//! **Admitted once, scored many times.** [`AdmittedTokenizer`] checks the
+//! artifact's digest against the description and parses its table once;
+//! [`score_ids`] then scores body ids a caller tokenized with it (keeping
+//! their byte spans for attribution), through any [`Executor`], and, when
+//! asked, returns every window's X-Ray token logits from the same encoder
+//! pass ([`crate::encoder_bundle::AdmittedMultiHeadEncoder::score_with_xray`]).
+//! Its head logits are [`score_text_cutting_task`]'s, bit for bit, for the
+//! same text, with X-Ray on or off and for every thread count.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::encoder::EncoderError;
+use crate::exec::Executor;
 use crate::quant_i8::Q8Kernels;
-use redeye_core::hash::digest;
+use crate::xray::XRaySpanHead;
+use redeye_core::hash::{DigestBytes, digest};
 pub use redeye_text::Settling;
 use redeye_text::{EncoderBpe, Refusal};
 
@@ -299,6 +309,233 @@ fn check_ids(
     Ok(())
 }
 
+/// The ids every window frames its pieces with, from one tokenizer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Lines {
+    cls: u32,
+    sep: u32,
+    task_line: Vec<u32>,
+    newline: Vec<u32>,
+    content_line: Vec<u32>,
+}
+
+/// CLS and SEP (named, distinct, inside the vocabulary of `vocab` ids) and
+/// the fixed lines, each tokenized by itself.
+fn lines_of(tokenizer: &EncoderBpe<'_>, vocab: usize) -> Result<Lines, TextError> {
+    let outside = |id: u32| !usize::try_from(id).is_ok_and(|id| id < vocab);
+    let (Some(cls), Some(sep)) = (tokenizer.cls_id(), tokenizer.sep_id()) else {
+        return Err(TextError::FramingIds);
+    };
+    if cls == sep || outside(cls) || outside(sep) {
+        return Err(TextError::FramingIds);
+    }
+    let fixed = |line: &str| tokenizer.encode_ordinary(line).map_err(tokenize_error);
+    Ok(Lines {
+        cls,
+        sep,
+        task_line: fixed(TASK_LINE)?,
+        newline: fixed(NEWLINE)?,
+        content_line: fixed(CONTENT_LINE)?,
+    })
+}
+
+/// One piece of text through the description's pre-pass and tokenizer, and
+/// whether the pre-pass settled.
+fn encode_piece(
+    tokenizer: &EncoderBpe<'_>,
+    prepass: Prepass,
+    piece: &str,
+) -> Result<(Vec<u32>, Settling), TextError> {
+    match prepass {
+        Prepass::Boundary => tokenizer
+            .encode_ordinary_sanitized(piece)
+            .map(|ids| (ids, Settling::Settled))
+            .map_err(tokenize_error),
+        Prepass::DecodeV4 => tokenizer
+            .encode_ordinary_decoded(piece)
+            .map(|decoded| (decoded.value, decoded.settling))
+            .map_err(tokenize_error),
+        Prepass::DecodeV5 => tokenizer
+            .encode_ordinary_decoded_v5(piece)
+            .map(|decoded| (decoded.value, decoded.settling))
+            .map_err(tokenize_error),
+    }
+}
+
+/// A tokenizer artifact admitted once for one card-bound encoder: its
+/// content digest is the description's tokenizer (field 2), its table is
+/// parsed and owned, and its framing ids are checked against the encoder's
+/// vocabulary. Encoding with it never parses the artifact again.
+#[derive(Debug)]
+pub struct AdmittedTokenizer {
+    table: EncoderBpe<'static>,
+    digest: DigestBytes,
+    prepass: Prepass,
+    lines: Lines,
+}
+
+impl AdmittedTokenizer {
+    /// Admit `artifact` for `bound`.
+    ///
+    /// # Errors
+    ///
+    /// [`TextError::Untrained`]; [`TextError::TokenizerDigest`] before the
+    /// artifact is read; [`TextError::TokenizerArtifact`];
+    /// [`TextError::FramingIds`]; a fixed line's tokenizer refusal.
+    pub fn admit<K: Q8Kernels>(
+        bound: &CardBoundEncoder<K>,
+        artifact: Vec<u8>,
+    ) -> Result<AdmittedTokenizer, TextError> {
+        let trained = bound.trained().ok_or(TextError::Untrained)?;
+        if digest(1, &artifact) != trained.tokenizer {
+            return Err(TextError::TokenizerDigest);
+        }
+        let table = EncoderBpe::new_owned(artifact).map_err(|_| TextError::TokenizerArtifact)?;
+        let lines = lines_of(&table, bound.encoder().config().vocab_size)?;
+        Ok(AdmittedTokenizer {
+            table,
+            digest: trained.tokenizer,
+            prepass: trained.prepass,
+            lines,
+        })
+    }
+
+    /// The admitted table (for span tokenization of a pre-passed body).
+    #[must_use]
+    pub const fn table(&self) -> &EncoderBpe<'static> {
+        &self.table
+    }
+
+    /// The artifact's content digest (the description's tokenizer).
+    #[must_use]
+    pub const fn digest(&self) -> DigestBytes {
+        self.digest
+    }
+
+    /// The CLS id.
+    #[must_use]
+    pub const fn cls(&self) -> u32 {
+        self.lines.cls
+    }
+
+    /// The SEP id.
+    #[must_use]
+    pub const fn sep(&self) -> u32 {
+        self.lines.sep
+    }
+
+    /// `piece` through the description's pre-pass and this table, as
+    /// [`score_text`] reads a task, and whether the pre-pass settled.
+    ///
+    /// # Errors
+    ///
+    /// [`TextError::TextTooLarge`] or [`TextError::Tokenize`].
+    pub fn encode(&self, piece: &str) -> Result<(Vec<u32>, Settling), TextError> {
+        encode_piece(&self.table, self.prepass, piece)
+    }
+}
+
+/// One window's X-Ray token logits, from the pass that scored it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct XRayWindow {
+    /// The body ids the window read.
+    pub range: Range<usize>,
+    /// The ids before the body (CLS, the task's lines, `CONTENT\n`).
+    pub head_len: usize,
+    /// Every window id's logits, `n_questions` per id, row-major.
+    pub logits: Vec<f32>,
+}
+
+/// What [`score_ids`] read: each head's largest logit over the windows, the
+/// combined settling, how much of the task the windows read and, when asked,
+/// every window's X-Ray token logits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScoredIds {
+    windows: usize,
+    heads: Vec<Vec<f32>>,
+    settling: Settling,
+    task: TaskRead,
+    xray: Vec<XRayWindow>,
+}
+
+impl ScoredIds {
+    /// The windows run.
+    #[must_use]
+    pub const fn windows(&self) -> usize {
+        self.windows
+    }
+
+    /// Every head's logits, the heads in the encoder's order.
+    #[must_use]
+    pub fn heads(&self) -> &[Vec<f32>] {
+        &self.heads
+    }
+
+    /// Whether the pre-pass settled on both the task and the body.
+    #[must_use]
+    pub const fn settling(&self) -> Settling {
+        self.settling
+    }
+
+    /// How much of the task the windows read.
+    #[must_use]
+    pub const fn task(&self) -> TaskRead {
+        self.task
+    }
+
+    /// Every window's X-Ray token logits (empty when none was asked for).
+    #[must_use]
+    pub fn xray(&self) -> &[XRayWindow] {
+        &self.xray
+    }
+}
+
+/// Score `body` (ids `tok` gave for a pre-passed content text, which
+/// settled as `body_settling`) with `task` (or none) under `mode`, every
+/// window through `exec`, and, with `xray`, every window's token logits
+/// from the same pass.
+///
+/// # Errors
+///
+/// [`TextError::Untrained`]; [`TextError::TokenizerDigest`] for a tokenizer
+/// admitted for another description; then as [`score_text`] from the task's
+/// tokenization on; `Encoder(Shape)` for an X-Ray head of another width.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one entry point: encoder, tokenizer, both texts, task rule, attribution, executor"
+)]
+pub fn score_ids<K: Q8Kernels + Sync, E: Executor + ?Sized>(
+    bound: &CardBoundEncoder<K>,
+    tok: &AdmittedTokenizer,
+    task: Option<&str>,
+    body: &[u32],
+    body_settling: Settling,
+    mode: TaskMode,
+    xray: Option<&XRaySpanHead>,
+    exec: &E,
+) -> Result<ScoredIds, TextError> {
+    let trained = bound.trained().ok_or(TextError::Untrained)?;
+    if tok.digest != trained.tokenizer {
+        return Err(TextError::TokenizerDigest);
+    }
+    let (task_ids, task_settling) = match task.map(|t| tok.encode(t)).transpose()? {
+        Some((ids, settling)) => (Some(ids), settling),
+        None => (None, Settling::Settled),
+    };
+    let encoder = bound.encoder();
+    core_windows(
+        bound,
+        &tok.table,
+        &tok.lines,
+        task_ids.as_deref(),
+        task_settling,
+        body,
+        body_settling,
+        mode,
+        |window| encoder.score_with_xray(window, xray, exec),
+    )
+}
+
 fn run<K: Q8Kernels>(
     bound: &CardBoundEncoder<K>,
     artifact: &[u8],
@@ -312,71 +549,96 @@ fn run<K: Q8Kernels>(
     }
     let tokenizer = EncoderBpe::new(artifact).map_err(|_| TextError::TokenizerArtifact)?;
     let encoder = bound.encoder();
-    let vocab = encoder.config().vocab_size;
-    let outside = |id: u32| !usize::try_from(id).is_ok_and(|id| id < vocab);
-    let (Some(cls), Some(sep)) = (tokenizer.cls_id(), tokenizer.sep_id()) else {
-        return Err(TextError::FramingIds);
-    };
-    if cls == sep || outside(cls) || outside(sep) {
-        return Err(TextError::FramingIds);
-    }
-    // The one framing this build cuts; another is a new variant, and so a
-    // compile error here before it is a wrong window.
-    let Framing::TaskLineContentLineShortLast = trained.framing;
-    let fixed = |line: &str| tokenizer.encode_ordinary(line).map_err(tokenize_error);
-    let text = |piece: &str| match trained.prepass {
-        Prepass::Boundary => tokenizer
-            .encode_ordinary_sanitized(piece)
-            .map(|ids| (ids, Settling::Settled))
-            .map_err(tokenize_error),
-        Prepass::DecodeV4 => tokenizer
-            .encode_ordinary_decoded(piece)
-            .map(|decoded| (decoded.value, decoded.settling))
-            .map_err(tokenize_error),
-        Prepass::DecodeV5 => tokenizer
-            .encode_ordinary_decoded_v5(piece)
-            .map(|decoded| (decoded.value, decoded.settling))
-            .map_err(tokenize_error),
-    };
-    let (task_line, newline, content_line) =
-        (fixed(TASK_LINE)?, fixed(NEWLINE)?, fixed(CONTENT_LINE)?);
-    let (task_ids, task_settling) = match task.map(text).transpose()? {
+    let lines = lines_of(&tokenizer, encoder.config().vocab_size)?;
+    let (task_ids, task_settling) = match task
+        .map(|t| encode_piece(&tokenizer, trained.prepass, t))
+        .transpose()?
+    {
         Some((ids, settling)) => (Some(ids), settling),
         None => (None, Settling::Settled),
     };
-    let (body, content_settling) = text(content)?;
-    let settling = match (task_settling, content_settling) {
+    let (body, content_settling) = encode_piece(&tokenizer, trained.prepass, content)?;
+    let scored = core_windows(
+        bound,
+        &tokenizer,
+        &lines,
+        task_ids.as_deref(),
+        task_settling,
+        &body,
+        content_settling,
+        mode,
+        |window| encoder.score(window).map(|heads| (heads, None)),
+    )?;
+    Ok((
+        WholeScores {
+            windows: scored.windows,
+            heads: scored.heads,
+            settling: scored.settling,
+        },
+        scored.task,
+    ))
+}
+
+/// Check every piece's ids, cut the windows, and run each through
+/// `score_window`, folding the heads' largest logits.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the shared core of the text and the id entry points"
+)]
+fn core_windows<K: Q8Kernels, S>(
+    bound: &CardBoundEncoder<K>,
+    tokenizer: &EncoderBpe<'_>,
+    lines: &Lines,
+    task_ids: Option<&[u32]>,
+    task_settling: Settling,
+    body: &[u32],
+    body_settling: Settling,
+    mode: TaskMode,
+    mut score_window: S,
+) -> Result<ScoredIds, TextError>
+where
+    S: FnMut(&[u32]) -> Result<(Vec<Vec<f32>>, Option<Vec<f32>>), EncoderError>,
+{
+    let trained = bound.trained().ok_or(TextError::Untrained)?;
+    let encoder = bound.encoder();
+    let vocab = encoder.config().vocab_size;
+    let outside = |id: u32| !usize::try_from(id).is_ok_and(|id| id < vocab);
+    // The one framing this build cuts; another is a new variant, and so a
+    // compile error here before it is a wrong window.
+    let Framing::TaskLineContentLineShortLast = trained.framing;
+    let settling = match (task_settling, body_settling) {
         (Settling::Settled, Settling::Settled) => Settling::Settled,
         _ => Settling::Unsettled,
     };
     let pieces = [
-        task_line.as_slice(),
-        newline.as_slice(),
-        content_line.as_slice(),
-        task_ids.as_deref().unwrap_or_default(),
-        body.as_slice(),
+        lines.task_line.as_slice(),
+        lines.newline.as_slice(),
+        lines.content_line.as_slice(),
+        task_ids.unwrap_or_default(),
+        body,
     ];
     check_ids(&pieces, |id| tokenizer.is_special(id), outside)?;
     let framed = framing::frame(
         trained.profile,
-        cls,
-        sep,
+        lines.cls,
+        lines.sep,
         LineIds {
-            task_line: &task_line,
-            newline: &newline,
-            content_line: &content_line,
+            task_line: &lines.task_line,
+            newline: &lines.newline,
+            content_line: &lines.content_line,
         },
-        task_ids.as_deref(),
+        task_ids,
         body.len(),
         mode,
     )
     .map_err(TextError::Framing)?;
     let mut best: Option<Vec<Vec<f32>>> = None;
-    for index in 0..framed.ranges().len() {
+    let mut xray = Vec::new();
+    for (index, range) in framed.ranges().iter().enumerate() {
         let window = framed
-            .window(&body, sep, index)
+            .window(body, lines.sep, index)
             .ok_or(TextError::Encoder(EncoderError::Resource))?;
-        let logits = encoder.score(&window).map_err(|error| match error {
+        let (logits, tokens) = score_window(&window).map_err(|error| match error {
             EncoderError::TokenOutOfRange { .. } => TextError::OutOfVocabulary,
             other => TextError::Encoder(other),
         })?;
@@ -384,6 +646,15 @@ fn run<K: Q8Kernels>(
             RunnerError::Encoder(error) => TextError::Encoder(error),
             _ => TextError::Shape,
         })?;
+        if let Some(logits) = tokens {
+            xray.try_reserve(1)
+                .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+            xray.push(XRayWindow {
+                range: range.clone(),
+                head_len: framed.head().len(),
+                logits,
+            });
+        }
     }
     let heads = best.ok_or(TextError::Shape)?;
     if heads.len() != encoder.head_count()
@@ -394,14 +665,13 @@ fn run<K: Q8Kernels>(
     {
         return Err(TextError::Shape);
     }
-    Ok((
-        WholeScores {
-            windows: framed.ranges().len(),
-            heads,
-            settling,
-        },
-        framed.task(),
-    ))
+    Ok(ScoredIds {
+        windows: framed.ranges().len(),
+        heads,
+        settling,
+        task: framed.task(),
+        xray,
+    })
 }
 
 #[cfg(test)]

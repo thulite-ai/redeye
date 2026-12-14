@@ -8,8 +8,9 @@
 //! else, soft-float targets included, or when no SIMD backend is admitted.
 //! Choosing never fails and never panics; every SIMD backend still checks
 //! the floating-point environment (`MXCSR` on x86-64, `FPCR` on `AArch64`) at
-//! every [`Q8Kernels::enter`], while [`ScalarQ8`] is a portable fallback whose
-//! `enter()` returns `Ok(())`.
+//! every [`Q8Kernels::enter`]; [`ScalarQ8`] itself is a portable fallback
+//! whose `enter()` returns `Ok(())`, and [`BestQ8::Scalar`]'s `enter()` checks
+//! the host's environment ([`dispatch::host_fp_env`]) the same way.
 
 use redeye_model::encoder::EncoderError;
 use redeye_model::quant_i8::{Q8Kernels, Q8Matrix, ScalarQ8};
@@ -176,7 +177,13 @@ impl Q8Kernels for BestQ8 {
     }
 
     fn enter(&self) -> Result<(), EncoderError> {
-        self.kernels().enter()
+        match self {
+            // The scalar oracle's own `enter` checks nothing; here, as the
+            // chosen backend, it checks the host's environment like every
+            // SIMD backend does (on every worker thread that enters it).
+            BestQ8::Scalar(_) => dispatch::host_fp_env().map_err(EncoderError::Kernel),
+            _ => self.kernels().enter(),
+        }
     }
 
     fn attn_scores_head(

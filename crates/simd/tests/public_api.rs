@@ -83,3 +83,17 @@ fn select_and_best_q8_match_scalar_bit_for_bit() {
         want_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn the_scalar_backend_checks_the_host_environment_on_every_thread() {
+    // The process starts in the profile's environment, and so does every
+    // thread it spawns: the scalar oracle's entry admits both.
+    assert_eq!(dispatch::host_fp_env(), Ok(()));
+    assert_eq!(BestQ8::scalar().enter(), Ok(()));
+    let on_worker = std::thread::scope(|s| {
+        s.spawn(|| (dispatch::host_fp_env(), BestQ8::scalar().enter()))
+            .join()
+            .unwrap()
+    });
+    assert_eq!(on_worker, (Ok(()), Ok(())));
+}

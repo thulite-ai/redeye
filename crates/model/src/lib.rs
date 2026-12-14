@@ -21,6 +21,7 @@ pub mod encoder_bundle;
 pub mod encoder_config;
 pub mod encoder_runner;
 pub mod encoder_text;
+pub mod exec;
 pub mod framing;
 pub mod head_primitives;
 pub mod identity;

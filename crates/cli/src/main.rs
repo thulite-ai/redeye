@@ -12,6 +12,7 @@
 mod bench;
 mod bench_compare;
 mod bench_shrink;
+mod exec;
 mod hook;
 mod json;
 mod kit;
@@ -260,6 +261,7 @@ fn cmd_scan(args: &[String]) -> Exit {
     let mut fail_on_flag = false;
     let mut no_model = false;
     let mut backend_arg = "auto";
+    let mut threads = 1_usize;
     let mut json_out = false;
     let mut color = ColorMode::Auto;
 
@@ -284,6 +286,7 @@ fn cmd_scan(args: &[String]) -> Exit {
                         "  --mode watch|enforce   watch exits 0 unless --fail-on-flag; enforce exits 1\n",
                         "  --fail-on-flag         Exit 1 when flagged\n",
                         "  --backend NAME         auto|scalar|avx2|avx512|avx512vnni|neon\n",
+                        "  --threads N            Encoder worker threads 1..=16 (default 1; same bits for every N)\n",
                         "  --json                 Emit structured JSON\n",
                         "  --no-color             Disable ANSI color (--color auto|always|never)\n\n",
                         "examples:\n",
@@ -335,6 +338,10 @@ fn cmd_scan(args: &[String]) -> Exit {
             "--no-model" | "--model-free" => no_model = true,
             "--backend" => match next_arg(args, &mut i, arg) {
                 Ok(v) => backend_arg = v,
+                Err(e) => return usage_err(&e),
+            },
+            "--threads" => match next_arg(args, &mut i, arg).and_then(exec::parse_threads) {
+                Ok(n) => threads = n,
                 Err(e) => return usage_err(&e),
             },
             "--json" => json_out = true,
@@ -474,7 +481,7 @@ fn cmd_scan(args: &[String]) -> Exit {
     };
     let t_load = Instant::now();
     let mut loaded = match LoadedKit::load(&dir, backend) {
-        Ok(k) => k,
+        Ok(k) => k.with_threads(threads),
         Err(e) => return refuse_err(&e),
     };
     let mut load_dur = t_load.elapsed();
@@ -514,7 +521,7 @@ fn cmd_scan(args: &[String]) -> Exit {
                 Some(deep_dir) => {
                     let t_load2 = Instant::now();
                     let deep_kit = match LoadedKit::load(&deep_dir, backend) {
-                        Ok(k) => k,
+                        Ok(k) => k.with_threads(threads),
                         Err(e) => return refuse_err(&format!("cascade deep kit refused: {e}")),
                     };
                     load_dur = load_dur.saturating_add(t_load2.elapsed());
@@ -669,6 +676,7 @@ fn cmd_xray(args: &[String]) -> Exit {
     let mut mode = ProxyMode::Watch;
     let mut fail_on_flag = false;
     let mut backend_arg = "auto";
+    let mut threads = 1_usize;
     let mut json_out = false;
     let mut color = ColorMode::Auto;
 
@@ -697,6 +705,7 @@ fn cmd_xray(args: &[String]) -> Exit {
                         "  --mode watch|enforce   watch exits 0 unless --fail-on-flag; enforce exits 1\n",
                         "  --fail-on-flag         Exit 1 when flagged\n",
                         "  --backend NAME         auto|scalar|avx2|avx512|avx512vnni|neon\n",
+                        "  --threads N            Encoder worker threads 1..=16 (default 1; same bits for every N)\n",
                         "  --json                 Emit structured JSON (includes decoded excerpts)\n",
                         "  --no-color             Disable ANSI color (--color auto|always|never)\n\n",
                         "example:\n",
@@ -756,6 +765,10 @@ fn cmd_xray(args: &[String]) -> Exit {
                 Ok(v) => backend_arg = v,
                 Err(e) => return usage_err(&e),
             },
+            "--threads" => match next_arg(args, &mut i, arg).and_then(exec::parse_threads) {
+                Ok(n) => threads = n,
+                Err(e) => return usage_err(&e),
+            },
             "--json" => json_out = true,
             "--no-color" => color = ColorMode::Never,
             "--color" => match next_arg(args, &mut i, arg) {
@@ -793,28 +806,41 @@ fn cmd_xray(args: &[String]) -> Exit {
     };
     let t_load = Instant::now();
     let loaded = match LoadedKit::load(&dir, backend) {
-        Ok(k) => k,
+        Ok(k) => k.with_threads(threads),
         Err(e) => return refuse_err(&e),
     };
     #[allow(clippy::cast_precision_loss, reason = "wall-clock millisecond display")]
     let load_ms = t_load.elapsed().as_nanos() as f64 / 1_000_000.0;
 
+    // ONE encoder pass per window scores the document and, when the kit has
+    // an X-Ray head, attributes its spans from the same final states.
     let t_infer = Instant::now();
-    let scored = match loaded.score(task, &content, profile) {
-        Ok(s) => s,
+    let span_thresholds = span_threshold.map_or(loaded.xray_thresholds, |f| [f; 3]);
+    let attribution = if loaded.xray.is_some() {
+        kit::Attribution::Always
+    } else {
+        kit::Attribution::None
+    };
+    let analysis = match loaded.analyze(
+        task,
+        &content,
+        profile,
+        attribution,
+        kit::SpanRequest {
+            thresholds: span_thresholds,
+            max_spans,
+        },
+    ) {
+        Ok(a) => a,
         Err(e) => return refuse_err(&e),
     };
-    let span_thresholds = span_threshold.map_or(loaded.xray_thresholds, |f| [f; 3]);
-    let (highlights, xray_note) = if loaded.xray.is_some() {
-        match loaded.xray(task, &content, span_thresholds, max_spans) {
-            Ok(h) => (h, None),
-            Err(e) => return refuse_err(&e),
-        }
-    } else {
-        (
+    let scored = analysis.score;
+    let (highlights, xray_note) = match analysis.highlights {
+        Some(h) => (h, None),
+        None => (
             Vec::new(),
             Some("kit has no xray.safetensors head; showing whole-window scores only"),
-        )
+        ),
     };
 
     #[allow(clippy::cast_precision_loss, reason = "wall-clock millisecond display")]
@@ -911,6 +937,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     let mut no_model = false;
     let mut profile: Option<OperatingProfile> = None;
     let mut backend_arg = "auto";
+    let mut threads = 1_usize;
     let mut audit_path: Option<PathBuf> = None;
     let mut audit_text = false;
     let mut require_audit = false;
@@ -947,6 +974,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                         "  --no-model             Run DecodeV5 + policy only without loading a kit\n",
                         "  --profile NAME         Operating cut: watch or balanced\n",
                         "  --backend NAME         auto|scalar|avx2|avx512|avx512vnni|neon\n",
+                        "  --threads N            Encoder worker threads 1..=16 (default 1)\n",
                         "  --audit FILE           Append zero-text JSONL audit records (verified at startup;\n",
                         "                         owner-only 0600; ts_unix_ms, elapsed_us, verdict, triggers,\n",
                         "                         reason). Audit logging is OFF unless --audit is passed.\n",
@@ -992,6 +1020,10 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
             },
             "--backend" => match next_arg(args, &mut i, arg) {
                 Ok(v) => backend_arg = v,
+                Err(e) => return usage_err(&e),
+            },
+            "--threads" => match next_arg(args, &mut i, arg).and_then(exec::parse_threads) {
+                Ok(n) => threads = n,
                 Err(e) => return usage_err(&e),
             },
             "--audit" => match next_arg(args, &mut i, arg) {
@@ -1067,7 +1099,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
             Err(e) => return refuse_err(&e),
         };
         let loaded = match LoadedKit::load(&dir, backend) {
-            Ok(k) => Arc::new(k),
+            Ok(k) => Arc::new(k.with_threads(threads)),
             Err(e) => return refuse_err(&e),
         };
         let label = format!(
@@ -1090,17 +1122,21 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                         triggers: Vec::new(),
                     };
                 }
-                match loaded.score(None, text, active_profile) {
-                    Ok(sc) => {
+                // One encoder pass: spans come from the scoring pass's own
+                // final states, extracted only when the verdict is flagged.
+                match loaded.analyze(
+                    None,
+                    text,
+                    active_profile,
+                    kit::Attribution::OnAlarm,
+                    loaded.default_spans(),
+                ) {
+                    Ok(analysis) => {
+                        let sc = analysis.score;
                         // The one verdict contract (kit::Verdict): every
                         // ALARM head blocks; spans are shown only for heads
                         // that fired.
-                        let highlights = if sc.flagged && loaded.xray.is_some() {
-                            sc.gate_spans(loaded.xray_default(None, text).unwrap_or_default())
-                                .0
-                        } else {
-                            Vec::new()
-                        };
+                        let highlights = sc.gate_spans(analysis.highlights.unwrap_or_default()).0;
                         let mut triggers = sc.triggers.clone();
                         if sc.unsettled {
                             triggers.push("unsettled");
@@ -1220,7 +1256,8 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 "                         (enforce without a kit and without this flag fails closed)\n",
                 "  --profile NAME         Operating cut: watch or balanced\n",
                 "  --audit FILE           Zero-text JSONL audit path (default: $REDEYE_HOME/audit/claude-code.jsonl)\n",
-                "  --require-audit        Fail closed (deny / block) when an audit record cannot be durably written\n\n",
+                "  --require-audit        Fail closed (deny / block) when an audit record cannot be durably written\n",
+                "  --threads N            post-tool-use: encoder worker threads 1..=16 (default 1)\n\n",
                 "In --mode enforce a missing session_id, or session state written under another\n",
                 "policy or session, fails closed. Declared effects are reserved at PreToolUse and\n",
                 "completed only when PostToolUse reports success for the same tool_use_id.\n"
@@ -1236,6 +1273,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
     let mut audit_arg: Option<&str> = None;
     let mut no_model = false;
     let mut require_audit = false;
+    let mut threads = 1_usize;
 
     let mut i = 0_usize;
     while let Some(arg) = rest.get(i).map(String::as_str) {
@@ -1279,6 +1317,10 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             },
             "--no-model" | "--model-free" => no_model = true,
             "--require-audit" => require_audit = true,
+            "--threads" => match next_arg(rest, &mut i, arg).and_then(exec::parse_threads) {
+                Ok(n) => threads = n,
+                Err(e) => return usage_err(&e),
+            },
             other => return usage_err(&format!("unknown hook flag `{other}`")),
         }
         i = i.saturating_add(1);
@@ -1301,6 +1343,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 audit_path: audit_arg,
                 no_model,
                 require_audit,
+                threads,
             };
             let _ = write!(io::stdout(), "{}", hook::claude_code_install_snippet(&opts));
             let mut err = io::stderr().lock();
@@ -1799,7 +1842,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 kit_dir
             {
                 let loaded = match LoadedKit::load(&dir, BestQ8::detect()) {
-                    Ok(k) => k,
+                    Ok(k) => k.with_threads(threads),
                     Err(e) => {
                         lower_hook_trust(session_id, &policy_ir, strict);
                         audit_hook_rejection(
@@ -2069,6 +2112,7 @@ fn cmd_bench_perf(args: &[String]) -> Exit {
     let mut verify = false;
     let mut json_out = false;
     let mut backend_arg = "auto";
+    let mut threads = 1_usize;
 
     let mut i = 0_usize;
     while let Some(arg) = args.get(i).map(String::as_str) {
@@ -2077,7 +2121,7 @@ fn cmd_bench_perf(args: &[String]) -> Exit {
                 let _ = writeln!(
                     io::stdout(),
                     "usage:\n\
-                     \x20 redeye bench [--kit DIR] [--deep] [--iters N] [--verify] [--backend NAME] [--json]\n\
+                     \x20 redeye bench [--kit DIR] [--deep] [--iters N] [--verify] [--backend NAME] [--threads N] [--json]\n\
                      \x20 redeye bench shrink <FILE|-> [options]\n\
                      \x20 redeye bench replay <TAPE.json> [options]\n\
                      \x20 redeye bench compare --baseline FILE --candidate FILE [options]\n\n\
@@ -2085,8 +2129,12 @@ fn cmd_bench_perf(args: &[String]) -> Exit {
                      \x20 --kit DIR        Model kit to load (default: discovered kit, if any)\n\
                      \x20 --deep           Prefer the installed 380M deep kit\n\
                      \x20 --iters N        Iterations per measurement (default 5)\n\
-                     \x20 --verify         Refuse unless every available backend agrees bit for bit (0-ULP)\n\
+                     \x20 --verify         Refuse unless every available backend and thread count (1, 2, 3, 4,\n\
+                     \x20                  8 and --threads) agrees bit for bit (0-ULP) on all 11 head logits\n\
+                     \x20                  and every X-Ray token logit, span and peak, over irregular lengths\n\
+                     \x20                  and overlapping windows\n\
                      \x20 --backend NAME   auto|scalar|avx2|avx512|avx512vnni|neon (default auto)\n\
+                     \x20 --threads N      Encoder worker threads 1..=16 for the latency rows (default 1)\n\
                      \x20 --json           Machine-readable output"
                 );
                 return Exit::Clean;
@@ -2109,6 +2157,10 @@ fn cmd_bench_perf(args: &[String]) -> Exit {
                 Err(e) => return usage_err(&e),
             },
             "--json" => json_out = true,
+            "--threads" => match next_arg(args, &mut i, arg).and_then(exec::parse_threads) {
+                Ok(n) => threads = n,
+                Err(e) => return usage_err(&e),
+            },
             other => return usage_err(&format!("unknown bench flag `{other}`")),
         }
         i = i.saturating_add(1);
@@ -2122,7 +2174,14 @@ fn cmd_bench_perf(args: &[String]) -> Exit {
         Ok(b) => b,
         Err(e) => return refuse_err(&e),
     };
-    match run_bench(kit_dir.as_deref(), backend, iters, verify, json_out) {
+    match run_bench(
+        kit_dir.as_deref(),
+        backend,
+        iters,
+        verify,
+        threads,
+        json_out,
+    ) {
         Ok(out) => {
             let _ = write!(io::stdout(), "{out}");
             Exit::Clean
@@ -3248,7 +3307,9 @@ mod tests {
             audit_path: Some("/var/tmp/hook.jsonl"),
             no_model: false,
             require_audit: true,
+            threads: 4,
         });
+        assert!(snippet.contains("--threads 4"));
         let parsed = super::json::parse(&snippet);
         assert!(
             parsed.as_ref().is_ok_and(|v| v.get("hooks").is_some()),
@@ -3269,7 +3330,9 @@ mod tests {
             audit_path: None,
             no_model: true,
             require_audit: false,
+            threads: 1,
         });
+        assert!(!model_free.contains("--threads"));
         assert!(!model_free.contains("--require-audit"));
         assert!(model_free.contains("post-tool-use --mode enforce --no-model"));
 

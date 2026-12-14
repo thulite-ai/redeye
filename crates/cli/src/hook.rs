@@ -78,6 +78,8 @@ pub(crate) struct HookInstallOpts<'a> {
     /// Fail closed when an audit record cannot be durably written
     /// (`--require-audit`).
     pub require_audit: bool,
+    /// Encoder worker threads for `post-tool-use` (`--threads`, 1 omits it).
+    pub threads: usize,
 }
 
 fn shell_quote(s: &str) -> String {
@@ -116,6 +118,9 @@ pub(crate) fn claude_code_install_snippet(opts: &HookInstallOpts<'_>) -> String 
     }
     if opts.no_model {
         post_cmd.push_str(" --no-model");
+    }
+    if opts.threads > 1 {
+        let _ = write!(post_cmd, " --threads {}", opts.threads);
     }
     if let Some(prof) = opts.profile {
         let q = shell_quote(prof);
