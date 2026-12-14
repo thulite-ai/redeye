@@ -80,6 +80,10 @@ pub(crate) struct HookInstallOpts<'a> {
     pub require_audit: bool,
     /// Encoder worker threads for `post-tool-use` (`--threads`, 1 omits it).
     pub threads: usize,
+    /// How `post-tool-use` reaches inference (`--daemon`, `off` omits it).
+    pub daemon: &'a str,
+    /// An explicit daemon socket (`--socket`).
+    pub socket: Option<&'a str>,
 }
 
 fn shell_quote(s: &str) -> String {
@@ -118,6 +122,12 @@ pub(crate) fn claude_code_install_snippet(opts: &HookInstallOpts<'_>) -> String 
     }
     if opts.no_model {
         post_cmd.push_str(" --no-model");
+    }
+    if opts.daemon != "off" {
+        let _ = write!(post_cmd, " --daemon {}", shell_quote(opts.daemon));
+    }
+    if let Some(sock) = opts.socket {
+        let _ = write!(post_cmd, " --socket {}", shell_quote(sock));
     }
     if opts.threads > 1 {
         let _ = write!(post_cmd, " --threads {}", opts.threads);

@@ -2,7 +2,7 @@
 //!
 //! # Interface
 //!
-//! Subcommands: `scan`, `xray`, `mcp-proxy`, `hook`, `bench`, `kit`,
+//! Subcommands: `scan`, `xray`, `mcp-proxy`, `hook`, `bench`, `kit`, `daemon`,
 //! `policy`. Exit codes: [`Exit::Clean`] 0, [`Exit::Flagged`] 1,
 //! [`Exit::Refused`] 2 (refused or unknown; fail closed), [`Exit::Usage`] 64.
 //! Arguments are read as the operating system gives them; one that is not
@@ -12,8 +12,10 @@
 mod bench;
 mod bench_compare;
 mod bench_shrink;
+mod daemon;
 mod exec;
 mod hook;
+mod ipc;
 mod json;
 mod kit;
 mod mcp_proxy;
@@ -37,6 +39,7 @@ use crate::bench::{
     run_shrink_with_kit, select_backend,
 };
 use crate::bench_shrink::{DEFAULT_SEED, KeepPredicate, ShrinkTape};
+use crate::daemon::{DaemonMode, Scorer};
 use crate::hook::HookInstallOpts;
 use crate::json::Value;
 use crate::kit::{
@@ -51,6 +54,7 @@ use crate::render::{
     XrayMeta, count_stealth_scalars, format_model_free_scan_human, format_scan_human,
     format_xray_human, highlights_to_json,
 };
+use redeye_model::xray::DEFAULT_MAX_SPANS;
 
 /// Embedded default OpenAPPA v2 policy used when `--policy` is omitted.
 const DEFAULT_POLICY_TOML: &str = include_str!("../../../policies/mcp-default.toml");
@@ -103,6 +107,7 @@ commands:
   hook       Claude Code hooks (install, pre/post tool use, prompt submit)
   bench      Hardware latency, 0-ULP --verify, shrink, replay, compare
   kit        Verify, inspect, or print download commands for model kits
+  daemon     Resident pinned inference daemon (start, status, reload, stop)
   policy     Check or explain an OpenAPPA v2 policy file
   help       Show help for redeye or a subcommand
 
@@ -235,6 +240,7 @@ fn run(args: &[String]) -> Exit {
         "hook" => cmd_hook(rest),
         "bench" => cmd_bench(rest),
         "kit" => cmd_kit(rest),
+        "daemon" => cmd_daemon(rest),
         "policy" => cmd_policy(rest),
         _ => {
             let _ = write!(io::stderr().lock(), "{USAGE}");
@@ -262,6 +268,8 @@ fn cmd_scan(args: &[String]) -> Exit {
     let mut no_model = false;
     let mut backend_arg = "auto";
     let mut threads = 1_usize;
+    let mut daemon_mode = DaemonMode::Off;
+    let mut socket: Option<&str> = None;
     let mut json_out = false;
     let mut color = ColorMode::Auto;
 
@@ -287,6 +295,8 @@ fn cmd_scan(args: &[String]) -> Exit {
                         "  --fail-on-flag         Exit 1 when flagged\n",
                         "  --backend NAME         auto|scalar|avx2|avx512|avx512vnni|neon\n",
                         "  --threads N            Encoder worker threads 1..=16 (default 1; same bits for every N)\n",
+                        "  --daemon MODE          off (default) | auto (daemon if its socket exists) | require\n",
+                        "  --socket PATH          Daemon socket (default $XDG_RUNTIME_DIR/redeye/v1.sock)\n",
                         "  --json                 Emit structured JSON\n",
                         "  --no-color             Disable ANSI color (--color auto|always|never)\n\n",
                         "examples:\n",
@@ -303,6 +313,14 @@ fn cmd_scan(args: &[String]) -> Exit {
             },
             "--deep" => deep = true,
             "--cascade" => cascade = true,
+            "--daemon" => match next_arg(args, &mut i, arg).and_then(DaemonMode::parse) {
+                Ok(m) => daemon_mode = m,
+                Err(e) => return usage_err(&e),
+            },
+            "--socket" => match next_arg(args, &mut i, arg) {
+                Ok(v) => socket = Some(v),
+                Err(e) => return usage_err(&e),
+            },
             "--task" => match next_arg(args, &mut i, arg) {
                 Ok(v) => task = Some(v),
                 Err(e) => return usage_err(&e),
@@ -480,8 +498,8 @@ fn cmd_scan(args: &[String]) -> Exit {
         Err(e) => return refuse_err(&e),
     };
     let t_load = Instant::now();
-    let mut loaded = match LoadedKit::load(&dir, backend) {
-        Ok(k) => k.with_threads(threads),
+    let mut loaded = match Scorer::open(&dir, backend, threads, daemon_mode, socket) {
+        Ok(k) => k,
         Err(e) => return refuse_err(&e),
     };
     let mut load_dur = t_load.elapsed();
@@ -533,7 +551,7 @@ fn cmd_scan(args: &[String]) -> Exit {
                     infer_dur = infer_dur.saturating_add(t_infer2.elapsed());
                     deep_scored.keep_vetoes_of(&scored);
                     scored = deep_scored;
-                    loaded = deep_kit;
+                    loaded = Scorer::Local(Box::new(deep_kit));
                     cascaded = true;
                 }
             }
@@ -565,7 +583,7 @@ fn cmd_scan(args: &[String]) -> Exit {
                 Value::Str(env!("CARGO_PKG_VERSION").to_owned()),
             ),
             ("input".to_owned(), Value::Str(label)),
-            ("kit".to_owned(), Value::Str(loaded.card.name().to_owned())),
+            ("kit".to_owned(), Value::Str(loaded.card_name().to_owned())),
             ("identity".to_owned(), Value::Str(loaded.identity_hex())),
             (
                 "card_digest".to_owned(),
@@ -573,7 +591,7 @@ fn cmd_scan(args: &[String]) -> Exit {
             ),
             (
                 "backend".to_owned(),
-                Value::Str(loaded.backend_name.to_owned()),
+                Value::Str(loaded.backend_name().to_owned()),
             ),
             ("cascaded".to_owned(), Value::Bool(cascaded)),
             (
@@ -604,9 +622,9 @@ fn cmd_scan(args: &[String]) -> Exit {
         let _ = writeln!(io::stdout(), "{}", obj.to_json_string());
     } else {
         let report = format_scan_human(
-            loaded.card.name(),
+            loaded.card_name(),
             &loaded.identity_short(),
-            loaded.backend_name,
+            loaded.backend_name(),
             load_ms,
             infer_ms,
             scored.prepass_name,
@@ -677,6 +695,8 @@ fn cmd_xray(args: &[String]) -> Exit {
     let mut fail_on_flag = false;
     let mut backend_arg = "auto";
     let mut threads = 1_usize;
+    let mut daemon_mode = DaemonMode::Off;
+    let mut socket: Option<&str> = None;
     let mut json_out = false;
     let mut color = ColorMode::Auto;
 
@@ -706,6 +726,9 @@ fn cmd_xray(args: &[String]) -> Exit {
                         "  --fail-on-flag         Exit 1 when flagged\n",
                         "  --backend NAME         auto|scalar|avx2|avx512|avx512vnni|neon\n",
                         "  --threads N            Encoder worker threads 1..=16 (default 1; same bits for every N)\n",
+                        "  --daemon MODE          off (default) | auto | require; the daemon cuts spans at\n",
+                        "                         the kit's thresholds and cap only\n",
+                        "  --socket PATH          Daemon socket (default $XDG_RUNTIME_DIR/redeye/v1.sock)\n",
                         "  --json                 Emit structured JSON (includes decoded excerpts)\n",
                         "  --no-color             Disable ANSI color (--color auto|always|never)\n\n",
                         "example:\n",
@@ -720,6 +743,14 @@ fn cmd_xray(args: &[String]) -> Exit {
                 Err(e) => return usage_err(&e),
             },
             "--deep" => deep = true,
+            "--daemon" => match next_arg(args, &mut i, arg).and_then(DaemonMode::parse) {
+                Ok(m) => daemon_mode = m,
+                Err(e) => return usage_err(&e),
+            },
+            "--socket" => match next_arg(args, &mut i, arg) {
+                Ok(v) => socket = Some(v),
+                Err(e) => return usage_err(&e),
+            },
             "--task" => match next_arg(args, &mut i, arg) {
                 Ok(v) => task = Some(v),
                 Err(e) => return usage_err(&e),
@@ -805,8 +836,19 @@ fn cmd_xray(args: &[String]) -> Exit {
         Err(e) => return refuse_err(&e),
     };
     let t_load = Instant::now();
-    let loaded = match LoadedKit::load(&dir, backend) {
-        Ok(k) => k.with_threads(threads),
+    // The daemon cuts spans at the kit's own thresholds and cap only: a
+    // custom cut is refused under `require` and scored locally under `auto`.
+    let custom_spans = span_threshold.is_some() || max_spans != DEFAULT_MAX_SPANS;
+    if custom_spans && daemon_mode == DaemonMode::Require {
+        return usage_err(
+            "--span-threshold/--max-spans need local inference; the daemon cuts spans at the kit's thresholds and cap only",
+        );
+    }
+    if custom_spans {
+        daemon_mode = DaemonMode::Off;
+    }
+    let loaded = match Scorer::open(&dir, backend, threads, daemon_mode, socket) {
+        Ok(k) => k,
         Err(e) => return refuse_err(&e),
     };
     #[allow(clippy::cast_precision_loss, reason = "wall-clock millisecond display")]
@@ -815,8 +857,8 @@ fn cmd_xray(args: &[String]) -> Exit {
     // ONE encoder pass per window scores the document and, when the kit has
     // an X-Ray head, attributes its spans from the same final states.
     let t_infer = Instant::now();
-    let span_thresholds = span_threshold.map_or(loaded.xray_thresholds, |f| [f; 3]);
-    let attribution = if loaded.xray.is_some() {
+    let span_thresholds = span_threshold.map_or(loaded.xray_thresholds(), |f| [f; 3]);
+    let attribution = if loaded.has_xray() {
         kit::Attribution::Always
     } else {
         kit::Attribution::None
@@ -861,11 +903,11 @@ fn cmd_xray(args: &[String]) -> Exit {
                 Value::Str(env!("CARGO_PKG_VERSION").to_owned()),
             ),
             ("input".to_owned(), Value::Str(label)),
-            ("kit".to_owned(), Value::Str(loaded.card.name().to_owned())),
+            ("kit".to_owned(), Value::Str(loaded.card_name().to_owned())),
             ("identity".to_owned(), Value::Str(loaded.identity_hex())),
             (
                 "backend".to_owned(),
-                Value::Str(loaded.backend_name.to_owned()),
+                Value::Str(loaded.backend_name().to_owned()),
             ),
             ("load_ms".to_owned(), Value::Float(load_ms)),
             ("infer_ms".to_owned(), Value::Float(infer_ms)),
@@ -895,9 +937,9 @@ fn cmd_xray(args: &[String]) -> Exit {
         let id_short = loaded.identity_short();
         let meta = XrayMeta {
             label: &label,
-            kit_name: loaded.card.name(),
+            kit_name: loaded.card_name(),
             identity_short: &id_short,
-            backend: loaded.backend_name,
+            backend: loaded.backend_name(),
             load_ms,
             infer_ms,
             profile_name: profile.name(),
@@ -938,6 +980,8 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     let mut profile: Option<OperatingProfile> = None;
     let mut backend_arg = "auto";
     let mut threads = 1_usize;
+    let mut daemon_mode = DaemonMode::Off;
+    let mut socket: Option<&str> = None;
     let mut audit_path: Option<PathBuf> = None;
     let mut audit_text = false;
     let mut require_audit = false;
@@ -975,6 +1019,8 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                         "  --profile NAME         Operating cut: watch or balanced\n",
                         "  --backend NAME         auto|scalar|avx2|avx512|avx512vnni|neon\n",
                         "  --threads N            Encoder worker threads 1..=16 (default 1)\n",
+                        "  --daemon MODE          off (default) | auto (daemon if its socket exists) | require\n",
+                        "  --socket PATH          Daemon socket (default $XDG_RUNTIME_DIR/redeye/v1.sock)\n",
                         "  --audit FILE           Append zero-text JSONL audit records (verified at startup;\n",
                         "                         owner-only 0600; ts_unix_ms, elapsed_us, verdict, triggers,\n",
                         "                         reason). Audit logging is OFF unless --audit is passed.\n",
@@ -992,6 +1038,14 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
             }
             "--policy" => match next_arg(args, &mut i, arg) {
                 Ok(v) => policy_path = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--daemon" => match next_arg(args, &mut i, arg).and_then(DaemonMode::parse) {
+                Ok(m) => daemon_mode = m,
+                Err(e) => return usage_err(&e),
+            },
+            "--socket" => match next_arg(args, &mut i, arg) {
+                Ok(v) => socket = Some(v),
                 Err(e) => return usage_err(&e),
             },
             "--name" => match next_arg(args, &mut i, arg) {
@@ -1098,14 +1152,14 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
             Ok(b) => b,
             Err(e) => return refuse_err(&e),
         };
-        let loaded = match LoadedKit::load(&dir, backend) {
-            Ok(k) => Arc::new(k.with_threads(threads)),
+        let loaded = match Scorer::open(&dir, backend, threads, daemon_mode, socket) {
+            Ok(k) => Arc::new(k),
             Err(e) => return refuse_err(&e),
         };
         let label = format!(
             "{} ({}, profile={})",
-            loaded.card.name(),
-            loaded.backend_name,
+            loaded.card_name(),
+            loaded.backend_name(),
             active_profile.name()
         );
         let insp: Box<dyn Fn(&str) -> ContentInspection + Send + Sync> =
@@ -1257,7 +1311,9 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 "  --profile NAME         Operating cut: watch or balanced\n",
                 "  --audit FILE           Zero-text JSONL audit path (default: $REDEYE_HOME/audit/claude-code.jsonl)\n",
                 "  --require-audit        Fail closed (deny / block) when an audit record cannot be durably written\n",
-                "  --threads N            post-tool-use: encoder worker threads 1..=16 (default 1)\n\n",
+                "  --threads N            post-tool-use: encoder worker threads 1..=16 (default 1)\n",
+                "  --daemon MODE          post-tool-use: off (default) | auto | require (resident daemon)\n",
+                "  --socket PATH          post-tool-use: daemon socket (default $XDG_RUNTIME_DIR/redeye/v1.sock)\n\n",
                 "In --mode enforce a missing session_id, or session state written under another\n",
                 "policy or session, fails closed. Declared effects are reserved at PreToolUse and\n",
                 "completed only when PostToolUse reports success for the same tool_use_id.\n"
@@ -1274,6 +1330,8 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
     let mut no_model = false;
     let mut require_audit = false;
     let mut threads = 1_usize;
+    let mut daemon_mode = DaemonMode::Off;
+    let mut socket: Option<&str> = None;
 
     let mut i = 0_usize;
     while let Some(arg) = rest.get(i).map(String::as_str) {
@@ -1321,6 +1379,14 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 Ok(n) => threads = n,
                 Err(e) => return usage_err(&e),
             },
+            "--daemon" => match next_arg(rest, &mut i, arg).and_then(DaemonMode::parse) {
+                Ok(m) => daemon_mode = m,
+                Err(e) => return usage_err(&e),
+            },
+            "--socket" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => socket = Some(v),
+                Err(e) => return usage_err(&e),
+            },
             other => return usage_err(&format!("unknown hook flag `{other}`")),
         }
         i = i.saturating_add(1);
@@ -1344,6 +1410,8 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 no_model,
                 require_audit,
                 threads,
+                daemon: daemon_mode.name(),
+                socket,
             };
             let _ = write!(io::stdout(), "{}", hook::claude_code_install_snippet(&opts));
             let mut err = io::stderr().lock();
@@ -1841,27 +1909,31 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             let (flagged_inst, flagged_sec, model_used, reason, triggers) = if let Some(dir) =
                 kit_dir
             {
-                let loaded = match LoadedKit::load(&dir, BestQ8::detect()) {
-                    Ok(k) => k.with_threads(threads),
-                    Err(e) => {
-                        lower_hook_trust(session_id, &policy_ir, strict);
-                        audit_hook_rejection(
-                            &effective_audit,
-                            session_id,
-                            "post_tool_use",
-                            raw_tool,
-                            mode,
-                            &e,
-                        );
-                        if mode == ProxyMode::Enforce {
-                            let _ =
-                                writeln!(io::stdout(), "{}", hook::post_tool_block_response(&e));
+                let loaded =
+                    match Scorer::open(&dir, BestQ8::detect(), threads, daemon_mode, socket) {
+                        Ok(k) => k,
+                        Err(e) => {
+                            lower_hook_trust(session_id, &policy_ir, strict);
+                            audit_hook_rejection(
+                                &effective_audit,
+                                session_id,
+                                "post_tool_use",
+                                raw_tool,
+                                mode,
+                                &e,
+                            );
+                            if mode == ProxyMode::Enforce {
+                                let _ = writeln!(
+                                    io::stdout(),
+                                    "{}",
+                                    hook::post_tool_block_response(&e)
+                                );
+                                return Exit::Clean;
+                            }
+                            let _ = writeln!(io::stderr().lock(), "redeye: {e}");
                             return Exit::Clean;
                         }
-                        let _ = writeln!(io::stderr().lock(), "redeye: {e}");
-                        return Exit::Clean;
-                    }
-                };
+                    };
                 match loaded.score(saved_task.as_deref(), &text, active_profile) {
                     Ok(s) => {
                         // The one verdict contract (kit::Verdict): any
@@ -2816,6 +2888,115 @@ fn cmd_policy(args: &[String]) -> Exit {
 
 // ---- helpers & entrypoint ------------------------------------------------
 
+// ---- daemon --------------------------------------------------------------
+
+const DAEMON_USAGE: &str = "\
+usage: redeye daemon start [--socket PATH] [--kit DIR] [--deep] [--threads N] [--idle-timeout SECS]
+       redeye daemon status|reload|stop [--socket PATH]
+
+A resident, stateless inference daemon: it admits one kit (card, shards,
+tokenizer, X-Ray head, golden self-test) and scores for callers that pass
+--daemon auto|require (scan, xray, mcp-proxy, hook). It holds no flow state,
+approvals, audit records or budgets; callers judge the verdict from the exact
+logits it returns. `start` runs in the foreground (use your service manager
+or `&` to background it).
+
+socket: $XDG_RUNTIME_DIR/redeye/v1.sock, or --socket PATH (absolute). There is
+no /tmp fallback. Every parent directory must be root's or yours and not group-
+or world-writable; the socket's directory must be yours, mode 0700 (created so).
+
+options:
+  --socket PATH          Socket path
+  --kit DIR              Model kit directory (else auto-discovered)
+  --deep                 Prefer the 380M kit when auto-discovering
+  --threads N            Encoder worker threads 1..=16 (default 1)
+  --idle-timeout SECS    Exit after SECS without a connection (default 900; 0 = never)
+
+reload: admit the kit directory again (with its self-test) and swap it in;
+        a refused admission keeps the current generation serving.
+
+exit codes: 0 ok · 2 refused (no daemon, untrusted socket, bad kit) · 64 usage
+";
+
+fn cmd_daemon(args: &[String]) -> Exit {
+    let Some(action) = args.first().map(String::as_str) else {
+        return usage_err(DAEMON_USAGE.trim_end());
+    };
+    if matches!(action, "-h" | "--help") {
+        let _ = write!(io::stdout(), "{DAEMON_USAGE}");
+        return Exit::Clean;
+    }
+    let mut socket: Option<&str> = None;
+    let mut kit_arg: Option<&str> = None;
+    let mut deep = false;
+    let mut threads = 1_usize;
+    let mut idle = Some(std::time::Duration::from_secs(daemon::IDLE_DEFAULT_SECS));
+    let rest = args.get(1..).unwrap_or(&[]);
+    let mut i = 0_usize;
+    while let Some(arg) = rest.get(i).map(String::as_str) {
+        let start_only = matches!(arg, "--kit" | "--deep" | "--threads" | "--idle-timeout");
+        if start_only && action != "start" {
+            return usage_err(&format!("`{arg}` applies to `redeye daemon start` only"));
+        }
+        match arg {
+            "-h" | "--help" => {
+                let _ = write!(io::stdout(), "{DAEMON_USAGE}");
+                return Exit::Clean;
+            }
+            "--socket" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => socket = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--kit" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => kit_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--deep" => deep = true,
+            "--threads" => match next_arg(rest, &mut i, arg).and_then(exec::parse_threads) {
+                Ok(n) => threads = n,
+                Err(e) => return usage_err(&e),
+            },
+            "--idle-timeout" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(0) => idle = None,
+                    Ok(secs) if secs <= 7 * 24 * 3600 => {
+                        idle = Some(std::time::Duration::from_secs(secs));
+                    }
+                    _ => return usage_err("invalid --idle-timeout (expected 0..=604800 seconds)"),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            other => return usage_err(&format!("unknown daemon flag `{other}`")),
+        }
+        i = i.saturating_add(1);
+    }
+    let done =
+        match action {
+            "start" => {
+                let Some(dir) = resolve_kit_dir_for(kit_arg, deep) else {
+                    return refuse_err(
+                        "no model kit found; pass `--kit <DIR>` or run `redeye kit fetch`",
+                    );
+                };
+                daemon::start(&dir, socket, threads, idle).map(|()| None)
+            }
+            "status" => daemon::status(socket).map(Some),
+            "reload" => daemon::manage(socket, ipc::RELOAD)
+                .map(|_| Some("redeye daemon: reloaded".to_owned())),
+            "stop" => daemon::manage(socket, ipc::STOP)
+                .map(|_| Some("redeye daemon: stopping".to_owned())),
+            other => return usage_err(&format!("unknown daemon action `{other}`")),
+        };
+    match done {
+        Ok(Some(line)) => {
+            let _ = writeln!(io::stdout(), "{line}");
+            Exit::Clean
+        }
+        Ok(None) => Exit::Clean,
+        Err(e) => refuse_err(&e),
+    }
+}
+
 fn usage_err(msg: &str) -> Exit {
     let _ = writeln!(io::stderr().lock(), "redeye: {msg}");
     Exit::Usage
@@ -3308,8 +3489,11 @@ mod tests {
             no_model: false,
             require_audit: true,
             threads: 4,
+            daemon: "require",
+            socket: Some("/run/user/1000/redeye/v1.sock"),
         });
         assert!(snippet.contains("--threads 4"));
+        assert!(snippet.contains("--daemon require --socket /run/user/1000/redeye/v1.sock"));
         let parsed = super::json::parse(&snippet);
         assert!(
             parsed.as_ref().is_ok_and(|v| v.get("hooks").is_some()),
@@ -3331,8 +3515,11 @@ mod tests {
             no_model: true,
             require_audit: false,
             threads: 1,
+            daemon: "off",
+            socket: None,
         });
         assert!(!model_free.contains("--threads"));
+        assert!(!model_free.contains("--daemon"));
         assert!(!model_free.contains("--require-audit"));
         assert!(model_free.contains("post-tool-use --mode enforce --no-model"));
 

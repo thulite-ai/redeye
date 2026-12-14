@@ -123,7 +123,7 @@ The same pattern wraps any stdio server, e.g. `"--", "npx", "-y", "@modelcontext
 redeye hook claude-code install --mode watch
 ```
 
-Prints a pasteable `settings.json` snippet (never edits files automatically) propagating any `--mode`, `--policy`, `--kit`, `--profile`, and `--audit` flags into `UserPromptSubmit` (saves the current turn prompt to `$REDEYE_HOME/state/task-<session>.txt`, mode `0600`), `PreToolUse` (evaluates OpenAPPA + `OutboundDlpV1`), and `PostToolUse` (inspects tool results). By default, every hook decision appends a zero-text JSONL record (`ts_unix_ms`, sanitized `session_id`, `verdict`, `triggers`, `elapsed_us` — inspection wall time, including kit admission in `post-tool-use` — and `reason`; mode `0600`) to `$REDEYE_HOME/audit/claude-code.jsonl`. In `--mode enforce`, `PostToolUse` without a model kit treats every result as unknown (reports it and lowers session trust) unless you install with `--no-model`.
+Prints a pasteable `settings.json` snippet (never edits files automatically) propagating any `--mode`, `--policy`, `--kit`, `--profile`, and `--audit` flags into `UserPromptSubmit` (saves the current turn prompt to `$REDEYE_HOME/state/task-<session-key>.txt`, mode `0600`, where the key is a BLAKE3 digest of the full session id), `PreToolUse` (evaluates OpenAPPA + `OutboundDlpV1`), and `PostToolUse` (inspects tool results). By default, every hook decision appends a zero-text JSONL record (`ts_unix_ms`, sanitized `session_id`, `verdict`, `triggers`, `elapsed_us` — inspection wall time, including kit admission in `post-tool-use` — and `reason`; mode `0600`) to `$REDEYE_HOME/audit/claude-code.jsonl`. In `--mode enforce`, `PostToolUse` without a model kit treats every result as unknown (reports it and lowers session trust) unless you install with `--no-model`.
 
 What each hook can do, per Claude Code's hook semantics:
 
@@ -131,7 +131,7 @@ What each hook can do, per Claude Code's hook semantics:
 - **Redeye's current `PostToolUse` hook does not replace tool output:** it runs after the tool, and in `--mode enforce` `hook claude-code post-tool-use` inspects the result and answers a flagged one with `{"decision":"block","reason":...}`, which Claude Code delivers to Claude as feedback **beside** the original result. What it enforces is the session's authority for every later `PreToolUse` call: an `instructions` alarm sets `trust = suspicious`; a `secrets` alarm sets `audience = self` and `secrets_flagged = true`.
 - **True pre-model withholding is `mcp-proxy`'s job:** `redeye mcp-proxy --mode enforce` replaces a flagged MCP tool result with an `isError: true` notice before the client (and model) ever reads it.
 
-**Session restrictions persist.** The flow facet is stored per `session_id` in `$REDEYE_HOME/state/flow-<session>.json`. Some calls restrict it for the rest of the session by design: after an approved `Bash` call (`mcp/shell/exec`, which also reserves the `runs` effect when asked) the session has `trust_rank: 0` (`suspicious`) and `audience: self`, so later outbound sends need confirmation or are denied. Inspect a session with `cat "$REDEYE_HOME/state/flow-<session>.json"`; to reset one deliberately, delete that file (and its `.lock`) — the next hook call starts the session from the policy's root. See [docs/POLICY.md](docs/POLICY.md#session-state).
+**Session restrictions persist.** The flow facet is stored per `session_id` in `$REDEYE_HOME/state/flow-<session-key>.json`, bound to the policy's digest. Some calls restrict it for the rest of the session by design: after an approved `Bash` call (`mcp/shell/exec`, which also reserves the `runs` effect when asked) the session has `trust_rank: 0` (`suspicious`) and `audience: self`, so later outbound sends need confirmation or are denied. Inspect a session with `cat "$REDEYE_HOME/state/flow-<session-key>.json"`; to reset one deliberately, delete that file (and its `.lock`) — the next hook call starts the session from the policy's root. See [docs/POLICY.md](docs/POLICY.md#session-state).
 
 ### 4. Verify hardware determinism & debug edge cases (`bench`)
 
@@ -157,6 +157,25 @@ redeye bench replay repro.tape.json --kit ~/.local/share/redeye/kits/redeye-e-15
 redeye bench compare --baseline base.tsv --candidate cand.tsv
 ```
 
+### 5. Resident daemon & deterministic threads (`daemon`, `--daemon`, `--threads`)
+
+```sh
+# Admit the kit once and keep it resident (foreground; run it under your service manager):
+redeye daemon start --kit ~/.local/share/redeye/kits/redeye-e-150m-0.1 --threads 4
+
+# Callers use it when its socket exists and fall back to local inference only when it does not:
+redeye scan report.txt --daemon auto
+redeye hook claude-code install --mode enforce --daemon require   # propagated into the hook command
+
+redeye daemon status      # generation, requests served, uptime, configuration pin
+redeye daemon reload      # admit the kit again (with its self-test) and swap it in
+redeye daemon stop
+```
+
+The daemon holds only the admitted kit, its tokenizer and inference; flow state, approvals, audit records and budgets stay with the caller, which judges the verdict itself from the exact binary32 logits the daemon returns. It listens on `$XDG_RUNTIME_DIR/redeye/v1.sock` (or `--socket PATH`; no `/tmp` fallback) in an owner-only `0700` directory, with every parent checked, a `0600` socket, and an exclusive `v1.lock`. Every request carries a configuration pin (card, manifest, X-Ray files, pre-pass, cuts, arithmetic profile); a daemon serving another kit refuses it. `--daemon require` refuses without a daemon; `auto` falls back only when the socket is absent, and every other failure (ownership, protocol, pin, deadline, busy) refuses. The wire format is a fixed 52-byte binary header that carries no text back (see `crates/cli/src/ipc.rs`).
+
+`--threads N` (1–16, default 1) splits each encoder pass over `N` scoped threads by output ownership only (whole token rows for `Q8` projections, `(query, head)` blocks for attention), so every thread count gives the same bits on every backend; `redeye bench --verify` checks all 11 logits and every X-Ray token logit and span across 1, 2, 3, 4 and 8 threads. `redeye xray` now scores and attributes from one encoder pass.
+
 ---
 
 ## Performance & evaluation (measured on native Rust Q8 + `DecodeV5`)
@@ -169,7 +188,7 @@ All neural numbers below were measured on the native Rust Q8 engine (`redeye-q8`
 |---|---:|---:|---|
 | `DecodeV5` pre-pass + tokenization | **0.017 – 0.233 ms** | — | Sub-ms; runs with `--no-model` |
 | OpenAPPA policy + `OutboundDlpV1` (`self -> public` crossing after a private read) | **~2.3 µs clean `WebFetch {url, prompt}` → sanitized Allow · ~0.8 µs secret-bearing URL → Deny** (`redeye bench`) | — | Pure deterministic Rust; the sanitizer runs only on a `self -> public` crossing |
-| Cold-start kit admission (`LoadedKit::load`) | **~1.6 s (`150M`) / ~3.3 s (`380M`)** | — | Shard hash verify + 301-tok 0-ULP probe; paid once in `mcp-proxy`, per-call in CLI/hooks |
+| Cold-start kit admission (`LoadedKit::load`) | **~1.6 s (`150M`) / ~3.3 s (`380M`)** | — | Shard hash verify + 301-tok 0-ULP probe; paid once in `mcp-proxy` and `redeye daemon`, per call in CLI/hooks without `--daemon` |
 | `redeye-e-150m-0.1` warm infer (VNNI Q8, 46 / 133 / 563 content tok) | **69.4 / 168.0 / 905.9 ms** | **81.0 / 29.3 / 5.9 docs/s** | 0-ULP exact vs `ScalarQ8` |
 | `redeye-e-380m-0.1` warm infer (VNNI Q8, 46 / 133 / 563 content tok) | **149.6 / 328.8 / 1,822.8 ms** | **36.9 / 16.6 / 3.3 docs/s** | 0-ULP exact vs `ScalarQ8` |
 

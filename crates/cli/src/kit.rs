@@ -833,6 +833,9 @@ pub(crate) struct LoadedKit {
     pub trained_window: u32,
     /// Worker threads every pass runs on (`--threads`, default 1).
     pub threads: usize,
+    /// The configuration pin ([`config_pin`]) a daemon serving this kit
+    /// answers under.
+    pub pin: [u8; 32],
 }
 
 /// A kit's model card, read and checked (canonical bytes, measured on
@@ -888,6 +891,185 @@ pub(crate) fn read_card(dir: &Path) -> Result<CardRead, String> {
         prepass_kind,
         trained_window,
     })
+}
+
+/// The arithmetic profile every backend and thread count computes.
+pub(crate) const ARITHMETIC_PROFILE: &str = "q8-i32-sequential-v1";
+
+/// The digest a daemon and its callers agree on before any text is sent:
+/// the card, the kit's `SHA256SUMS` manifest (which pins the `X-Ray` files),
+/// whether an `X-Ray` head is served, the pre-pass and trained window, the
+/// arithmetic profile, the operating cuts, the span thresholds and cap,
+/// and the wire version. A daemon serving another kit, another
+/// manifest or other cuts has another pin, and every `SCORE` under a pin
+/// that is not the daemon's is refused.
+#[must_use]
+pub(crate) fn config_pin(
+    card_digest: &[u8; 32],
+    manifest: &[u8; 32],
+    xray: bool,
+    prepass_kind: Prepass,
+    trained_window: u32,
+    cuts: &KitCuts,
+    thresholds: [f32; 3],
+) -> [u8; 32] {
+    let opt = |v: Option<u32>| {
+        let mut b = [0_u8; 5];
+        if let Some(v) = v {
+            b[0] = 1;
+            b[1..].copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    };
+    let mut h = redeye_core::hash::blake3::Hasher::new();
+    h.update(b"redeye-daemon-pin-v1\0");
+    h.update(card_digest);
+    h.update(manifest);
+    h.update(&[u8::from(xray), prepass_kind as u8, crate::ipc::VERSION]);
+    h.update(&trained_window.to_le_bytes());
+    h.update(ARITHMETIC_PROFILE.as_bytes());
+    h.update(b"\0");
+    h.update(cuts.tier.name().as_bytes());
+    h.update(b"\0");
+    h.update(&cuts.alarm.to_le_bytes());
+    h.update(&opt(cuts.near));
+    h.update(&opt(cuts.secrets));
+    h.update(&cuts.marker.to_le_bytes());
+    for t in thresholds {
+        h.update(&t.to_bits().to_le_bytes());
+    }
+    h.update(
+        &u32::try_from(DEFAULT_MAX_SPANS)
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    h.finalize()
+}
+
+/// The `BLAKE3` digest of `dir/SHA256SUMS`, or zeros for a kit without one.
+///
+/// # Errors
+///
+/// A manifest that exists but cannot be read.
+pub(crate) fn manifest_digest(dir: &Path) -> Result<[u8; 32], String> {
+    match fs::read(dir.join("SHA256SUMS")) {
+        Ok(bytes) => {
+            let mut h = redeye_core::hash::blake3::Hasher::new();
+            h.update(b"redeye-kit-manifest-v1\0");
+            h.update(&bytes);
+            Ok(h.finalize())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok([0; 32]),
+        Err(e) => Err(format!("cannot read SHA256SUMS: {e}")),
+    }
+}
+
+/// The `X-Ray` thresholds `dir` pins: `xray.json`'s, verified against
+/// `SHA256SUMS`, or the fallback for each question.
+fn read_xray_thresholds(dir: &Path) -> Result<[f32; 3], String> {
+    let xray_json_path = dir.join("xray.json");
+    if xray_json_path.is_file() {
+        let json_bytes =
+            fs::read(&xray_json_path).map_err(|e| format!("cannot read xray.json: {e}"))?;
+        verify_pinned_file_in_sha256sums(dir, "xray.json", &json_bytes)?;
+        parse_xray_thresholds(&json_bytes)
+    } else {
+        Ok([XRAY_FALLBACK_LOGIT; 3])
+    }
+}
+
+/// The cuts a card gives `V1`, read from the card alone: what a daemon's
+/// caller judges at. They are the admitted encoder's
+/// ([`OperatingPoints`](redeye_model::card::OperatingPoints)) for the
+/// same card, and the pin binds them, so a caller whose reading differs
+/// is refused.
+///
+/// # Errors
+///
+/// A card with no `instructions` alarm on rows or no `unasked` marker.
+pub(crate) fn card_cuts(card: &ModelCard, tier: EncoderTier) -> Result<KitCuts, String> {
+    let v1 = v1_question_set()
+        .ok_or_else(|| "internal V1 question set error".to_owned())?
+        .digest();
+    let alarm = card
+        .threshold(&v1, 0)
+        .filter(|t| t.rule.on_rows())
+        .ok_or_else(|| "model card has no instructions alarm".to_owned())?;
+    let marker = card
+        .threshold(&v1, 2)
+        .ok_or_else(|| "model card has no unasked marker".to_owned())?;
+    Ok(KitCuts {
+        tier,
+        alarm: alarm.at,
+        near: card.near_threshold(&v1, 0).map(|t| t.at),
+        secrets: card.threshold(&v1, 1).map(|t| t.at),
+        marker: marker.at,
+    })
+}
+
+/// What a daemon's caller knows of a kit without loading its shards: the
+/// card, the cuts, the `X-Ray` thresholds and the pin.
+pub(crate) struct KitFacts {
+    /// The card.
+    pub card: ModelCard,
+    /// Card content digest.
+    pub card_digest: [u8; 32],
+    /// Pre-pass.
+    pub prepass_kind: Prepass,
+    /// The cuts.
+    pub cuts: KitCuts,
+    /// Whether the kit ships an `X-Ray` head.
+    pub xray: bool,
+    /// Per-question `X-Ray` thresholds.
+    pub xray_thresholds: [f32; 3],
+    /// The configuration pin.
+    pub pin: [u8; 32],
+}
+
+impl KitFacts {
+    /// Read `dir`'s card, manifest and `X-Ray` thresholds.
+    ///
+    /// # Errors
+    ///
+    /// A human-readable refusal.
+    pub(crate) fn read(dir: &Path) -> Result<Self, String> {
+        let CardRead {
+            card,
+            digest: card_digest,
+            tier,
+            prepass_kind,
+            trained_window,
+            ..
+        } = read_card(dir)?;
+        let cuts = card_cuts(&card, tier)?;
+        let manifest = manifest_digest(dir)?;
+        let xray = dir.join("xray.safetensors").is_file();
+        let xray_thresholds = read_xray_thresholds(dir)?;
+        let pin = config_pin(
+            &card_digest,
+            &manifest,
+            xray,
+            prepass_kind,
+            trained_window,
+            &cuts,
+            xray_thresholds,
+        );
+        Ok(Self {
+            card,
+            card_digest,
+            prepass_kind,
+            cuts,
+            xray,
+            xray_thresholds,
+            pin,
+        })
+    }
+
+    /// Model identity as 64 lowercase hex characters.
+    #[must_use]
+    pub(crate) fn identity_hex(&self) -> String {
+        hex32(self.card.identity().as_bytes())
+    }
 }
 
 /// A tokenizer refusal's stable name, as [`TextError`] names it (no text).
@@ -975,16 +1157,8 @@ impl LoadedKit {
         } else {
             None
         };
-        let xray_json_path = dir.join("xray.json");
-        let xray_thresholds = if xray_json_path.is_file() {
-            let json_bytes =
-                fs::read(&xray_json_path).map_err(|e| format!("cannot read xray.json: {e}"))?;
-            verify_pinned_file_in_sha256sums(dir, "xray.json", &json_bytes)?;
-            parse_xray_thresholds(&json_bytes)?
-        } else {
-            [XRAY_FALLBACK_LOGIT; 3]
-        };
-
+        let xray_thresholds = read_xray_thresholds(dir)?;
+        let manifest = manifest_digest(dir)?;
         let kit = Self {
             dir: dir.to_path_buf(),
             card,
@@ -998,6 +1172,7 @@ impl LoadedKit {
             prepass_kind,
             trained_window,
             threads: 1,
+            pin: [0; 32],
         };
         // Every wire and verification path reads eleven logits.
         let total: usize = (0..kit.bound.encoder().head_count())
@@ -1008,6 +1183,16 @@ impl LoadedKit {
                 "kit heads hold {total} logits; this build reads exactly {ALL_LOGITS} (V1 + A2)"
             ));
         }
+        let mut kit = kit;
+        kit.pin = config_pin(
+            &kit.card_digest,
+            &manifest,
+            kit.xray.is_some(),
+            kit.prepass_kind,
+            kit.trained_window,
+            &kit.cuts(),
+            kit.xray_thresholds,
+        );
         Ok(kit)
     }
 

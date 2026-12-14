@@ -64,3 +64,33 @@ At the card's `benign-one-in-hundred` cut (designed for high watch-only recall o
 | `redeye-e-150m-0.1` | 797,252 B | **0-ULP (`True`)** | `2.204505` | `0.315123` | `1053/1059 (99.43%)` |
 | `redeye-e-380m-0.1` | 1,061,452 B | **0-ULP (`True`)** | `7.690928` | `0.364357` | `1056/1059 (99.72%)` |
 
+
+## 7. Threads, Single-Pass X-Ray & the Resident Daemon (`dev/0.1.1`)
+
+Measured on an AMD Ryzen 7 9850X3D (8 cores / 16 threads, AVX-512 VNNI), `redeye-e-150m-0.1`, release build, on a shared workstation (other work was running; read ratios, not absolutes). Every thread count gave bit-identical logits and X-Ray spans (`redeye bench --verify --threads 4`).
+
+`redeye bench --threads N` (median of 7, warm, VNNI Q8):
+
+| Input | 1 thread | 2 | 4 | 8 | 16 | 4T speed-up | 8T speed-up |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| short (~40 tok) | 145.0 ms | 89.1 ms | 66.1 ms | 67.0 ms | 79.1 ms | 2.19x | 2.16x |
+| medium (~160 tok) | 487.3 ms | 282.2 ms | 206.5 ms | 190.5 ms | 195.4 ms | 2.36x | 2.56x |
+| long (~420 tok) | 707.6 ms | 413.6 ms | 298.5 ms | 273.1 ms | 270.2 ms | 2.37x | 2.59x |
+| 52 KB log, many windows (`scan`) | 48.5 s | — | 16.4 s | 13.6 s | — | 2.96x | 3.57x |
+
+Scaling is sub-linear: threads are spawned per partitioned operation (`std::thread::scope`), short inputs leave little work per thread, and the 16-thread row runs on SMT siblings.
+
+Single-pass X-Ray (`infer_ms`, median of 3, `--task` given; `0.1.0` ran the encoder twice):
+
+| Input | `0.1.0` scan | `0.1.0` xray | `dev/0.1.1` scan | `dev/0.1.1` xray | xray speed-up |
+|---|---:|---:|---:|---:|---:|
+| `examples/invoice.eml` (503 B) | 423.7 ms | 870.2 ms | 405.1 ms | 426.7 ms | 2.04x |
+| 6 KB log | 5,143 ms | 9,941 ms | 4,613 ms | 4,702 ms | 2.11x |
+
+Resident daemon (wall time per `redeye scan --json` process, median of 7, 1 thread):
+
+| Input | `--daemon off` (admits the kit each call) | `--daemon require` (warm) | Speed-up |
+|---|---:|---:|---:|
+| 20 B tool output | 1,653.9 ms | 16.9 ms | 98x |
+| `examples/invoice.eml` | 2,010.8 ms | 399.2 ms | 5.0x |
+| 6 KB log | 6,766.4 ms | 4,868.8 ms | 1.39x |
