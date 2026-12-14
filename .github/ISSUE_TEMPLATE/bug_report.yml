@@ -1,0 +1,40 @@
+name: Bug report
+description: Report a bug, false refusal, or CLI/proxy issue (never post secrets or security vulnerabilities here)
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Please do **not** report security vulnerabilities here — see
+        [SECURITY.md](../../SECURITY.md) for private disclosure. Never paste
+        real API keys, tokens, or private prompts.
+  - type: input
+    id: version
+    attributes:
+      label: Redeye version & kit
+      description: Output of `redeye --version` and kit ID (if using a model kit)
+      placeholder: "redeye 0.1.1 / redeye-e-150m-0.1"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS, architecture & SIMD backend
+      description: Output of `uname -srm` and active backend from `redeye kit info`
+      placeholder: "Linux x86_64 (avx512-vnni) / macOS arm64 (neon)"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Command & minimal reproduction
+      description: Exact command flags and sanitized input or fixture
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Observed vs. expected behavior
+    validations:
+      required: true

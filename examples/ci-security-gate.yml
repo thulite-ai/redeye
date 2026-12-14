@@ -1,0 +1,91 @@
+# Reusable GitHub Action & Workflow Template for Redeye CI Security Gating
+# Drop into any repository to verify OpenAPPA MCP policies (`policy check`, `policy prove`,
+# `policy simulate`) and scan untrusted fixtures/prompts on every pull request.
+#
+# Exit codes it gates on: `policy prove` exits 1 when an invariant fails and 2
+# when the run is INCONCLUSIVE (a contract no call can reach, or a branch with
+# no witness); `policy simulate` exits 1 when a fixture case fails; `scan
+# --fail-on-flag` exits 1 when a file is flagged and 2 when it is refused. Any
+# non-zero exit fails the step.
+name: Redeye Security Gate
+description: Verify OpenAPPA MCP policies with `redeye policy check` / `prove` / `simulate` and scan files with `redeye scan`.
+
+inputs:
+  redeye_version:
+    description: Release tag of thulite-ai/redeye to download (e.g. v0.1.1)
+    required: false
+    default: v0.1.1
+  policy_path:
+    description: Optional OpenAPPA v2 policy TOML path to check, prove, and simulate
+    required: false
+    default: ""
+  fixtures:
+    description: Fixture cases for `redeye policy simulate` (`builtin`, or a JSONL file path)
+    required: false
+    default: builtin
+  scan_glob:
+    description: Optional whitespace-separated file paths to inspect with `redeye scan --no-model --prepass v6`
+    required: false
+    default: ""
+  prove:
+    description: Run `redeye policy prove` safety-invariant verification
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Download & verify Redeye release binary
+      shell: bash
+      env:
+        VER: ${{ inputs.redeye_version }}
+      run: |
+        set -euo pipefail
+        ARCH=$(uname -m)
+        OS=$(uname -s)
+        case "${OS}-${ARCH}" in
+          Linux-x86_64)  TARGET="linux-x86_64" ;;
+          Darwin-arm64)  TARGET="macos-arm64" ;;
+          Darwin-x86_64) TARGET="macos-x86_64" ;;
+          *) echo "Unsupported runner: ${OS}-${ARCH}" >&2; exit 1 ;;
+        esac
+        # The release tarball holds one folder named like the asset.
+        NAME="redeye-${VER}-${TARGET}"
+        ASSET="${NAME}.tar.gz"
+        TMP=$(mktemp -d)
+        BASE="https://github.com/thulite-ai/redeye/releases/download/${VER}"
+        curl -fsSL "${BASE}/${ASSET}" -o "${TMP}/${ASSET}"
+        curl -fsSL "${BASE}/SHA256SUMS" -o "${TMP}/SHA256SUMS"
+        (cd "${TMP}" && if command -v sha256sum >/dev/null; then sha256sum --ignore-missing -c SHA256SUMS; else shasum -a 256 --ignore-missing -c SHA256SUMS; fi)
+        tar -xzf "${TMP}/${ASSET}" -C "${TMP}"
+        install -m 0755 "${TMP}/${NAME}/redeye" "${RUNNER_TEMP}/redeye"
+        echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+        "${RUNNER_TEMP}/redeye" --version
+
+    - name: Verify, prove & simulate OpenAPPA MCP policy
+      if: ${{ inputs.policy_path != '' }}
+      shell: bash
+      env:
+        POLICY: ${{ inputs.policy_path }}
+        PROVE: ${{ inputs.prove }}
+        FIXTURES: ${{ inputs.fixtures }}
+      run: |
+        set -euo pipefail
+        redeye policy check "${POLICY}"
+        if [ "${PROVE}" = "true" ]; then
+          redeye policy prove --policy "${POLICY}"
+        fi
+        redeye policy simulate --policy "${POLICY}" --fixtures "${FIXTURES}"
+
+    - name: Scan target files (DecodeV6 deterministic pre-pass)
+      if: ${{ inputs.scan_glob != '' }}
+      shell: bash
+      env:
+        FILES: ${{ inputs.scan_glob }}
+      run: |
+        set -euo pipefail
+        for f in ${FILES}; do
+          echo "::group::redeye scan ${f}"
+          redeye scan --no-model --prepass v6 --fail-on-flag "${f}"
+          echo "::endgroup::"
+        done
