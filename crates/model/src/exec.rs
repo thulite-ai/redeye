@@ -12,6 +12,9 @@
 //! and the binary32 tail `f32(acc) * (x_scale * w_scale) + bias` is the
 //! profile's), and attention's is by `(query, head)` blocks of `head_dim`
 //! outputs (each with its own scores and the ascending-key weighted sum).
+//! Row norms and `RoPE` rotations are by token rows, and the `RoPE` tables
+//! (computed once per pass for each distinct frequency table) by
+//! positions: elementwise, so any partition gives the same bits.
 //!
 //! [`Serial`] runs the whole output as one run on the calling thread, which
 //! is exactly what the encoder did before executors existed. A threaded

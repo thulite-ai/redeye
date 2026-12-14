@@ -80,6 +80,16 @@ Measured on an AMD Ryzen 7 9850X3D (8 cores / 16 threads, AVX-512 VNNI), `redeye
 
 Scaling is sub-linear: threads are spawned per partitioned operation (`std::thread::scope`), short inputs leave little work per thread, and the 16-thread row runs on SMT siblings.
 
+`dev/0.1.2` removes most of the serial tail of a pass: `RoPE`'s cosines and sines are computed once per pass for each distinct frequency table (two in this kit) instead of once per layer, in parallel by positions, and the row norms and `RoPE` rotations run by token rows on the workers. Same host, `dev/0.1.1` and `dev/0.1.2` release binaries alternated, the minimum of three `redeye bench --iters 7` medians each; logits are bit-identical to `dev/0.1.1`'s (`bits_hex`) and `redeye bench --verify --threads 4` passes:
+
+| Input | 1T `0.1.1` | 1T `0.1.2` | 4T `0.1.1` | 4T `0.1.2` | 8T `0.1.1` | 8T `0.1.2` |
+|---|---:|---:|---:|---:|---:|---:|
+| short (~40 tok) | 136.3 ms | 124.1 ms (-9%) | 65.9 ms | 51.1 ms (-22%) | 66.6 ms | 54.7 ms (-18%) |
+| medium (~160 tok) | 464.2 ms | 433.0 ms (-7%) | 210.7 ms | 160.8 ms (-24%) | 188.2 ms | 145.6 ms (-23%) |
+| long (~420 tok) | 668.8 ms | 645.2 ms (-4%) | 298.0 ms | 240.1 ms (-19%) | 270.5 ms | 210.6 ms (-22%) |
+
+Workers are still scoped threads started per partitioned operation: a pool kept across operations would have to run closures that borrow each layer's buffers, which safe Rust cannot hand to a thread that outlives the borrow, and the binary forbids `unsafe`. Starting three workers and joining them costs about 23 us here.
+
 Single-pass X-Ray (`infer_ms`, median of 3, `--task` given; `0.1.0` ran the encoder twice):
 
 | Input | `0.1.0` scan | `0.1.0` xray | `dev/0.1.1` scan | `dev/0.1.1` xray | xray speed-up |

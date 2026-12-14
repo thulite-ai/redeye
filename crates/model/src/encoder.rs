@@ -321,12 +321,6 @@ fn row(values: &[f32], i: usize, width: usize) -> Result<&[f32]> {
     values.get(start..end).ok_or(EncoderError::Shape)
 }
 
-fn row_mut(values: &mut [f32], i: usize, width: usize) -> Result<&mut [f32]> {
-    let start = mul(i, width)?;
-    let end = start.checked_add(width).ok_or(EncoderError::Bound)?;
-    values.get_mut(start..end).ok_or(EncoderError::Shape)
-}
-
 /// `RMSNorm` with a plain weight: `(x * r) * w` with
 /// `r = 1 / sqrt(sum(x^2) / n + eps)`, the operations of
 /// `ops::inverse_rms` in its order (that function, which the decoder shares,
@@ -423,17 +417,22 @@ fn inverse_frequencies(theta: f32, head_dim: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-/// The cosines and sines at `position`: `angle_i = position * inv_i`.
-fn rotary(inverse: &[f32], position: usize, cos: &mut Vec<f32>, sin: &mut Vec<f32>) -> Result<()> {
-    let p = ops::count(position);
-    cos.clear();
-    sin.clear();
-    for f in inverse {
-        let angle = p * f;
-        cos.push(prim::cos(angle).map_err(EncoderError::Primitive)?);
-        sin.push(prim::sin(angle).map_err(EncoderError::Primitive)?);
+/// One pass's `RoPE` tables: each distinct frequency table's cosines and
+/// sines for every position (`seq` rows of the table's length), and which
+/// table each layer uses.
+struct Rotary {
+    /// `(first layer using it, cos, sin)`.
+    tables: Vec<(usize, Vec<f32>, Vec<f32>)>,
+    of_layer: Vec<usize>,
+}
+
+impl Rotary {
+    /// Layer `index`'s cosines and sines.
+    fn of(&self, index: usize) -> Result<(&[f32], &[f32])> {
+        let at = *self.of_layer.get(index).ok_or(EncoderError::Shape)?;
+        let (_, cos, sin) = self.tables.get(at).ok_or(EncoderError::Shape)?;
+        Ok((cos, sin))
     }
-    Ok(())
 }
 
 /// `src`, `rows` rows of `cols`, transposed: element `(r, c)` at
@@ -771,14 +770,78 @@ impl EncoderModel {
         }
     }
 
-    fn norm_rows(&self, x: &mut [f32], w: &[f32]) -> Result<()> {
+    /// Normalize every row of `x` in place, by token rows over `lanes`
+    /// (each row's operations are the serial pass's, whoever runs them).
+    fn norm_rows<K: Q8Kernels + ?Sized, L: Lanes<K>>(
+        &self,
+        x: &mut [f32],
+        w: &[f32],
+        k: &K,
+        lanes: &L,
+    ) -> Result<()> {
         let h = self.config.hidden_size;
-        let mut out = zeros(h)?;
-        for r in x.chunks_exact_mut(h) {
-            self.norm(r, w, &mut out)?;
-            r.copy_from_slice(&out);
+        lanes.run(k, x, h, |_, _, run| {
+            let mut out = zeros(h)?;
+            for r in run.chunks_exact_mut(h) {
+                self.norm(r, w, &mut out)?;
+                r.copy_from_slice(&out);
+            }
+            Ok(())
+        })
+    }
+
+    /// Every position's `RoPE` cosines and sines for each distinct
+    /// frequency table, computed once per pass (by position rows over
+    /// `lanes`) rather than once per layer: `cos(p * f)` and `sin(p * f)`
+    /// for position `p` and frequency `f`, the same operations on the same
+    /// values as the per-layer computation they replace, so the same bits.
+    fn rotary_tables<K: Q8Kernels + ?Sized, L: Lanes<K>>(
+        &self,
+        seq: usize,
+        k: &K,
+        lanes: &L,
+    ) -> Result<Rotary> {
+        let mut tables: Vec<(usize, Vec<f32>, Vec<f32>)> = Vec::new();
+        let mut of_layer = Vec::new();
+        of_layer
+            .try_reserve_exact(self.inverse.len())
+            .map_err(|_| EncoderError::Resource)?;
+        for inverse in &self.inverse {
+            let known = tables
+                .iter()
+                .position(|(source, _, _)| self.inverse.get(*source).is_some_and(|f| f == inverse));
+            let at = if let Some(at) = known {
+                at
+            } else {
+                let half = inverse.len();
+                let mut cos = zeros(mul(seq, half)?)?;
+                let mut sin = zeros(mul(seq, half)?)?;
+                for (table, use_cos) in [(&mut cos, true), (&mut sin, false)] {
+                    lanes.run(k, table, half.max(1), |_, first, run| {
+                        for (offset, out) in run.chunks_exact_mut(half.max(1)).enumerate() {
+                            let p =
+                                ops::count(first.checked_add(offset).ok_or(EncoderError::Bound)?);
+                            for (slot, f) in out.iter_mut().zip(inverse) {
+                                let angle = p * f;
+                                *slot = if use_cos {
+                                    prim::cos(angle)
+                                } else {
+                                    prim::sin(angle)
+                                }
+                                .map_err(EncoderError::Primitive)?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+                tables.try_reserve(1).map_err(|_| EncoderError::Resource)?;
+                let source = of_layer.len();
+                tables.push((source, cos, sin));
+                tables.len().saturating_sub(1)
+            };
+            of_layer.push(at);
         }
-        Ok(())
+        Ok(Rotary { tables, of_layer })
     }
 
     fn activation(&self, v: f32) -> Result<f32> {
@@ -860,13 +923,14 @@ impl EncoderModel {
             dst.copy_from_slice(row(&self.weights.embeddings, id, h)?);
         }
         if let Some(n) = &self.weights.embedding_norm {
-            self.norm_rows(&mut x, n)?;
+            self.norm_rows(&mut x, n, k, lanes)?;
         }
+        let rotary = self.rotary_tables(seq, k, lanes)?;
         for (l, layer) in self.weights.layers.iter().enumerate() {
-            self.attention(l, layer, &mut x, seq, k, lanes)?;
+            self.attention(l, layer, &mut x, seq, &rotary, k, lanes)?;
             self.mlp(layer, &mut x, k, lanes)?;
         }
-        self.norm_rows(&mut x, &self.weights.final_norm)?;
+        self.norm_rows(&mut x, &self.weights.final_norm, k, lanes)?;
         finite(&x)?;
         Ok(x)
     }
@@ -911,12 +975,17 @@ impl EncoderModel {
 
     /// The layer's queries, keys and values for every position, the
     /// queries and keys rotated at their positions.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the layer, its inputs, the pass's rotary tables and the executor"
+    )]
     fn project<K: Q8Kernels + ?Sized, L: Lanes<K>>(
         &self,
         index: usize,
         layer: &EncoderLayer,
         normed: &[f32],
         seq: usize,
+        rotary: &Rotary,
         k: &K,
         lanes: &L,
     ) -> Result<[Vec<f32>; 3]> {
@@ -935,27 +1004,35 @@ impl EncoderModel {
         layer
             .value
             .forward_batch_lanes(k, normed, seq, &mut values, lanes)?;
-        let inverse = self.inverse.get(index).ok_or(EncoderError::Shape)?;
-        let mut cos = zeros(inverse.len())?;
-        let mut sin = zeros(inverse.len())?;
-        for i in 0..seq {
-            rotary(inverse, i, &mut cos, &mut sin)?;
-            for head in row_mut(&mut queries, i, width)?.chunks_exact_mut(head_dim) {
-                ops::rope(head, &cos, &sin);
-            }
-            for head in row_mut(&mut keys, i, width)?.chunks_exact_mut(head_dim) {
-                ops::rope(head, &cos, &sin);
-            }
+        let (cos, sin) = rotary.of(index)?;
+        let half = self.inverse.get(index).ok_or(EncoderError::Shape)?.len();
+        for rotated in [&mut queries, &mut keys] {
+            lanes.run(k, rotated, width, |_, first, run| {
+                for (offset, position) in run.chunks_exact_mut(width).enumerate() {
+                    let i = first.checked_add(offset).ok_or(EncoderError::Bound)?;
+                    let c = row(cos, i, half)?;
+                    let s = row(sin, i, half)?;
+                    for head in position.chunks_exact_mut(head_dim) {
+                        ops::rope(head, c, s);
+                    }
+                }
+                Ok(())
+            })?;
         }
         Ok([queries, keys, values])
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the layer, its stream, the pass's rotary tables and the executor"
+    )]
     fn attention<K: Q8Kernels + ?Sized, L: Lanes<K>>(
         &self,
         index: usize,
         layer: &EncoderLayer,
         x: &mut [f32],
         seq: usize,
+        rotary: &Rotary,
         k: &K,
         lanes: &L,
     ) -> Result<()> {
@@ -964,9 +1041,9 @@ impl EncoderModel {
         let heads = self.config.num_heads;
         let mut normed = copy_of(x)?;
         if let Some(norm) = &layer.pre_attn_norm {
-            self.norm_rows(&mut normed, norm)?;
+            self.norm_rows(&mut normed, norm, k, lanes)?;
         }
-        let [queries, keys, values] = self.project(index, layer, &normed, seq, k, lanes)?;
+        let [queries, keys, values] = self.project(index, layer, &normed, seq, rotary, k, lanes)?;
         // Every head's keys transposed once per layer (coordinate `d` of key
         // `j` at `d * seq + j` within the head's block), so that a score's
         // lanes read adjacent keys; the values are read as stored.
@@ -1028,7 +1105,7 @@ impl EncoderModel {
         let inter = self.config.intermediate_size;
         let seq = x.len().checked_div(h).ok_or(EncoderError::Shape)?;
         let mut normed = copy_of(x)?;
-        self.norm_rows(&mut normed, &layer.mlp_norm)?;
+        self.norm_rows(&mut normed, &layer.mlp_norm, k, lanes)?;
         let mut gate = zeros(mul(seq, inter)?)?;
         let mut up = zeros(mul(seq, inter)?)?;
         let mut down = zeros(mul(seq, h)?)?;
