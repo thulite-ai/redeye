@@ -394,6 +394,31 @@ impl<'a> EncoderBpe<'a> {
             settling: decoded.settling,
         })
     }
+    /// [`Self::encode_ordinary`] of [`crate::decode_boundary_v6`]'s text
+    /// (selected by `redeye-model` for a `decode-v6` description): exactly
+    /// [`Self::encode_ordinary_decoded_v5`]'s bounds and refusals over the
+    /// version 6 text. [`Self::encode_ordinary_decoded_v5`] is unchanged
+    /// beside it.
+    /// # Errors
+    /// As [`Self::encode_ordinary_decoded_v5`].
+    pub fn encode_ordinary_decoded_v6(
+        &self,
+        text: &str,
+    ) -> Result<redeye_core::prepass::Decoded<Vec<u32>>, Refusal> {
+        if text.len() > INPUT_BYTES {
+            return Err(Refusal::AnnotationInputTooLarge);
+        }
+        let decoded =
+            redeye_core::prepass::decode_boundary_v6(text).map_err(map_prepass_refusal)?;
+        let limit = INPUT_BYTES.saturating_add(FOOTER_BYTES_MAX);
+        if decoded.value.len() > limit {
+            return Err(Refusal::ResourcePlanExceeded);
+        }
+        Ok(redeye_core::prepass::Decoded {
+            value: self.encode_ordinary_within(&decoded.value, limit)?.0,
+            settling: decoded.settling,
+        })
+    }
     /// [`Self::encode_ordinary`], retaining deterministic work for
     /// bounded-work falsifiers.
     /// # Errors

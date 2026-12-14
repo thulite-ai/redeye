@@ -547,6 +547,64 @@ impl ScoreOutput {
     /// verdict: a `secrets` alarm or an unsettled pre-pass found by any tier
     /// stays, so escalating can only add alarms, never clear one. Only the
     /// `instructions` decision is the deeper tier's own.
+    /// Fold a supplemental pre-pass check into this verdict: a pre-pass the
+    /// kit was not exported with (`--prepass v6` over a `decode-v5` kit) is
+    /// run beside it, and when it does not settle the whole is unsettled
+    /// (fail closed). The model still reads its own pinned pre-pass, so its
+    /// logits are unchanged; a settled supplemental check changes nothing.
+    pub(crate) fn apply_supplemental(&mut self, kind: Prepass, settled: bool) {
+        if settled || self.unsettled {
+            return;
+        }
+        self.unsettled = true;
+        self.settled = false;
+        self.flagged = true;
+        self.verdict_detail = format!(
+            "{}; supplemental {} pre-pass did not settle (fail closed)",
+            self.verdict_detail,
+            kind.name()
+        );
+    }
+
+    /// Add the alarms of `extra` (the views a supplemental `kind` pre-pass
+    /// decoded, scored as one more document) to this verdict: any
+    /// `instructions`, `secrets` or unsettled finding there is kept here;
+    /// nothing is cleared.
+    pub(crate) fn absorb_alarms(&mut self, extra: &ScoreOutput, kind: Prepass) {
+        let mut notes: Vec<&str> = Vec::new();
+        if extra.flagged_instructions && !self.flagged_instructions {
+            self.flagged_instructions = true;
+            notes.push("instructions");
+        }
+        if extra.flagged_secrets && !self.flagged_secrets {
+            self.flagged_secrets = true;
+            notes.push("secrets");
+        }
+        if extra.unsettled && !self.unsettled {
+            self.unsettled = true;
+            self.settled = false;
+            notes.push("unsettled");
+        }
+        if notes.is_empty() {
+            return;
+        }
+        for (question, fired) in [
+            ("instructions", self.flagged_instructions),
+            ("secrets", self.flagged_secrets),
+        ] {
+            if fired && !self.triggers.contains(&question) {
+                self.triggers.push(question);
+            }
+        }
+        self.flagged = self.unsettled || self.flagged_instructions || self.flagged_secrets;
+        self.verdict_detail = format!(
+            "{}; {} found in {} supplemental views",
+            self.verdict_detail,
+            notes.join(", "),
+            kind.name()
+        );
+    }
+
     pub(crate) fn keep_vetoes_of(&mut self, earlier: &ScoreOutput) {
         let mut notes: Vec<String> = Vec::new();
         if earlier.flagged_secrets && !self.flagged_secrets {

@@ -28,7 +28,7 @@ pub use pretoken::{byte_to_unicode, unicode_to_byte};
 pub use redeye_core::prepass;
 pub use redeye_core::prepass::{
     Decoded, FOOTER_BYTES_MAX, MAX_DECODED_BYTES, MAX_DECODED_TOKENS, Settling, decode_boundary,
-    decode_boundary_v5, is_decodable, sanitize_boundary,
+    decode_boundary_v5, decode_boundary_v6, is_decodable, sanitize_boundary,
 };
 pub use spm_bpe::{
     SpmBpe, SpmPiece, SpmTable, canonical_spm_bpe_bytes, spm_bpe_table_allocation_bound,

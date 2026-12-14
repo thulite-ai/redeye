@@ -554,6 +554,11 @@ impl Reader<'_, '_, '_> {
                 .encode_ordinary_decoded_v5(piece)
                 .map(|decoded| (decoded.value, decoded.settling))
                 .map_err(tokenize_error)?,
+            Prepass::DecodeV6 => self
+                .tokenizer
+                .encode_ordinary_decoded_v6(piece)
+                .map(|decoded| (decoded.value, decoded.settling))
+                .map_err(tokenize_error)?,
         };
         self.check(&ids)?;
         Ok((ids, settling))

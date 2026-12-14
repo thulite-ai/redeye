@@ -192,6 +192,57 @@ fn parse_mode(s: &str) -> Result<ProxyMode, String> {
     }
 }
 
+/// Parse `--prepass v5|v6` (also `decode-v5|decode-v6`).
+fn parse_prepass(s: &str) -> Result<Prepass, String> {
+    match s {
+        "v5" | "decode-v5" => Ok(Prepass::DecodeV5),
+        "v6" | "decode-v6" => Ok(Prepass::DecodeV6),
+        other => Err(format!("invalid --prepass `{other}` (expected v5|v6)")),
+    }
+}
+
+/// A supplemental pre-pass check beside a kit pinned to another pre-pass:
+/// `(name, views, settled)` when `chosen` differs from what the kit reads,
+/// folded into `scored` (an unsettled check fails the whole closed).
+///
+/// When the supplemental pre-pass decodes more views than the kit's own
+/// did, the views it decoded are scored too, as one more document, through
+/// `score_views`, and any alarm there is added to the verdict (never
+/// cleared): what a nested carrier hides is read by the model as well.
+fn supplemental_prepass(
+    chosen: Option<Prepass>,
+    scored: &mut kit::ScoreOutput,
+    content: &str,
+    score_views: impl FnOnce(&str) -> Result<kit::ScoreOutput, String>,
+) -> Result<Option<(Prepass, usize, bool)>, String> {
+    let Some(kind) = chosen.filter(|k| k.name() != scored.prepass_name) else {
+        return Ok(None);
+    };
+    let pre = prepass(kind, content)
+        .map_err(|e| format!("supplemental pre-pass refused: {}", e.name()))?;
+    let settled = pre.settling() == Settling::Settled;
+    scored.apply_supplemental(kind, settled);
+    if pre.views().len() > scored.decoded_views {
+        let joined: Vec<&str> = pre.views().iter().map(|v| v.text.as_str()).collect();
+        let extra = score_views(&joined.join("\n"))?;
+        scored.absorb_alarms(&extra, kind);
+    }
+    Ok(Some((kind, pre.views().len(), settled)))
+}
+
+fn supplemental_json(found: Option<(Prepass, usize, bool)>) -> Value {
+    found.map_or(Value::Null, |(kind, views, settled)| {
+        Value::Object(vec![
+            ("name".to_owned(), Value::Str(kind.name().to_owned())),
+            (
+                "decoded_views".to_owned(),
+                Value::Int(i64::try_from(views).unwrap_or(i64::MAX)),
+            ),
+            ("settled".to_owned(), Value::Bool(settled)),
+        ])
+    })
+}
+
 fn parse_color(s: &str) -> Result<ColorMode, String> {
     match s {
         "auto" => Ok(ColorMode::Auto),
@@ -272,6 +323,7 @@ fn cmd_scan(args: &[String]) -> Exit {
     let mut socket: Option<&str> = None;
     let mut json_out = false;
     let mut color = ColorMode::Auto;
+    let mut prepass_arg: Option<Prepass> = None;
 
     let mut i = 0_usize;
     while let Some(arg) = args.get(i).map(String::as_str) {
@@ -288,6 +340,9 @@ fn cmd_scan(args: &[String]) -> Exit {
                         "  --deep                 Prefer the 380M kit when auto-discovering\n",
                         "  --cascade              Escalate 150M near-line hits to sibling 380M kit\n",
                         "  --no-model             Run DecodeV5 pre-pass only (does not classify)\n",
+                        "  --prepass v5|v6        Pre-pass: v5 (default; what 0.1.0 kits pin) or v6 (nested\n",
+                        "                         carriers); with a kit pinned to v5, v6 runs as a supplemental\n",
+                        "                         check whose unsettled result fails closed\n",
                         "  --task TEXT            Optional user task prompt for unasked-action head\n",
                         "  --profile NAME         Operating cut: watch (default) or balanced\n",
                         "  --threshold PPM        Custom alarm cut in ppm (0..=1000000)\n",
@@ -353,6 +408,10 @@ fn cmd_scan(args: &[String]) -> Exit {
                 Err(e) => return usage_err(&e),
             },
             "--fail-on-flag" => fail_on_flag = true,
+            "--prepass" => match next_arg(args, &mut i, arg).and_then(parse_prepass) {
+                Ok(p) => prepass_arg = Some(p),
+                Err(e) => return usage_err(&e),
+            },
             "--no-model" | "--model-free" => no_model = true,
             "--backend" => match next_arg(args, &mut i, arg) {
                 Ok(v) => backend_arg = v,
@@ -407,9 +466,10 @@ fn cmd_scan(args: &[String]) -> Exit {
     }
 
     let Some(dir) = kit_dir else {
-        // Explicit --no-model DecodeV5 pre-pass mode (never prints CLEAN).
+        // Explicit --no-model pre-pass mode (never prints CLEAN).
         let t0 = Instant::now();
-        let pre = match prepass(Prepass::DecodeV5, &content) {
+        let free_kind = prepass_arg.unwrap_or(Prepass::DecodeV5);
+        let pre = match prepass(free_kind, &content) {
             Ok(p) => p,
             Err(r) => return refuse_err(&format!("pre-pass refused: {}", r.name())),
         };
@@ -449,7 +509,7 @@ fn cmd_scan(args: &[String]) -> Exit {
                 ),
                 (
                     "prepass".to_owned(),
-                    Value::Str(Prepass::DecodeV5.name().to_owned()),
+                    Value::Str(free_kind.name().to_owned()),
                 ),
                 (
                     "decoded_views".to_owned(),
@@ -558,6 +618,12 @@ fn cmd_scan(args: &[String]) -> Exit {
         }
     }
 
+    let supplemental = match supplemental_prepass(prepass_arg, &mut scored, &content, |views| {
+        loaded.score(task, views, profile)
+    }) {
+        Ok(s) => s,
+        Err(e) => return refuse_err(&e),
+    };
     let load_ms = load_dur.as_secs_f64() * 1_000.0;
     let infer_ms = infer_dur.as_secs_f64() * 1_000.0;
     let elapsed_us =
@@ -616,6 +682,10 @@ fn cmd_scan(args: &[String]) -> Exit {
             ),
             ("questions".to_owned(), Value::Array(qs)),
             ("profile".to_owned(), Value::Str(profile.name().to_owned())),
+            (
+                "supplemental_prepass".to_owned(),
+                supplemental_json(supplemental),
+            ),
         ];
         fields.extend(verdict_json_fields(&scored));
         let obj = Value::Object(fields);
@@ -699,6 +769,7 @@ fn cmd_xray(args: &[String]) -> Exit {
     let mut socket: Option<&str> = None;
     let mut json_out = false;
     let mut color = ColorMode::Auto;
+    let mut prepass_arg: Option<Prepass> = None;
 
     let mut i = 0_usize;
     while let Some(arg) = args.get(i).map(String::as_str) {
@@ -729,6 +800,7 @@ fn cmd_xray(args: &[String]) -> Exit {
                         "  --daemon MODE          off (default) | auto | require; the daemon cuts spans at\n",
                         "                         the kit's thresholds and cap only\n",
                         "  --socket PATH          Daemon socket (default $XDG_RUNTIME_DIR/redeye/v1.sock)\n",
+                        "  --prepass v5|v6        v6 runs DecodeV6 as a supplemental check beside a v5 kit\n",
                         "  --json                 Emit structured JSON (includes decoded excerpts)\n",
                         "  --no-color             Disable ANSI color (--color auto|always|never)\n\n",
                         "example:\n",
@@ -740,6 +812,10 @@ fn cmd_xray(args: &[String]) -> Exit {
             }
             "--kit" => match next_arg(args, &mut i, arg) {
                 Ok(v) => kit_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--prepass" => match next_arg(args, &mut i, arg).and_then(parse_prepass) {
+                Ok(p) => prepass_arg = Some(p),
                 Err(e) => return usage_err(&e),
             },
             "--deep" => deep = true,
@@ -876,7 +952,13 @@ fn cmd_xray(args: &[String]) -> Exit {
         Ok(a) => a,
         Err(e) => return refuse_err(&e),
     };
-    let scored = analysis.score;
+    let mut scored = analysis.score;
+    let supplemental = match supplemental_prepass(prepass_arg, &mut scored, &content, |views| {
+        loaded.score(task, views, profile)
+    }) {
+        Ok(s) => s,
+        Err(e) => return refuse_err(&e),
+    };
     let (highlights, xray_note) = match analysis.highlights {
         Some(h) => (h, None),
         None => (
@@ -929,6 +1011,10 @@ fn cmd_xray(args: &[String]) -> Exit {
                 Value::Int(i64::try_from(suppressed_spans).unwrap_or(i64::MAX)),
             ),
             ("spans".to_owned(), highlights_to_json(&highlights, true)),
+            (
+                "supplemental_prepass".to_owned(),
+                supplemental_json(supplemental),
+            ),
         ]);
         let obj = Value::Object(fields);
         let _ = writeln!(io::stdout(), "{}", obj.to_json_string());

@@ -1,6 +1,7 @@
 prepass	1	boundary
 prepass	2	decode-v4
 prepass	3	decode-v5
+prepass	4	decode-v6
 framing	1	task-line-content-line-short-last
 rule	1	benign-one-in-hundred	rows
 rule	2	half	no-rows

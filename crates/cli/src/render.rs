@@ -567,7 +567,7 @@ pub(crate) fn format_model_free_scan_human(
         raw.len()
     );
     let mut details = vec![
-        format!("decode-v5: {settle_word}"),
+        format!("{}: {settle_word}", pre.prepass().name()),
         format!("{} decoded view(s)", views.len()),
     ];
     if stealth > 0 {

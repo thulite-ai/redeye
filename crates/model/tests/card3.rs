@@ -673,7 +673,12 @@ fn every_prepass_and_framing_has_one_byte_and_one_name() {
         .collect();
     assert_eq!(
         prepasses,
-        [(1, "boundary"), (2, "decode-v4"), (3, "decode-v5")]
+        [
+            (1, "boundary"),
+            (2, "decode-v4"),
+            (3, "decode-v5"),
+            (4, "decode-v6")
+        ]
     );
     let framings: Vec<(u8, &str)> = Framing::ALL
         .iter()
@@ -683,7 +688,7 @@ fn every_prepass_and_framing_has_one_byte_and_one_name() {
     for byte in 0..=u8::MAX {
         assert_eq!(
             Prepass::from_byte(byte).map(Prepass::byte),
-            (1..=3).contains(&byte).then_some(byte)
+            (1..=4).contains(&byte).then_some(byte)
         );
         assert_eq!(
             Framing::from_byte(byte).map(Framing::byte),
@@ -824,7 +829,7 @@ fn a_changed_prepass_window_or_framing_moves_the_identity_and_not_the_weights() 
         assert_ne!(other.encode(), base.encode(), "{what}");
         assert_eq!(other.weights(), base.weights(), "{what}");
     }
-    // Each pre-pass is its own model: the three give three identities over
+    // Each pre-pass is its own model: the four give four identities over
     // the same weights.
     let identities: Vec<_> = Prepass::ALL
         .into_iter()
@@ -832,7 +837,7 @@ fn a_changed_prepass_window_or_framing_moves_the_identity_and_not_the_weights() 
         .inspect(|other| assert_eq!(other.weights(), base.weights()))
         .map(|other| other.identity())
         .collect();
-    assert_eq!(identities.len(), 3);
+    assert_eq!(identities.len(), 4);
     assert!(
         identities
             .iter()
@@ -950,7 +955,7 @@ fn a_v3_description_read_from_bytes_refuses_each_rule_by_name() {
         );
     }
     // Each unknown pre-pass and framing, by name.
-    for byte in [0, 4, 5, u8::MAX] {
+    for byte in [0, 5, 6, u8::MAX] {
         assert_eq!(
             read_tail(|tail| tail.prepass = vec![byte]),
             IdentityError::Prepass,

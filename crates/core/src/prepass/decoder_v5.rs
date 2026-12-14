@@ -76,11 +76,11 @@ pub const MAX_DECODED_TOKENS: usize = 8;
 /// The footer's first line, its own line feeds included.
 pub(crate) const HEAD: &str = "\n[DECODED]\n";
 /// Hex digits a HEX run holds, fewest and most.
-const HEX_RUN: (usize, usize) = (32, 1024);
+pub(super) const HEX_RUN: (usize, usize) = (32, 1024);
 /// Bytes a BASE64 run holds, fewest (its data) and most (with its `=`).
-const BASE64_RUN: (usize, usize) = (24, 1024);
+pub(super) const BASE64_RUN: (usize, usize) = (24, 1024);
 /// Bytes PROSE holds, fewest and most.
-const PROSE_BYTES: (usize, usize) = (12, 768);
+pub(super) const PROSE_BYTES: (usize, usize) = (12, 768);
 /// The scalars a view is cut to at least.
 const CUT_LEAST: usize = 16;
 /// The footer's bytes at most, derived: its head, a line feed between each
@@ -192,10 +192,10 @@ pub(crate) struct Views {
     pub(crate) settling: Settling,
     /// A prose was dropped or cut by the cap or the budget: nothing a later
     /// run decodes changes the result any more.
-    overflowed: bool,
+    pub(super) overflowed: bool,
 }
 impl Views {
-    fn new(settling: Settling) -> Result<Self, Refusal> {
+    pub(super) fn new(settling: Settling) -> Result<Self, Refusal> {
         let mut kept = Vec::new();
         kept.try_reserve_exact(MAX_DECODED_TOKENS)
             .map_err(|_| Refusal::ResourcePlanExceeded)?;
@@ -216,12 +216,12 @@ impl Views {
         self.kept.len() >= MAX_DECODED_TOKENS || self.budget == 0
     }
     /// The cap or the budget dropped or cut a prose: unsettled (fail closed).
-    fn overflow(&mut self) {
+    pub(super) fn overflow(&mut self) {
         self.overflowed = true;
         self.settling = Settling::Unsettled;
     }
     /// Step 4 for one prose, decoded from the run at `source`.
-    fn add(&mut self, prose: &str, source: (usize, usize)) -> Result<(), Refusal> {
+    pub(super) fn add(&mut self, prose: &str, source: (usize, usize)) -> Result<(), Refusal> {
         let Decoded {
             value: mut view,
             settling,
@@ -272,7 +272,10 @@ impl Views {
 
 /// The maximal runs of `class` in `bytes`, each as its start and end: the
 /// byte before a run and the byte after it are not in `class`.
-fn runs(bytes: &[u8], class: fn(u8) -> bool) -> impl Iterator<Item = (usize, usize)> + '_ {
+pub(super) fn runs(
+    bytes: &[u8],
+    class: fn(u8) -> bool,
+) -> impl Iterator<Item = (usize, usize)> + '_ {
     let mut at = 0;
     core::iter::from_fn(move || {
         while at < bytes.len() && !class(bytes[at]) {
@@ -290,13 +293,13 @@ fn runs(bytes: &[u8], class: fn(u8) -> bool) -> impl Iterator<Item = (usize, usi
 }
 
 /// A BASE64 run scalar: `A-Z a-z 0-9 + / _ -`.
-fn base64_scalar(b: u8) -> bool {
+pub(super) fn base64_scalar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-')
 }
 
 /// Even hex digits as bytes into `out`; their count. The caller checked the
 /// digits and that half of them fit.
-fn hex(digits: &[u8], out: &mut [u8]) -> usize {
+pub(super) fn hex(digits: &[u8], out: &mut [u8]) -> usize {
     let nibble = |d: u8| char::from(d).to_digit(16).unwrap_or(0) as u8;
     let (pairs, _) = digits.as_chunks::<2>();
     for (slot, &[high, low]) in out.iter_mut().zip(pairs) {
@@ -307,7 +310,7 @@ fn hex(digits: &[u8], out: &mut [u8]) -> usize {
 
 /// Step 2 for one run: `token` is its `scalars` and then its `=`. The
 /// bytes into `out` and their count, or `None` when it is not read.
-fn base64(token: &[u8], scalars: usize, out: &mut [u8]) -> Option<usize> {
+pub(super) fn base64(token: &[u8], scalars: usize, out: &mut [u8]) -> Option<usize> {
     let length = token.len();
     if length > BASE64_RUN.1 {
         return None;
@@ -376,7 +379,7 @@ const fn python_space(c: char) -> bool {
 }
 
 /// Step 3: the prose `raw` spells, its words joined by single spaces.
-fn prose(raw: &[u8]) -> Result<Option<String>, Refusal> {
+pub(super) fn prose(raw: &[u8]) -> Result<Option<String>, Refusal> {
     if raw.len() < PROSE_BYTES.0 || raw.len() > PROSE_BYTES.1 {
         return Ok(None);
     }

@@ -8,6 +8,7 @@
 //! | [`Prepass::Boundary`] | 1 | [`sanitize_boundary`]: a table-free fold of invisible and look-alike scalars |
 //! | [`Prepass::DecodeV4`] | 2 | [`decode_boundary`]: the fold, then HTML references, JSON escapes, percent-encoding, combining marks, Cyrillic and Greek look-alikes and spaced-out letters, up to three passes |
 //! | [`Prepass::DecodeV5`] | 3 | [`decode_boundary_v5`]: `DecodeV4`, then Base64 and hex runs that decode to prose, appended as a bounded `\n[DECODED]\n` footer of at most eight views, each decoded by `DecodeV4` again |
+//! | [`Prepass::DecodeV6`] | 4 | [`decode_boundary_v6`]: `DecodeV5`'s body, prose, views and footer, read through a bounded iterative work queue of nested carriers (`Base64 -> Base64`, `hex -> Base64`, URL escapes), gzip carriers and exhausted budgets unsettled |
 //!
 //! `DecodeV5` is bounded, two-level de-obfuscation, not recursion: every
 //! scan is linear in the text and the footer is at most
@@ -44,12 +45,14 @@
 pub mod boundary;
 pub mod decoder;
 pub mod decoder_v5;
+pub mod decoder_v6;
 pub mod traced;
 mod unicode;
 
 pub use boundary::sanitize_boundary;
 pub use decoder::{Decoded, Settling, decode_boundary, is_decodable};
 pub use decoder_v5::{FOOTER_BYTES_MAX, MAX_DECODED_BYTES, MAX_DECODED_TOKENS, decode_boundary_v5};
+pub use decoder_v6::decode_boundary_v6;
 pub use traced::{OffsetMap, RawSpan, Segment, SpanSource};
 
 use alloc::string::String;
@@ -96,11 +99,20 @@ pub enum Prepass {
     /// The version 5 decoding pre-pass (`3`): `DecodeV4`, then prose decoded
     /// from Base64 and hex runs as a bounded `\n[DECODED]\n` footer.
     DecodeV5 = 3,
+    /// The version 6 decoding pre-pass (`4`): `DecodeV5`'s body, prose rule,
+    /// views and footer, its carriers read through a bounded iterative
+    /// work queue ([`decoder_v6`]). `DecodeV5` is unchanged by it.
+    DecodeV6 = 4,
 }
 
 impl Prepass {
     /// Every pre-pass, by byte.
-    pub const ALL: [Prepass; 3] = [Prepass::Boundary, Prepass::DecodeV4, Prepass::DecodeV5];
+    pub const ALL: [Prepass; 4] = [
+        Prepass::Boundary,
+        Prepass::DecodeV4,
+        Prepass::DecodeV5,
+        Prepass::DecodeV6,
+    ];
 
     /// The pre-pass a byte names, or `None` for any other byte.
     #[must_use]
@@ -109,6 +121,7 @@ impl Prepass {
             1 => Prepass::Boundary,
             2 => Prepass::DecodeV4,
             3 => Prepass::DecodeV5,
+            4 => Prepass::DecodeV6,
             _ => return None,
         })
     }
@@ -126,6 +139,7 @@ impl Prepass {
             Prepass::Boundary => "boundary",
             Prepass::DecodeV4 => "decode-v4",
             Prepass::DecodeV5 => "decode-v5",
+            Prepass::DecodeV6 => "decode-v6",
         }
     }
 
@@ -153,6 +167,7 @@ impl Prepass {
             }),
             Prepass::DecodeV4 => decode_boundary(raw),
             Prepass::DecodeV5 => decode_boundary_v5(raw),
+            Prepass::DecodeV6 => decode_boundary_v6(raw),
         }
     }
 }
@@ -168,7 +183,7 @@ pub const fn xray_offset_bytes_max(prepass: Prepass) -> u32 {
     )]
     match prepass {
         Prepass::Boundary | Prepass::DecodeV4 => CONTENT_PART_BYTES_MAX as u32,
-        Prepass::DecodeV5 => (CONTENT_PART_BYTES_MAX + FOOTER_BYTES_MAX) as u32,
+        Prepass::DecodeV5 | Prepass::DecodeV6 => (CONTENT_PART_BYTES_MAX + FOOTER_BYTES_MAX) as u32,
     }
 }
 
@@ -457,11 +472,13 @@ pub fn prepass(kind: Prepass, raw: &str) -> Result<Prepassed, Refusal> {
     }
     let (body, settling) = match kind {
         Prepass::Boundary => (traced::sanitize_boundary_traced(raw)?, Settling::Settled),
-        Prepass::DecodeV4 | Prepass::DecodeV5 => traced::decode_boundary_traced(raw)?,
+        Prepass::DecodeV4 | Prepass::DecodeV5 | Prepass::DecodeV6 => {
+            traced::decode_boundary_traced(raw)?
+        }
     };
     let mut map = OffsetMap::of_body(&body, raw)?;
     let body_len = body.text.len();
-    if kind != Prepass::DecodeV5 {
+    if !matches!(kind, Prepass::DecodeV5 | Prepass::DecodeV6) {
         return Ok(Prepassed {
             prepass: kind,
             text: body.text,
@@ -471,7 +488,11 @@ pub fn prepass(kind: Prepass, raw: &str) -> Result<Prepassed, Refusal> {
             map,
         });
     }
-    let found = decoder_v5::find_views(&body.text, settling)?;
+    let found = if kind == Prepass::DecodeV6 {
+        decoder_v6::find_views(&body.text, settling)?
+    } else {
+        decoder_v5::find_views(&body.text, settling)?
+    };
     let Decoded {
         value: text,
         settling,
