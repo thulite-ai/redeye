@@ -25,6 +25,9 @@
 //!   which judges whether one search query or fetch URL may leave, and
 //!   refuses on any secret, key, credential, local path or private host it
 //!   can see.
+//! * [`outbound`]: the mandatory outbound checks every externally
+//!   transmitting call meets whatever its audience (credentials, keys,
+//!   remote images), and the shell's network-capable tool classification.
 //! * [`annotate`]: `AnnotateV1`'s bounded codec: the questions a model is
 //!   asked about a text and its typed answers.
 //! * [`occurrence`]: the approval subject one decision binds and its one-use
@@ -74,6 +77,7 @@ pub mod ir;
 pub mod label;
 pub mod name;
 pub mod occurrence;
+pub mod outbound;
 pub mod prepass;
 pub mod reasons;
 pub mod sanitize;

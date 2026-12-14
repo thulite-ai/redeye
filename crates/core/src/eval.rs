@@ -77,7 +77,8 @@ use crate::label::{Confidentiality, ValueOrigin};
 use crate::flow::{Audience, AudienceEntry, Base, Effects, FlowFacet, LabelState, UnknownReason};
 use crate::ir::{Contract, Delta, PROFILE_APPA_V2, Permits, PolicyIr, Requires, SanitizerClause};
 use crate::name::{Name, name_set};
-use crate::sanitize::{SanitizeVerdict, check_call_arguments};
+use crate::outbound::{NetworkTools, OutboundFinding, SinkKind, network_tools, outbound_finding};
+use crate::sanitize::{SanitizeVerdict, check_call_arguments, credential_in};
 use crate::wire::{DigestTag, Out, tagged};
 
 /// One top-level argument's value.
@@ -336,6 +337,12 @@ pub enum DenyReason {
     EffectMissing,
     /// An excluded effect has completed or is reserved.
     EffectExcluded,
+    /// A mandatory outbound check refused the call: an externally
+    /// transmitting call carries a credential, a key or a remote image, or
+    /// a network-capable shell command carries a credential or runs in a
+    /// session that flagged one ([`crate::outbound`]). No attention mark,
+    /// remedy or sanitizer lifts it.
+    OutboundSecret,
 }
 
 impl DenyReason {
@@ -350,6 +357,7 @@ impl DenyReason {
             DenyReason::AudienceMissing => "flow-audience-missing",
             DenyReason::EffectMissing => "flow-effect-missing",
             DenyReason::EffectExcluded => "flow-effect-excluded",
+            DenyReason::OutboundSecret => "flow-outbound-secret",
         }
     }
 }
@@ -417,6 +425,127 @@ pub struct Obligations {
     pub sanitized: bool,
 }
 
+/// What the mandatory outbound checks ([`crate::outbound`]) read in one
+/// call: how its contract transmits, what refused it (if anything did) and
+/// the network-capable tools a shell command names. No byte of the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutboundReport {
+    /// How the selected contract transmits.
+    pub sink: SinkKind,
+    /// What refused the call ([`DenyReason::OutboundSecret`]).
+    pub finding: Option<OutboundFinding>,
+    /// A shell command's network-capable tools.
+    pub network: NetworkTools,
+}
+
+impl Default for OutboundReport {
+    fn default() -> Self {
+        OutboundReport {
+            sink: SinkKind::None,
+            finding: None,
+            network: NetworkTools::default(),
+        }
+    }
+}
+
+/// How `contract` transmits, as the mandatory outbound checks read it: an
+/// external sink names `public` in `requires.audience`, emits `sends` or
+/// carries a sanitizer; a shell emits `runs`. An external sink that also
+/// runs is external (the stricter reading for its arguments), and its
+/// command is still classified.
+#[must_use]
+pub fn sink_of(contract: &Contract) -> SinkKind {
+    sink_kind(
+        &contract.requires,
+        &contract.effects,
+        contract.sanitizer.is_some(),
+    )
+}
+
+fn sink_kind(requires: &Requires, effects: &[Name], sanitizer: bool) -> SinkKind {
+    let names = |name: &str| effects.iter().any(|effect| effect.as_str() == name);
+    if sanitizer || names("sends") || requires.audience.contains(&AudienceEntry::Public) {
+        SinkKind::External
+    } else if names("runs") {
+        SinkKind::Shell
+    } else {
+        SinkKind::None
+    }
+}
+
+/// The mandatory outbound checks on `call` for a contract of `sink`: every
+/// string argument of an external sink is read for a credential, a key or
+/// a remote image; every string of a shell call is classified, and a
+/// network-capable one is refused when it carries a credential or the
+/// session flagged one.
+fn outbound_checks(
+    sink: SinkKind,
+    effects: &[Name],
+    call: &Call<'_>,
+    secrets_flagged: bool,
+) -> OutboundReport {
+    let mut report = OutboundReport {
+        sink,
+        ..OutboundReport::default()
+    };
+    let runs = effects.iter().any(|effect| effect.as_str() == "runs");
+    let mut each = |text: &str| {
+        if report.finding.is_some() {
+            return;
+        }
+        let mut network = NetworkTools::default();
+        if runs || sink == SinkKind::Shell {
+            network = network_tools(text);
+            report.network = report.network.union(network);
+        }
+        match sink {
+            SinkKind::None => {}
+            SinkKind::External => report.finding = outbound_finding(text),
+            SinkKind::Shell => {
+                if !network.is_empty() {
+                    if let Some(found) = credential_in(text) {
+                        report.finding = Some(match found {
+                            crate::sanitize::SanitizeReason::PrivateKeyHeader => {
+                                OutboundFinding::PrivateKeyHeader
+                            }
+                            _ => OutboundFinding::SecretPrefix,
+                        });
+                    } else if secrets_flagged {
+                        report.finding = Some(OutboundFinding::TaintedNetworkShell);
+                    }
+                }
+            }
+        }
+    };
+    if sink == SinkKind::None && !runs {
+        return report;
+    }
+    for argument in call.arguments {
+        match argument.value {
+            ArgValue::Str(text) => each(text),
+            ArgValue::Strs(items) => items.iter().for_each(|item| each(item)),
+            ArgValue::Other(_) => {}
+        }
+    }
+    report
+}
+
+fn outbound_for(effective: &Effective, call: &Call<'_>, evidence: &Evidence<'_>) -> OutboundReport {
+    let sink = sink_kind(
+        &effective.requires,
+        &effective.effects,
+        effective.sanitizer.is_some(),
+    );
+    outbound_checks(
+        sink,
+        &effective.effects,
+        call,
+        evidence
+            .sanitize
+            .is_some_and(|context| context.secrets_flagged),
+    )
+}
+
 /// A decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decision {
@@ -428,6 +557,8 @@ pub struct Decision {
     pub action: Option<DigestBytes>,
     /// What is owed on allow.
     pub obligations: Obligations,
+    /// What the mandatory outbound checks read.
+    pub outbound: OutboundReport,
 }
 
 enum Match {
@@ -877,6 +1008,7 @@ pub fn evaluate(
         selected: None,
         action: None,
         obligations: Obligations::default(),
+        outbound: OutboundReport::default(),
     };
     if evidence.policy != *ir_digest {
         return decision;
@@ -923,6 +1055,14 @@ pub fn evaluate(
         effects: effective.effects.clone(),
         sanitized: false,
     };
+    // The mandatory outbound checks come before the label: a refusal here
+    // stands whatever the session's audience or trust, and no attention
+    // mark, remedy or sanitizer lifts it.
+    decision.outbound = outbound_for(&effective, call, evidence);
+    if decision.outbound.finding.is_some() {
+        decision.outcome = Outcome::Deny(DenyReason::OutboundSecret);
+        return decision;
+    }
     let crossing = Crossing {
         sanitizer: effective.sanitizer.as_ref(),
         context: evidence.sanitize,

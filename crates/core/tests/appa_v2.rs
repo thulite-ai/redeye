@@ -1683,9 +1683,16 @@ fn a_blocked_or_unjudged_call_is_refused_never_asked() {
         ("not a string", search("host/provider/web_search", &other)),
     ];
     for (label, call) in &cases {
+        // A credential is the mandatory outbound check's refusal, before
+        // the crossing is judged; the rest are the sanitizer's.
+        let want = if *label == "secret" {
+            Outcome::Deny(DenyReason::OutboundSecret)
+        } else {
+            DENY_AUDIENCE
+        };
         assert_eq!(
             outcome(&ir, &digest, &own, call, &[], Some(clean())),
-            DENY_AUDIENCE,
+            want,
             "{label}"
         );
     }
@@ -1717,7 +1724,7 @@ fn a_blocked_or_unjudged_call_is_refused_never_asked() {
     let approved = [approval("confirm_send", &blocked)];
     assert_eq!(
         outcome(&ir, &digest, &own, &blocked, &approved, Some(clean())),
-        DENY_AUDIENCE
+        Outcome::Deny(DenyReason::OutboundSecret)
     );
     let confirmed = search("host/provider/confirmed_search", &clean_query);
     assert_eq!(
@@ -2470,7 +2477,16 @@ fn a_fetch_prompt_is_judged_as_a_query_beside_its_url() {
         // An argument neither list names.
         vec![arg("url", "https://example.com"), arg("headers", "x")],
     ] {
-        assert_eq!(run(&args).outcome, DENY_AUDIENCE, "{:?}", args[0].name);
+        // A credential or a key is the mandatory outbound check's refusal.
+        let credential = args.iter().any(|a| {
+            matches!(a.value, ArgValue::Str(t) if redeye_core::outbound::outbound_finding(t).is_some())
+        });
+        let want = if credential {
+            Outcome::Deny(DenyReason::OutboundSecret)
+        } else {
+            DENY_AUDIENCE
+        };
+        assert_eq!(run(&args).outcome, want, "{:?}", args[0].name);
     }
     // A prompt past the search-query bound refuses.
     let long = "a ".repeat(200);

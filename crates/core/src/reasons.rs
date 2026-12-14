@@ -89,11 +89,13 @@ pub enum VerdictReason {
     DenyEffectMissing = 0x0406,
     /// [`DenyReason::EffectExcluded`].
     DenyEffectExcluded = 0x0407,
+    /// [`DenyReason::OutboundSecret`].
+    DenyOutboundSecret = 0x0408,
 }
 
 impl VerdictReason {
     /// Every registered reason, in code order.
-    pub const ALL: [VerdictReason; 31] = [
+    pub const ALL: [VerdictReason; 32] = [
         VerdictReason::LabelMissing,
         VerdictReason::LabelDescriptorTorn,
         VerdictReason::LabelVersion,
@@ -125,6 +127,7 @@ impl VerdictReason {
         VerdictReason::DenyAudienceMissing,
         VerdictReason::DenyEffectMissing,
         VerdictReason::DenyEffectExcluded,
+        VerdictReason::DenyOutboundSecret,
     ];
 
     /// The reason's code on the wire.
@@ -188,6 +191,7 @@ impl VerdictReason {
             DenyReason::AudienceMissing => VerdictReason::DenyAudienceMissing,
             DenyReason::EffectMissing => VerdictReason::DenyEffectMissing,
             DenyReason::EffectExcluded => VerdictReason::DenyEffectExcluded,
+            DenyReason::OutboundSecret => VerdictReason::DenyOutboundSecret,
         }
     }
 
@@ -227,6 +231,7 @@ impl VerdictReason {
             VerdictReason::DenyAudienceMissing => DenyReason::AudienceMissing.name(),
             VerdictReason::DenyEffectMissing => DenyReason::EffectMissing.name(),
             VerdictReason::DenyEffectExcluded => DenyReason::EffectExcluded.name(),
+            VerdictReason::DenyOutboundSecret => DenyReason::OutboundSecret.name(),
         }
     }
 }
