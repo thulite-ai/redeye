@@ -182,7 +182,14 @@ impl Q8Kernels for BestQ8 {
             // chosen backend, it checks the host's environment like every
             // SIMD backend does (on every worker thread that enters it).
             BestQ8::Scalar(_) => dispatch::host_fp_env().map_err(EncoderError::Kernel),
-            _ => self.kernels().enter(),
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            BestQ8::Avx512Vnni(k) => k.enter(),
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            BestQ8::Avx512(k) => k.enter(),
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            BestQ8::Avx2(k) => k.enter(),
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            BestQ8::Neon(k) => k.enter(),
         }
     }
 

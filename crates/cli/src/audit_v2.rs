@@ -62,10 +62,6 @@ impl AuditSchema {
 
 /// The host a record came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(
-    dead_code,
-    reason = "the HTTP transport and the Codex and Cursor adapters land next"
-)]
 pub(crate) enum HostKind {
     /// `redeye mcp-proxy` over stdio.
     McpStdio,

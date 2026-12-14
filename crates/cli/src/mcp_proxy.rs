@@ -1197,7 +1197,7 @@ impl ProxySession {
     }
 
     /// Handle an oversize or invalid-UTF-8 frame from the MCP client.
-    fn handle_bad_client_frame(
+    pub(crate) fn handle_bad_client_frame(
         &self,
         reason: &str,
         bytes: Option<usize>,
@@ -1226,7 +1226,7 @@ impl ProxySession {
     }
 
     /// Handle an oversize or invalid-UTF-8 frame from the child MCP server.
-    fn handle_bad_server_frame(
+    pub(crate) fn handle_bad_server_frame(
         &self,
         reason: &str,
         bytes: Option<usize>,

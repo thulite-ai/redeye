@@ -44,7 +44,7 @@
 
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -88,7 +88,7 @@ pub(crate) struct HookInstallOpts<'a> {
     pub audit_v1: bool,
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     if !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':'))
@@ -244,8 +244,93 @@ pub(crate) fn map_claude_tool_name(raw: &str) -> String {
     format!("mcp/{server}/{tool}")
 }
 
-/// The host whose session ids key the state files.
-pub(crate) const HOST_KIND: &str = "claude-code";
+/// The host this hook process serves: Claude Code unless an adapter
+/// (`redeye hook codex|cursor`) set another before any state was touched.
+/// It scopes session keys and names the default audit log.
+static HOOK_HOST: std::sync::OnceLock<crate::audit_v2::HostKind> = std::sync::OnceLock::new();
+
+/// Serve `host` (the first call wins).
+pub(crate) fn set_hook_host(host: crate::audit_v2::HostKind) {
+    let _ = HOOK_HOST.set(host);
+}
+
+/// The host this hook process serves.
+pub(crate) fn hook_host() -> crate::audit_v2::HostKind {
+    HOOK_HOST
+        .get()
+        .copied()
+        .unwrap_or(crate::audit_v2::HostKind::ClaudeCode)
+}
+
+/// An adapter's translated event, read in place of stdin (once).
+static EVENT_INPUT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// What the hook handler writes while an adapter captures it.
+static CAPTURE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+
+/// Hand the hook handler `event` as its input, and capture what it writes.
+pub(crate) fn begin_adapted(event: String) {
+    if let Ok(mut slot) = EVENT_INPUT.lock() {
+        *slot = Some(event);
+    }
+    if let Ok(mut slot) = CAPTURE.lock() {
+        *slot = Some(Vec::new());
+    }
+}
+
+/// What the hook handler wrote since [`begin_adapted`].
+pub(crate) fn end_adapted() -> String {
+    let bytes = CAPTURE
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+        .unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn take_event_input() -> Option<String> {
+    EVENT_INPUT.lock().ok().and_then(|mut slot| slot.take())
+}
+
+/// The hook handler's stdout: the real one, or an adapter's capture.
+pub(crate) struct HookOut;
+
+impl io::Write for HookOut {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Ok(mut slot) = CAPTURE.lock()
+            && let Some(captured) = slot.as_mut()
+        {
+            captured.extend_from_slice(buf);
+            return Ok(buf.len());
+        }
+        io::stdout().write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stdout().flush()
+    }
+}
+
+/// The hook handler's stdout ([`HookOut`]).
+pub(crate) fn out() -> HookOut {
+    HookOut
+}
+
+/// The hook event as bounded UTF-8: an adapter's translated event, else
+/// stdin.
+///
+/// # Errors
+///
+/// As [`crate::read_bounded_utf8`].
+pub(crate) fn read_event_utf8(max_bytes: usize) -> Result<(String, String), String> {
+    match take_event_input() {
+        Some(event) if event.len() <= max_bytes => Ok(("stdin".to_owned(), event)),
+        Some(_) => Err(format!(
+            "input `stdin` exceeds {max_bytes}-byte inspection ceiling; refusing"
+        )),
+        None => crate::read_bounded_utf8(None, max_bytes),
+    }
+}
 
 /// Domain tag of a session key ([`session_key`]).
 const SESSION_KEY_DOMAIN: &[u8] = b"redeye-hook-session-v1\0";
@@ -263,7 +348,8 @@ fn hex_string(bytes: &[u8; 32]) -> String {
 
 /// The key a session's state files are named by: `"default"` for no or an
 /// empty `session_id`, else the 64 lowercase hex characters of BLAKE3 over
-/// `"redeye-hook-session-v1\0" || HOST_KIND || "\0" || session_id`. The
+/// `"redeye-hook-session-v1\0" || host || "\0" || session_id`, the host
+/// being [`hook_host`]'s name (`claude-code`, `codex`, `cursor`). The
 /// whole id is hashed, never filtered or cut, so two distinct ids never
 /// share a file.
 #[must_use]
@@ -273,7 +359,7 @@ pub(crate) fn session_key(session_id: Option<&str>) -> String {
         Some(sid) => {
             let mut hasher = blake3::Hasher::new();
             hasher.update(SESSION_KEY_DOMAIN);
-            hasher.update(HOST_KIND.as_bytes());
+            hasher.update(hook_host().name().as_bytes());
             hasher.update(b"\0");
             hasher.update(sid.as_bytes());
             hex_string(&hasher.finalize())
@@ -351,7 +437,8 @@ pub(crate) fn default_hook_audit_path() -> PathBuf {
         },
         PathBuf::from,
     );
-    base.join("audit").join("claude-code.jsonl")
+    base.join("audit")
+        .join(format!("{}.jsonl", hook_host().name()))
 }
 
 /// When this hook invocation started, for `elapsed_us` on its audit records.
@@ -1389,7 +1476,13 @@ pub(crate) fn extract_top_level_session_id(raw: &[u8]) -> Option<String> {
 /// `"session_id"` in O(1) memory even if the payload exceeds `max_bytes` or
 /// contains invalid UTF-8.
 pub(crate) fn read_bounded_hook_stdin(max_bytes: usize) -> BoundedHookInput {
-    let mut stdin = io::stdin().lock();
+    match take_event_input() {
+        Some(event) => read_bounded_hook_from(io::Cursor::new(event.into_bytes()), max_bytes),
+        None => read_bounded_hook_from(io::stdin().lock(), max_bytes),
+    }
+}
+
+fn read_bounded_hook_from(mut stdin: impl io::Read, max_bytes: usize) -> BoundedHookInput {
     let mut scanner = TopLevelSessionIdScanner::new();
     let mut buf = Vec::new();
     let mut chunk = vec![0_u8; 64 * 1024];

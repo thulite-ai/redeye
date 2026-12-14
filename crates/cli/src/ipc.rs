@@ -595,6 +595,27 @@ pub(crate) fn read_frame(
     Ok((header, body))
 }
 
+/// Apply a socket timeout, clamping sub-millisecond remainders to 1 ms so
+/// `timeval` never rounds to `{0, 0}` on Unix.
+fn set_socket_timeout(stream: &UnixStream, left: Duration, write: bool) -> io::Result<()> {
+    let bounded = left.max(Duration::from_millis(1));
+    let res = if write {
+        stream.set_write_timeout(Some(bounded))
+    } else {
+        stream.set_read_timeout(Some(bounded))
+    };
+    match res {
+        Ok(()) => Ok(()),
+        // On macOS, `setsockopt(SO_RCVTIMEO)` returns `EINVAL` on a Unix stream
+        // socket whose peer already closed while unread bytes remain buffered.
+        // Continuing lets `read` drain the buffered reply and observe EOF
+        // without blocking.
+        #[cfg(target_os = "macos")]
+        Err(e) if !write && e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Fill `buf` before `deadline`; the count read (short only at end of
 /// stream).
 fn read_full(
@@ -611,9 +632,7 @@ fn read_full(
         if left.is_zero() {
             return Err(FrameError::Refused(Reason::Deadline));
         }
-        stream
-            .set_read_timeout(Some(left))
-            .map_err(|e| FrameError::Io(e.kind()))?;
+        set_socket_timeout(stream, left, false).map_err(|e| FrameError::Io(e.kind()))?;
         match stream.read(rest) {
             Ok(0) => return Ok(filled),
             Ok(n) => filled = filled.saturating_add(n),
@@ -647,7 +666,7 @@ pub(crate) fn write_frame(
     if left.is_zero() {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    stream.set_write_timeout(Some(left))?;
+    set_socket_timeout(stream, left, true)?;
     stream.write_all(&header.encode())?;
     stream.write_all(body)?;
     stream.flush()

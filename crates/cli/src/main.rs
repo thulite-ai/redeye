@@ -18,6 +18,8 @@ mod exec;
 mod explain_flow;
 mod fsutil;
 mod hook;
+mod hook_adapters;
+mod http_proxy;
 mod ipc;
 mod json;
 mod kit;
@@ -106,16 +108,16 @@ const USAGE: &str = "\
 usage: redeye <command> [args]
 
 commands:
-  scan       Inspect text from a file or stdin (DecodeV5/V6 + Q8 encoder)
-  xray       Show exact raw-byte highlighted spans (X-Ray + OffsetMap)
-  mcp-proxy  Wrap a stdio MCP server with OpenAPPA policy + inspection
-  hook       Claude Code hooks (install, pre/post tool use, prompt submit)
-  bench      Hardware latency, 0-ULP --verify, shrink, replay, compare
-  kit        Verify, inspect, or print download commands for model kits
-  daemon     Resident pinned inference daemon (start, status, reload, stop)
-  policy     Check, explain, compose, simulate, prove or draft a policy
+  scan          Inspect text from a file or stdin (DecodeV5/V6 + Q8 encoder)
+  xray          Show exact raw-byte highlighted spans (X-Ray + OffsetMap)
+  mcp-proxy     Wrap a stdio or loopback HTTP MCP server with OpenAPPA + inspection
+  hook          Agent hooks for Claude Code, Codex CLI, and Cursor
+  bench         Hardware latency, 0-ULP --verify, shrink, replay, compare
+  kit           Verify, inspect, or print download commands for model kits
+  daemon        Resident pinned inference daemon (start, status, reload, stop)
+  policy        Check, explain, compose, simulate, prove, or draft a policy
   explain-flow  Zero-text causal timeline of an audit log or flow state
-  help       Show help for redeye or a subcommand
+  help          Show help for redeye or a subcommand
 
 flags:
   -h, --help     Print this help text
@@ -1080,6 +1082,9 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     let mut audit_schema = audit_v2::AuditSchema::V2;
     let mut require_audit = false;
     let mut child_cmd: Option<&str> = None;
+    let mut transport = "stdio";
+    let mut listen: Option<&str> = None;
+    let mut upstream_url: Option<&str> = None;
     let mut child_args: Vec<String> = Vec::new();
 
     let mut i = 0_usize;
@@ -1098,12 +1103,19 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                 let _ = write!(
                     io::stdout(),
                     concat!(
-                        "usage: redeye mcp-proxy [options] -- <server-cmd> [server-args...]\n\n",
+                        "usage: redeye mcp-proxy [options] -- <server-cmd> [server-args...]\n",
+                        "       redeye mcp-proxy --transport http --listen 127.0.0.1:PORT\n",
+                        "                        --upstream http://127.0.0.1:PORT/mcp [options]\n\n",
                         "Wrap any stdio MCP JSON-RPC 2.0 server with OpenAPPA v2 flow policy,\n",
                         "OutboundDlpV1, and DecodeV5 + local Q8 tool-response inspection.\n",
                         "Auto-discovers an installed model kit unless --no-model is passed.\n\n",
                         "options:\n",
                         "  --name SERVER          Logical server name for `mcp/<server>/<tool>` contracts\n",
+                        "  --transport stdio|http stdio wraps a server command (default); http proxies a\n",
+                        "                         loopback MCP Streamable HTTP server (POST/GET SSE/DELETE)\n",
+                        "  --listen ADDR          http: listen on a loopback literal (127.0.0.1:PORT, [::1]:PORT)\n",
+                        "  --upstream URL         http: the pinned upstream, http://127.0.0.1:PORT/PATH or\n",
+                        "                         http://[::1]:PORT/PATH (no names, no TLS, no redirects)\n",
                         "  --policy FILE          OpenAPPA v2 TOML policy (default: embedded mcp-default.toml)\n",
                         "  --mode watch|enforce   watch logs without blocking (default); enforce blocks\n",
                         "                         denied/uncontracted calls & replaces flagged results\n",
@@ -1189,6 +1201,19 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                 }
             }
             "--require-audit" => require_audit = true,
+            "--transport" => match next_arg(args, &mut i, arg) {
+                Ok(v @ ("stdio" | "http")) => transport = v,
+                Ok(v) => return usage_err(&format!("--transport `{v}` (expected stdio|http)")),
+                Err(e) => return usage_err(&e),
+            },
+            "--listen" => match next_arg(args, &mut i, arg) {
+                Ok(v) => listen = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--upstream" => match next_arg(args, &mut i, arg) {
+                Ok(v) => upstream_url = Some(v),
+                Err(e) => return usage_err(&e),
+            },
             other => {
                 return usage_err(&format!(
                     "unknown flag `{other}` (use `--` before server cmd)"
@@ -1198,9 +1223,33 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
         i = i.saturating_add(1);
     }
 
-    let Some(cmd) = child_cmd else {
-        return usage_err("missing `-- <server-cmd>`");
+    let http = transport == "http";
+    let http_addrs = if http {
+        if child_cmd.is_some() {
+            return usage_err("--transport http proxies --upstream; it takes no `-- <server-cmd>`");
+        }
+        let (Some(listen), Some(upstream_url)) = (listen, upstream_url) else {
+            return usage_err(
+                "--transport http needs --listen 127.0.0.1:PORT and --upstream http://127.0.0.1:PORT/PATH",
+            );
+        };
+        match (
+            http_proxy::parse_listen(listen),
+            http_proxy::parse_upstream(upstream_url),
+        ) {
+            (Ok(l), Ok(u)) => Some((l, u)),
+            (Err(e), _) | (_, Err(e)) => return usage_err(&e),
+        }
+    } else {
+        if listen.is_some() || upstream_url.is_some() {
+            return usage_err("--listen and --upstream need --transport http");
+        }
+        None
     };
+    let cmd = child_cmd.unwrap_or_default();
+    if !http && child_cmd.is_none() {
+        return usage_err("missing `-- <server-cmd>`");
+    }
     if no_model && profile.is_some() {
         return usage_err("--profile requires a model kit and cannot be combined with --no-model");
     }
@@ -1356,12 +1405,30 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
         audit_session_id: None,
         require_audit,
         audit_v2: (audit_schema == audit_v2::AuditSchema::V2).then(|| {
-            let mut v2 = mcp_proxy::AuditV2Config::new(audit_v2::HostKind::McpStdio, None);
+            let host = if http {
+                audit_v2::HostKind::McpHttp
+            } else {
+                audit_v2::HostKind::McpStdio
+            };
+            let mut v2 = mcp_proxy::AuditV2Config::new(host, None);
             v2.kit_digest = kit_digest;
             v2
         }),
     };
 
+    if let Some((listen, upstream)) = http_addrs {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "redeye mcp-proxy: http on {listen} -> http://{}{} (loopback only; no proxy env, no redirects)",
+            upstream.authority,
+            upstream.path
+        );
+        return match http_proxy::run_http_proxy(cfg, listen, upstream) {
+            Ok(0) => Exit::Clean,
+            Ok(_) => Exit::Refused,
+            Err(e) => refuse_err(&e),
+        };
+    }
     match run_stdio_proxy(cfg, cmd, &child_args) {
         Ok(0) => Exit::Clean,
         Ok(_) => Exit::Refused,
@@ -1374,19 +1441,258 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
 fn cmd_hook(args: &[String]) -> Exit {
     match args.first().map(String::as_str) {
         Some("claude-code") => cmd_hook_claude_code(args.get(1..).unwrap_or(&[])),
+        Some("codex") => cmd_hook_adapter(
+            hook_adapters::InstallHost::Codex,
+            args.get(1..).unwrap_or(&[]),
+        ),
+        Some("cursor") => cmd_hook_adapter(
+            hook_adapters::InstallHost::Cursor,
+            args.get(1..).unwrap_or(&[]),
+        ),
         Some("-h" | "--help") => {
             let _ = writeln!(
                 io::stdout(),
-                "usage: redeye hook claude-code <install|user-prompt-submit|pre-tool-use|post-tool-use> [options]\n\n\
-                 Print Claude Code hook configuration (`install`) or handle hook events on stdin.\n\
-                 Run `redeye hook claude-code <action> --help` for per-action flags."
+                "usage: redeye hook claude-code <install|user-prompt-submit|pre-tool-use|post-tool-use> [options]\n\
+                 \x20      redeye hook codex <install|uninstall|pre-tool-use|post-tool-use> [options]\n\
+                 \x20      redeye hook cursor <install|uninstall|before-shell|before-mcp|after-mcp> [options]\n\n\
+                 Print or install hook configuration, or handle hook events on stdin. Codex and\n\
+                 Cursor events are judged by the same engine as Claude Code's.\n\
+                 Run `redeye hook <host> <action> --help` for per-action flags."
             );
             Exit::Clean
         }
-        _ => usage_err(
-            "usage: redeye hook claude-code <install|user-prompt-submit|pre-tool-use|post-tool-use>",
-        ),
+        _ => usage_err("usage: redeye hook <claude-code|codex|cursor> <action> [options]"),
     }
+}
+
+const HOOK_ADAPTER_USAGE: &str = concat!(
+    "usage: redeye hook codex <install|uninstall> [--preview | --write FILE] [options]\n",
+    "       redeye hook codex <pre-tool-use|post-tool-use> [options]   (event JSON on stdin)\n",
+    "       redeye hook cursor <install|uninstall> [--preview | --write FILE] [options]\n",
+    "       redeye hook cursor <before-shell|before-mcp|after-mcp> [options]\n\n",
+    "install/uninstall:\n",
+    "  --preview              Print the hooks.json that would be written (the default)\n",
+    "  --write FILE           Merge into FILE atomically (Codex: ~/.codex/hooks.json or\n",
+    "                         .codex/hooks.json; Cursor: ~/.cursor/hooks.json or\n",
+    "                         .cursor/hooks.json), keeping the replaced file as FILE.bak.\n",
+    "                         uninstall removes only Redeye's entries (idempotent)\n\n",
+    "options (written into the hook commands; events accept the same):\n",
+    "  --mode watch|enforce, --policy FILE, --kit DIR, --no-model, --profile NAME,\n",
+    "  --audit FILE, --require-audit, --audit-schema v1|v2, --threads N,\n",
+    "  --daemon MODE, --socket PATH\n\n",
+    "Codex cannot ask for approval in PreToolUse: a call the policy would ask about\n",
+    "is denied (fail closed). Cursor entries are installed failClosed; an\n",
+    "afterMCPExecution hook cannot withhold a result, so an alarm narrows the session\n",
+    "and is reported. Sessions are keyed per host; the default audit log is\n",
+    "$REDEYE_HOME/audit/<host>.jsonl.\n"
+);
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "install flag parsing and the event round trip for two hosts"
+)]
+fn cmd_hook_adapter(host: hook_adapters::InstallHost, args: &[String]) -> Exit {
+    use hook_adapters::{CursorEvent, InstallHost, Phase};
+    let Some(action) = args.first().map(String::as_str) else {
+        return usage_err(
+            HOOK_ADAPTER_USAGE
+                .lines()
+                .next()
+                .unwrap_or("usage: redeye hook"),
+        );
+    };
+    let rest = args.get(1..).unwrap_or(&[]);
+    if matches!(action, "-h" | "--help") || rest.iter().any(|a| a == "-h" || a == "--help") {
+        let _ = write!(io::stdout(), "{HOOK_ADAPTER_USAGE}");
+        return Exit::Clean;
+    }
+    let kind = match host {
+        InstallHost::Codex => audit_v2::HostKind::Codex,
+        InstallHost::Cursor => audit_v2::HostKind::Cursor,
+    };
+    hook::set_hook_host(kind);
+    if matches!(action, "install" | "uninstall") {
+        let mut write_path: Option<&str> = None;
+        let mut mode = "watch";
+        let mut policy_path = None;
+        let mut kit_dir = None;
+        let mut profile = None;
+        let mut audit_path = None;
+        let mut no_model = false;
+        let mut require_audit = false;
+        let mut audit_v1 = false;
+        let mut threads = 1_usize;
+        let mut daemon = "off";
+        let mut socket = None;
+        let mut i = 0_usize;
+        while let Some(arg) = rest.get(i).map(String::as_str) {
+            let value = |i: &mut usize| next_arg(rest, i, arg);
+            match arg {
+                "--preview" => write_path = None,
+                "--write" => match value(&mut i) {
+                    Ok(v) => write_path = Some(v),
+                    Err(e) => return usage_err(&e),
+                },
+                "--mode" => match value(&mut i).and_then(|v| parse_mode(v).map(ProxyMode::name)) {
+                    Ok(m) => mode = m,
+                    Err(e) => return usage_err(&e),
+                },
+                "--policy" => match value(&mut i) {
+                    Ok(v) => policy_path = Some(v),
+                    Err(e) => return usage_err(&e),
+                },
+                "--kit" => match value(&mut i) {
+                    Ok(v) => kit_dir = Some(v),
+                    Err(e) => return usage_err(&e),
+                },
+                "--profile" => match value(&mut i) {
+                    Ok(v) => match OperatingProfile::parse(v) {
+                        Some(p) => profile = Some(p.name()),
+                        None => return usage_err("invalid --profile (expected watch|balanced)"),
+                    },
+                    Err(e) => return usage_err(&e),
+                },
+                "--audit" => match value(&mut i) {
+                    Ok(v) => audit_path = Some(v),
+                    Err(e) => return usage_err(&e),
+                },
+                "--audit-schema" => match value(&mut i).and_then(audit_v2::AuditSchema::parse) {
+                    Ok(s) => audit_v1 = s == audit_v2::AuditSchema::V1,
+                    Err(e) => return usage_err(&e),
+                },
+                "--no-model" | "--model-free" => no_model = true,
+                "--require-audit" => require_audit = true,
+                "--threads" => match value(&mut i).and_then(exec::parse_threads) {
+                    Ok(n) => threads = n,
+                    Err(e) => return usage_err(&e),
+                },
+                "--daemon" => match value(&mut i).and_then(DaemonMode::parse) {
+                    Ok(m) => daemon = m.name(),
+                    Err(e) => return usage_err(&e),
+                },
+                "--socket" => match value(&mut i) {
+                    Ok(v) => socket = Some(v),
+                    Err(e) => return usage_err(&e),
+                },
+                other => return usage_err(&format!("unknown hook flag `{other}`")),
+            }
+            i = i.saturating_add(1);
+        }
+        let opts = HookInstallOpts {
+            mode,
+            policy_path,
+            kit_dir,
+            profile,
+            audit_path,
+            no_model,
+            require_audit,
+            threads,
+            daemon,
+            socket,
+            audit_v1,
+        };
+        let add = (action == "install").then_some(&opts);
+        let path = write_path.map(std::path::Path::new);
+        return match hook_adapters::apply(host, path, add, path.is_some()) {
+            Ok(hook_adapters::Applied::Preview(text)) => {
+                let _ = write!(io::stdout(), "{text}");
+                let target = match host {
+                    InstallHost::Codex => "~/.codex/hooks.json",
+                    InstallHost::Cursor => "~/.cursor/hooks.json",
+                };
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "redeye: preview only; nothing was written. Pass `--write {target}` to merge it in (the replaced file is kept as .bak)."
+                );
+                Exit::Clean
+            }
+            Ok(hook_adapters::Applied::Written(backup)) => {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "redeye: {} `{}`{}",
+                    if add.is_some() {
+                        "installed into"
+                    } else {
+                        "removed Redeye's hooks from"
+                    },
+                    write_path.unwrap_or_default(),
+                    backup.map_or_else(String::new, |b| format!(
+                        " (previous file kept at `{}`)",
+                        b.display()
+                    ))
+                );
+                if add.is_some() && host == InstallHost::Codex {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "redeye: Codex runs a changed hook only once you trust it: review it with /hooks."
+                    );
+                }
+                Exit::Clean
+            }
+            Ok(hook_adapters::Applied::Unchanged) => {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "redeye: no Redeye hooks to remove; nothing changed"
+                );
+                Exit::Clean
+            }
+            Err(e) => refuse_err(&e),
+        };
+    }
+    let (phase, cursor) = match (host, action) {
+        (InstallHost::Codex, "pre-tool-use") => (Phase::Pre, None),
+        (InstallHost::Codex, "post-tool-use") => (Phase::Post, None),
+        (InstallHost::Cursor, other) => match CursorEvent::parse(other) {
+            Some(kind) => (
+                if kind == CursorEvent::AfterMcp {
+                    Phase::Post
+                } else {
+                    Phase::Pre
+                },
+                Some(kind),
+            ),
+            None => return usage_err(&format!("unknown cursor hook action `{other}`")),
+        },
+        (InstallHost::Codex, other) => {
+            return usage_err(&format!("unknown codex hook action `{other}`"));
+        }
+    };
+    let raw = match read_bounded_utf8(None, json::MAX_BYTES) {
+        Ok((_, raw)) => raw,
+        // Too big or not UTF-8: the engine reads nothing usable and fails
+        // closed (and audits) as it would on its own stdin.
+        Err(_) => String::from("\u{0}"),
+    };
+    let event = match cursor {
+        None => hook_adapters::from_codex(&raw, phase),
+        Some(kind) => hook_adapters::from_cursor(&raw, kind),
+    };
+    // A malformed event goes to the engine as it came, to fail closed and
+    // be audited there.
+    let engine_input = event
+        .as_ref()
+        .map_or_else(|_| raw.clone(), hook_adapters::HookEvent::engine_json);
+    let engine_action = match phase {
+        Phase::Pre => "pre-tool-use",
+        Phase::Post => "post-tool-use",
+    };
+    let mut engine_args = vec![engine_action.to_owned()];
+    engine_args.extend(rest.iter().cloned());
+    hook::begin_adapted(engine_input);
+    let exit = cmd_hook_claude_code(&engine_args);
+    let engine_out = hook::end_adapted();
+    if exit != Exit::Clean {
+        return exit;
+    }
+    let verdict = hook_adapters::verdict_of(&engine_out, phase);
+    let rendered = match cursor {
+        None => hook_adapters::render_codex(&verdict, phase),
+        Some(kind) => hook_adapters::render_cursor(&verdict, kind),
+    };
+    if !rendered.is_empty() {
+        let _ = writeln!(io::stdout(), "{rendered}");
+    }
+    Exit::Clean
 }
 
 #[allow(
@@ -1402,7 +1708,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
     };
     if matches!(action, "-h" | "--help") {
         let _ = write!(
-            io::stdout(),
+            hook::out(),
             concat!(
                 "usage: redeye hook claude-code <action> [options]\n\n",
                 "actions:\n",
@@ -1455,7 +1761,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
         match arg {
             "-h" | "--help" => {
                 let _ = writeln!(
-                    io::stdout(),
+                    hook::out(),
                     "usage: redeye hook claude-code {action} [--mode watch|enforce] [--policy FILE]\n\
                      \x20      [--kit DIR | --no-model] [--profile watch|balanced] [--audit FILE]\n\
                      \x20      [--require-audit] [--audit-schema v1|v2]\n\n\
@@ -1533,13 +1839,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
         if let Ok(ir) = ir {
             audit_v2::set_hook_context(
                 audit_schema,
-                audit_v2::AuditContext::new(
-                    audit_v2::HostKind::ClaudeCode,
-                    &ir,
-                    None,
-                    None,
-                    hook_seq_start,
-                ),
+                audit_v2::AuditContext::new(hook::hook_host(), &ir, None, None, hook_seq_start),
             );
         }
     }
@@ -1559,7 +1859,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 socket,
                 audit_v1: !audit_v2_on,
             };
-            let _ = write!(io::stdout(), "{}", hook::claude_code_install_snippet(&opts));
+            let _ = write!(hook::out(), "{}", hook::claude_code_install_snippet(&opts));
             let mut err = io::stderr().lock();
             let _ = writeln!(
                 err,
@@ -1597,7 +1897,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             Exit::Clean
         }
         "user-prompt-submit" => {
-            let (_, raw) = match read_bounded_utf8(None, json::MAX_BYTES) {
+            let (_, raw) = match hook::read_event_utf8(json::MAX_BYTES) {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = writeln!(
@@ -1638,7 +1938,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             Exit::Clean
         }
         "pre-tool-use" => {
-            let (_, raw) = match read_bounded_utf8(None, json::MAX_BYTES) {
+            let (_, raw) = match hook::read_event_utf8(json::MAX_BYTES) {
                 Ok(v) => v,
                 Err(e) => {
                     audit_hook_rejection(
@@ -1650,7 +1950,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         &e,
                     );
                     if mode == ProxyMode::Enforce {
-                        let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &e));
+                        let _ = writeln!(hook::out(), "{}", hook::pre_tool_response("deny", &e));
                         return Exit::Clean;
                     }
                     let _ = writeln!(
@@ -1674,7 +1974,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         &msg,
                     );
                     if mode == ProxyMode::Enforce {
-                        let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &msg));
+                        let _ = writeln!(hook::out(), "{}", hook::pre_tool_response("deny", &msg));
                         return Exit::Clean;
                     }
                     let _ = writeln!(
@@ -1700,7 +2000,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         &e,
                     );
                     if mode == ProxyMode::Enforce {
-                        let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &e));
+                        let _ = writeln!(hook::out(), "{}", hook::pre_tool_response("deny", &e));
                         return Exit::Clean;
                     }
                     let _ = writeln!(io::stderr().lock(), "redeye: {e}");
@@ -1716,7 +2016,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             if strict && session_id.is_none_or(str::is_empty) {
                 let msg = "hook event has no session_id; refusing in enforce mode (fail closed)";
                 audit_hook_rejection(&effective_audit, None, "pre_tool_use", raw_tool, mode, msg);
-                let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", msg));
+                let _ = writeln!(hook::out(), "{}", hook::pre_tool_response("deny", msg));
                 return Exit::Clean;
             }
             let (server_name, tool_leaf) = hook::map_claude_tool_pair(raw_tool);
@@ -1741,7 +2041,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 let pb = PathBuf::from(p);
                 if let Err(e) = verify_audit_writable(&pb) {
                     if mode == ProxyMode::Enforce || require_audit {
-                        let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &e));
+                        let _ = writeln!(hook::out(), "{}", hook::pre_tool_response("deny", &e));
                         return Exit::Clean;
                     }
                     let _ = writeln!(io::stderr().lock(), "redeye: {e}");
@@ -1751,7 +2051,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 if let Err(e) = verify_audit_writable(&effective_audit)
                     && require_audit
                 {
-                    let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &e));
+                    let _ = writeln!(hook::out(), "{}", hook::pre_tool_response("deny", &e));
                     return Exit::Clean;
                 }
                 Some(effective_audit.clone())
@@ -1768,7 +2068,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     audit_session_id: Some(hook::safe_session_id(session_id)),
                     require_audit,
                     audit_v2: audit_v2_on.then(|| mcp_proxy::AuditV2Config {
-                        host: audit_v2::HostKind::ClaudeCode,
+                        host: hook::hook_host(),
                         kit_digest: None,
                         session_tag: Some(hook::hook_session_tag(session_id)),
                         seq_start: hook_seq_start.saturating_add(2),
@@ -1819,7 +2119,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         &e,
                     );
                     if mode == ProxyMode::Enforce {
-                        let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &e));
+                        let _ = writeln!(hook::out(), "{}", hook::pre_tool_response("deny", &e));
                         return Exit::Clean;
                     }
                     let _ = writeln!(
@@ -1849,7 +2149,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 let decision = if err_code == -32002 { "ask" } else { "deny" };
                 // Claude Code honors hook JSON on stdout only on exit status 0.
                 let _ = writeln!(
-                    io::stdout(),
+                    hook::out(),
                     "{}",
                     hook::pre_tool_response(decision, &reason)
                 );
@@ -1870,7 +2170,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         &e,
                     );
                     if mode == ProxyMode::Enforce {
-                        let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(&e));
+                        let _ = writeln!(hook::out(), "{}", hook::post_tool_block_response(&e));
                         return Exit::Clean;
                     }
                     let _ = writeln!(io::stderr().lock(), "redeye: {e}");
@@ -1906,7 +2206,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     );
                     if mode == ProxyMode::Enforce {
                         let _ = writeln!(
-                            io::stdout(),
+                            hook::out(),
                             "{}",
                             hook::post_tool_block_response(&format!(
                                 "tool output exceeded Redeye inspection ceiling ({reason})"
@@ -1941,7 +2241,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     ]);
                     let _ = hook::append_hook_audit(&effective_audit, sid.as_deref(), &audit_entry);
                     if mode == ProxyMode::Enforce {
-                        let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(&msg));
+                        let _ = writeln!(hook::out(), "{}", hook::post_tool_block_response(&msg));
                         return Exit::Clean;
                     }
                     let _ = writeln!(
@@ -1965,7 +2265,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 lower_hook_trust(None, &policy_ir, strict);
                 let msg = "hook event has no session_id; refusing in enforce mode (fail closed)";
                 audit_hook_rejection(&effective_audit, None, "post_tool_use", raw_tool, mode, msg);
-                let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(msg));
+                let _ = writeln!(hook::out(), "{}", hook::post_tool_block_response(msg));
                 return Exit::Clean;
             }
             // Settle the call this result answers: its reserved effects
@@ -1989,7 +2289,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     mode,
                     &e,
                 );
-                let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(&e));
+                let _ = writeln!(hook::out(), "{}", hook::post_tool_block_response(&e));
                 return Exit::Clean;
             }
             let saved_task = fs::read_to_string(hook::task_state_path(session_id)).ok();
@@ -2020,7 +2320,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 let _ = hook::append_hook_audit(&effective_audit, session_id, &audit_entry);
                 if mode == ProxyMode::Enforce {
                     let _ = writeln!(
-                        io::stdout(),
+                        hook::out(),
                         "{}",
                         hook::post_tool_block_response(
                             "tool output exceeded 256 KiB Redeye inspection ceiling (fail closed)"
@@ -2057,7 +2357,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     mode,
                     msg,
                 );
-                let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(msg));
+                let _ = writeln!(hook::out(), "{}", hook::post_tool_block_response(msg));
                 return Exit::Clean;
             }
             let t_inspect = Instant::now();
@@ -2078,11 +2378,8 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                                 &e,
                             );
                             if mode == ProxyMode::Enforce {
-                                let _ = writeln!(
-                                    io::stdout(),
-                                    "{}",
-                                    hook::post_tool_block_response(&e)
-                                );
+                                let _ =
+                                    writeln!(hook::out(), "{}", hook::post_tool_block_response(&e));
                                 return Exit::Clean;
                             }
                             let _ = writeln!(io::stderr().lock(), "redeye: {e}");
@@ -2116,8 +2413,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                             &e,
                         );
                         if mode == ProxyMode::Enforce {
-                            let _ =
-                                writeln!(io::stdout(), "{}", hook::post_tool_block_response(&e));
+                            let _ = writeln!(hook::out(), "{}", hook::post_tool_block_response(&e));
                             return Exit::Clean;
                         }
                         let _ = writeln!(io::stderr().lock(), "redeye: {e}");
@@ -2157,7 +2453,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         );
                         if mode == ProxyMode::Enforce {
                             let _ =
-                                writeln!(io::stdout(), "{}", hook::post_tool_block_response(&msg));
+                                writeln!(hook::out(), "{}", hook::post_tool_block_response(&msg));
                             return Exit::Clean;
                         }
                         let _ = writeln!(io::stderr().lock(), "redeye: {msg}");
@@ -2228,7 +2524,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     // reported blocked because its record is missing.
                     lower_hook_trust(session_id, &policy_ir, strict);
                     let _ = writeln!(
-                        io::stdout(),
+                        hook::out(),
                         "{}",
                         hook::post_tool_block_response(&format!(
                             "redeye: audit record could not be durably written (--require-audit): {e}"
@@ -2270,7 +2566,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 if let Err(e) = lock_res
                     && mode == ProxyMode::Enforce
                 {
-                    let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(&e));
+                    let _ = writeln!(hook::out(), "{}", hook::post_tool_block_response(&e));
                     return Exit::Clean;
                 }
             }
@@ -2280,7 +2576,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 // the original result, with this reason beside it. Withholding
                 // the result itself is `redeye mcp-proxy --mode enforce`'s job.
                 let _ = writeln!(
-                    io::stdout(),
+                    hook::out(),
                     "{}",
                     hook::post_tool_block_response(&hook::post_tool_feedback(
                         &reason,

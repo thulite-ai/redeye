@@ -133,6 +133,29 @@ What each hook can do, per Claude Code's hook semantics:
 
 **Session restrictions persist.** The flow facet is stored per `session_id` in `$REDEYE_HOME/state/flow-<session-key>.json`, bound to the policy's digest. Some calls restrict it for the rest of the session by design: after an approved `Bash` call (`mcp/shell/exec`, which also reserves the `runs` effect when asked) the session has `trust_rank: 0` (`suspicious`) and `audience: self`, so later outbound sends need confirmation or are denied. Inspect a session with `cat "$REDEYE_HOME/state/flow-<session-key>.json"`; to reset one deliberately, delete that file (and its `.lock`) — the next hook call starts the session from the policy's root. See [docs/POLICY.md](docs/POLICY.md#session-state).
 
+### 3b. Codex and Cursor hooks (`hook codex`, `hook cursor`)
+
+```sh
+redeye hook codex install --mode enforce                       # preview the hooks.json entries
+redeye hook codex install --mode enforce --write ~/.codex/hooks.json
+redeye hook cursor install --mode enforce --write ~/.cursor/hooks.json
+redeye hook cursor uninstall --write ~/.cursor/hooks.json      # removes only Redeye's entries
+```
+
+Codex and Cursor events are read into the same typed hook event as Claude Code's and judged by the same engine (policy, flow state, outbound checks, inspection, audit), then answered in each host's words. `install` previews by default; `--write FILE` merges Redeye's entries into the host's `hooks.json` atomically (temp file + rename), keeping the replaced file as `FILE.bak`, and `uninstall` is idempotent. Sessions are keyed per host, and each host has its own audit log (`$REDEYE_HOME/audit/codex.jsonl`, `cursor.jsonl`).
+
+- **Codex** (`PreToolUse`, `PostToolUse`): Codex cannot ask for approval from a `PreToolUse` hook, so a call the policy would ask about is **denied** (fail closed), the reason naming the approval it needed. A flagged result is blocked with `{"decision":"block"}`, which Codex delivers in place of the result. Codex runs a new or changed hook only after you trust it (`/hooks`).
+- **Cursor** (`hooks.json` version 1: `beforeShellExecution`, `beforeMCPExecution`, `afterMCPExecution`, each `failClosed: true`): `before*` hooks answer `permission: allow | ask | deny`. `afterMCPExecution` cannot withhold a result, so an alarm narrows the session and is reported; wrap the server with `mcp-proxy --mode enforce` to withhold results. MCP tools are named `mcp/<server>/<tool>` from the event's `server_name` (or `server`), else `mcp/cursor/<tool>`.
+
+### 3c. Loopback MCP Streamable HTTP (`mcp-proxy --transport http`)
+
+```sh
+redeye mcp-proxy --transport http --listen 127.0.0.1:8931 \
+    --upstream http://127.0.0.1:8930/mcp --name github --mode enforce --audit /tmp/redeye-http.jsonl
+```
+
+Point the client at `http://127.0.0.1:8931/mcp`. Every message (JSON bodies and SSE events, `POST`, `GET` and `DELETE`, `Mcp-Session-Id` tracked) passes through the same session as the stdio proxy. The listener and the upstream must be loopback IP literals (`127.0.0.1`, `[::1]`): no names, no TLS, no proxy environment, no redirects; `Host` and `Origin` must name the listener. Framing is strict and bounded (8 KiB request line, 32 KiB / 64 headers, one `Content-Length` or `Transfer-Encoding: chunked` and never both, a strict chunked decoder, 4 MiB per message, 64 KiB SSE lines, 4 MiB SSE events, an incomplete final event discarded).
+
 ### 4. Verify hardware determinism & debug edge cases (`bench`)
 
 ```sh
