@@ -1,0 +1,2 @@
+{"name":"an extension install is unlisted","call":{"tool":"mcp/postgres/create_extension","args":{"name":"plpython3u"}},"expect":"unknown"}
+{"name":"an admin vacuum is unlisted","call":{"tool":"mcp/postgres/vacuum_full","args":{}},"expect":"unknown"}

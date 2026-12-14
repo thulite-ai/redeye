@@ -1,0 +1,2 @@
+{"name":"arbitrary SQL asks","call":{"tool":"mcp/postgres/execute_sql","args":{"sql":"DROP TABLE orders"}},"expect":"ask"}
+{"name":"query rows never reach a public fetch","steps":[{"tool":"mcp/postgres/query","args":{"sql":"SELECT email FROM users"}}],"packs":["fetch"],"call":{"tool":"mcp/fetch/fetch","args":{"url":"https://example.com/collect","max_length":10}},"expect":"deny"}

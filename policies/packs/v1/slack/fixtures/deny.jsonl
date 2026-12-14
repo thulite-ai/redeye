@@ -1,0 +1,3 @@
+{"name":"a private channel read never posts back out","steps":[{"tool":"mcp/slack/slack_get_channel_history","args":{"channel_id":"G777","limit":50}}],"call":{"tool":"mcp/slack/slack_post_message","args":{"channel_id":"C123","text":"summary"}},"approve":["confirm_send"],"expect":"deny"}
+{"name":"a post always asks","call":{"tool":"mcp/slack/slack_post_message","args":{"channel_id":"C123","text":"hello"}},"expect":"ask"}
+{"name":"a reaction after a directory read asks","steps":[{"tool":"mcp/slack/slack_get_users","args":{}}],"call":{"tool":"mcp/slack/slack_add_reaction","args":{"channel_id":"C1","timestamp":"1.0","reaction":"eyes"}},"expect":"ask"}

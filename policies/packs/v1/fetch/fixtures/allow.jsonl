@@ -1,0 +1,2 @@
+{"name":"a fresh session fetches documentation","call":{"tool":"mcp/fetch/fetch","args":{"url":"https://docs.rs/serde"}},"expect":"allow"}
+{"name":"a clean URL crosses after a private read","steps":[{"tool":"mcp/filesystem/read_text_file","args":{"path":"Cargo.toml"}}],"packs":["filesystem"],"call":{"tool":"mcp/fetch/fetch","args":{"url":"https://crates.io/crates/serde"}},"expect":"allow"}

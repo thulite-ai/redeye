@@ -944,8 +944,8 @@ fn hook_claude_code_install_task_persistence_and_enforce() {
     // Hook watch/enforce MUST write zero-text JSONL audit records to $REDEYE_HOME/audit/claude-code.jsonl!
     let hook_audit = fs::read_to_string(dir.join("audit/claude-code.jsonl")).unwrap();
     assert!(
-        hook_audit.contains("\"direction\":\"post_tool_use\"")
-            && hook_audit.contains("\"direction\":\"request\""),
+        hook_audit.contains("\"event_kind\":\"post_tool_use\"")
+            && hook_audit.contains("\"event_kind\":\"tool_call\""),
         "hook audit log missing expected records: {hook_audit}"
     );
     assert!(
@@ -1012,8 +1012,9 @@ fn hook_claude_code_install_task_persistence_and_enforce() {
     }
     let custom_audit_txt = fs::read_to_string(&custom_audit).unwrap();
     assert!(
-        custom_audit_txt.contains("\"direction\":\"pre_tool_use\"")
-            && custom_audit_txt.contains("\"verdict\":\"unknown\""),
+        custom_audit_txt.contains("\"event_kind\":\"pre_tool_use\"")
+            && custom_audit_txt.contains("\"verdict_code\":\"unknown\"")
+            && custom_audit_txt.contains("\"reason\":\"policy-refused\""),
         "watch-mode policy failure must be audited: {custom_audit_txt}"
     );
 
@@ -1388,15 +1389,15 @@ sanitizer = { kind = "outbound_dlp_v1", target = "fetch_url", arguments = ["url"
     let audit_log = fs::read_to_string(&audit).unwrap();
     assert!(audit_log.contains("mcp/demo/web_fetch"), "{audit_log}");
     assert!(
-        audit_log.contains("\"verdict\":\"prepass_only\""),
+        audit_log.contains("\"verdict_code\":\"prepass_only\""),
         "model-free mcp-proxy must log prepass_only: {audit_log}"
     );
     assert!(
-        !audit_log.contains("\"verdict\":\"clean\""),
+        !audit_log.contains("\"verdict_code\":\"clean\""),
         "model-free mcp-proxy must never log clean: {audit_log}"
     );
     assert!(
-        audit_log.contains("4 MiB wire limit"),
+        audit_log.contains("\"reason\":\"frame-oversize\""),
         "oversize frame must be audited: {audit_log}"
     );
     assert!(
@@ -1947,8 +1948,7 @@ fn webfetch_url_and_prompt_after_a_read_are_both_screened() {
     ] {
         let out = pre(&dir, &[], sid, "WebFetch", input);
         assert!(
-            out.contains("\"permissionDecision\":\"deny\"")
-                && out.contains("flow-outbound-secret"),
+            out.contains("\"permissionDecision\":\"deny\"") && out.contains("flow-outbound-secret"),
             "{sid}: {out}"
         );
     }
@@ -1987,21 +1987,27 @@ fn harmless_claude_code_builtins_are_mapped_and_allowed_in_enforce_mode() {
     }
     let audit = fs::read_to_string(dir.join("audit/claude-code.jsonl")).unwrap();
     assert!(
-        audit.contains("\"tool\":\"mcp/claude/todo_write\""),
+        audit.contains("\"tool_id\":\"mcp/claude/todo_write\""),
         "{audit}"
     );
-    assert!(!audit.contains("\"verdict\":\"unknown\""), "{audit}");
+    assert!(!audit.contains("\"verdict_code\":\"unknown\""), "{audit}");
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn hook_audit_records_carry_time_session_triggers_and_reason() {
     let dir = temp_dir("audit-fields");
-    let _ = pre(&dir, &[], "sess-1", "Read", r#"{"file_path":"a"}"#);
+    let _ = pre(
+        &dir,
+        &["--audit-schema", "v1"],
+        "sess-1",
+        "Read",
+        r#"{"file_path":"a"}"#,
+    );
     let (code, _) = hook_run(
         &dir,
         "post-tool-use",
-        &["--no-model"],
+        &["--no-model", "--audit-schema", "v1"],
         r#"{"session_id":"sess-1/../x","tool_name":"Read","tool_response":"plain text"}"#,
     );
     assert_eq!(code, 0);
@@ -2072,12 +2078,17 @@ fn every_hook_refusal_audit_carries_the_full_schema_and_tightens_0644() {
         fs::set_permissions(&audit_path, fs::Permissions::from_mode(0o644)).unwrap();
     }
     // Malformed hook events, PreToolUse and PostToolUse.
-    let (code, _) = hook_run(&dir, "pre-tool-use", &[], r#"{"session_id":"bad-pre","#);
+    let (code, _) = hook_run(
+        &dir,
+        "pre-tool-use",
+        &["--audit-schema", "v1"],
+        r#"{"session_id":"bad-pre","#,
+    );
     assert_eq!(code, 0);
     let (code, _) = hook_run(
         &dir,
         "post-tool-use",
-        &["--no-model"],
+        &["--no-model", "--audit-schema", "v1"],
         r#"{"session_id":"bad-post","#,
     );
     assert_eq!(code, 0);
@@ -2085,7 +2096,7 @@ fn every_hook_refusal_audit_carries_the_full_schema_and_tightens_0644() {
     let (code, out) = hook_run(
         &dir,
         "post-tool-use",
-        &[],
+        &["--audit-schema", "v1"],
         r#"{"session_id":"nokit","tool_name":"Read","tool_response":"text"}"#,
     );
     assert_eq!(code, 0);
@@ -2093,7 +2104,12 @@ fn every_hook_refusal_audit_carries_the_full_schema_and_tightens_0644() {
     // A tool response past the 256 KiB inspection ceiling.
     let big = "a".repeat(300 * 1024);
     let event = format!(r#"{{"session_id":"big","tool_name":"Read","tool_response":"{big}"}}"#);
-    let (code, out) = hook_run(&dir, "post-tool-use", &["--no-model"], &event);
+    let (code, out) = hook_run(
+        &dir,
+        "post-tool-use",
+        &["--no-model", "--audit-schema", "v1"],
+        &event,
+    );
     assert_eq!(code, 0);
     assert!(out.contains("256 KiB"), "{out}");
 

@@ -1,0 +1,2 @@
+{"name":"an unlisted repository deletion is unknown","call":{"tool":"mcp/github/delete_repository","args":{"owner":"octo","repo":"demo"}},"expect":"unknown"}
+{"name":"an unlisted workflow dispatch is unknown","call":{"tool":"mcp/github/run_workflow","args":{"owner":"octo","repo":"demo","workflow_id":"ci.yml"}},"expect":"unknown"}

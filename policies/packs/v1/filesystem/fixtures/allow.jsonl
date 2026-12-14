@@ -1,0 +1,3 @@
+{"name":"read a file","call":{"tool":"mcp/filesystem/read_text_file","args":{"path":"src/main.rs"}},"expect":"allow"}
+{"name":"write after a read in a trusted session","steps":[{"tool":"mcp/filesystem/read_text_file","args":{"path":"src/main.rs"}}],"call":{"tool":"mcp/filesystem/write_file","args":{"path":"src/main.rs","content":"fn main() {}"}},"expect":"allow"}
+{"name":"an approved delete","call":{"tool":"mcp/filesystem/delete_file","args":{"path":"build/tmp.o"}},"approve":["confirm_change"],"expect":"allow"}

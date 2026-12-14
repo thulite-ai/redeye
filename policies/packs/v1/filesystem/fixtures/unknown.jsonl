@@ -1,0 +1,1 @@
+{"name":"an unlisted chmod is unknown","call":{"tool":"mcp/filesystem/chmod","args":{"path":"x","mode":"777"}},"expect":"unknown"}

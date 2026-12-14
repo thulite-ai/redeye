@@ -62,3 +62,55 @@ redeye policy explain policies/mcp-default.toml
 ```
 
 `policy check` validates syntax, bounds, annotator permissions (refusing any annotator that could unlock an effect required by a contract), and prints the canonical `REDEYE-CONTENT-V1` IR digest. `policy explain` renders every contract, requirement, sanitizer, and effect in plain language.
+
+## Starter Packs
+
+`policies/packs/v1/` holds a reviewed `base.toml` and seven starter packs, embedded in the binary: `github`, `filesystem`, `fetch`, `postgres`, `sqlite`, `slack` and `playwright`. Each pack has a `manifest.toml` (name, version, server, upstream, and each tool's argument names), a `contracts.toml` (only `[[policy.tool]]` contracts named `mcp/<server>/<tool>`: a pack never declares an annotator or a wildcard, so it can only add contracts) and `fixtures/{allow,deny,unknown}.jsonl`, one case a line:
+
+```json
+{"name":"comment after a private read","steps":[{"tool":"mcp/filesystem/read_file","args":{"path":"a"}}],"call":{"tool":"mcp/github/add_issue_comment","args":{"owner":"o","repo":"r","issue_number":1,"body":"hi"}},"expect":"deny"}
+```
+
+A step runs as `watch` mode would (its result delta admitted, its effects reserved, and completed unless `"ok": false`); `approve` names human approvals bound to the call, `packs` composes further packs in, and `secrets_flagged` starts the session flagged.
+
+```sh
+redeye policy packs                                     # list them
+redeye policy compose --packs github,filesystem --output redeye-policy.toml
+redeye policy simulate                                  # every built-in fixture
+redeye policy simulate --policy redeye-policy.toml --fixtures my-cases.jsonl
+redeye policy prove --policy redeye-policy.toml         # or default, or packs:a,b
+redeye policy draft --audit ~/.local/share/redeye/audit/claude-code.jsonl --output draft.toml
+```
+
+`compose` refuses an unknown pack, a pack named twice, and two contracts for one tool (the evaluator takes the first match, so a second contract would silently shadow a reviewed one); the result is canonical `appa-v2` TOML, re-imported through `import_v2` and checked to read back to exactly the contracts composed. `--output` writes atomically (a synced sibling temp file renamed into place) and keeps the file it replaces as `<file>.bak`.
+
+`simulate` runs fixture cases and exits 1 if any fails. With `--policy`, a case naming a tool the policy has no contract for is skipped (and an unknown case's own call is allowed to be uncovered); without it each built-in case runs against the base and its own packs.
+
+`draft` reads an audit log (v2, or v1 for the tool names) and emits the base plus the reviewed contracts of only the pack tools the log shows called. A tool no reviewed template covers is never authorized: it stays with the base's wildcard annotator (`unknown`, refused in enforce) and is printed as an unresolved finding by its zero-text id (`tag:<16 hex>` when it is not a known tool), as is a pack tool of a pack you did not select with `--packs`, and a call whose argument names fall outside the template. `draft` exits 1 when any finding is unresolved.
+
+## Policy Prover
+
+`redeye policy prove --policy FILE|default|packs:a,b` enumerates every session state reachable from the policy's root in at most 4 steps (and at most 4,096 distinct states), each step a contract applied as `watch` mode would, and checks, with the evaluator itself and a benign probe of each contract (selectors matched, sanitizer arguments clean):
+
+1. **private-read → external-send denial**: once the audience no longer allows `public`, no sending contract (`sends`, `requires.audience` `public`, or a sanitizer) is allowed unless its sanitizer cleared the crossing or a person is asked;
+2. **untrusted-read → change/send gate**: at the least trusted rank, no contract that declares an effect is allowed silently;
+3. **failed-call effect isolation**: a failed call's effects stay reserved, never completed, and satisfy no later `requires.effects.contains`;
+4. **zero unlocking annotators**;
+5. **approval non-transferability**: an asked call stays asked when the approval offered is for another action, or does not come from a person.
+
+Each counterexample is shrunk by `bench_shrink`'s delta debugger to a 1-minimal trace (no step can be removed and the violation stay) and printed with the trust and audience each step leaves; the command exits 1 when any invariant fails. The bundled default policy and every pack, alone and all seven composed, prove clean.
+
+## Audit Records (`redeye-audit-v2`)
+
+`mcp-proxy` and `hook claude-code` write closed, zero-text `redeye-audit-v2` records by default (`--audit-schema v1` keeps the 0.1.x records, and is required by `--audit-text`). Every record has exactly these keys, in this order: `schema`, `event_seq`, `ts_unix_ms`, `host_kind`, `session_tag`, `call_tag`, `policy_digest`, `kit_digest`, `mode`, `event_kind`, `server_id`, `tool_id`, `arg_count`, `arg_presence_mask`, `arg_type_mask`, `trust_before`, `trust_after`, `audience_before`, `audience_after`, `reserved_effects`, `completed_effects`, `attention`, `verdict_code`, `reason_code`, `reason`, `trigger_mask`, `triggers`, `sanitizer_kind`, `sanitizer_result`, `outbound_finding`, `network_mask`, `bytes_bucket`, `elapsed_us`.
+
+No value is free text. Session and call ids are 16-hex BLAKE3 tags; a tool or server is written by its canonical name only when the policy or a starter pack names it, else as `tag:<16 hex>`; arguments appear only as a count, a presence mask over a fixed vocabulary of 31 common argument names (bit 31: any other) and a type mask; trust ranks, audiences, effects and marks use the policy's own names; `reason` is a name from a closed register (`reason_code` its number); sizes are a power-of-two `bytes_bucket`. The v1 words (`reason` text, `tool`, `method`, `session_id`) are read only to classify, never copied. A record written before any session state was read (a refusal) has null facet fields.
+
+## Explaining a Flow
+
+```sh
+redeye explain-flow --audit ~/.local/share/redeye/audit/claude-code.jsonl [--session TAG]
+redeye explain-flow --flow-state ~/.local/share/redeye/state/flow-<key>.json [--policy FILE]
+```
+
+From v2 records, `explain-flow` prints each session's calls and results in order, marks every event that lowered trust or narrowed the audience, and for each held call says why: which rule held it and which earlier tool narrowed the authority it needed (for example `the audience is self since #12 (mcp/filesystem/read_file)`). Only the closed schema's vocabulary is printed; a field holding anything else prints as `?`. From a hook's flow state it prints the session's trust, audience, completed and reserved effects, and what each contract of the policy would meet from there.

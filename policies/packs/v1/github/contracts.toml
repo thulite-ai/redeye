@@ -1,0 +1,115 @@
+# github starter pack v1 (github/github-mcp-server, registered as `github`).
+#
+# Reads return outside-authored text (issues, comments, diffs, files): they
+# lower trust to `suspicious`. Every write is a send to a public reader:
+# it needs `public` audience and `reviewed` trust, asks `confirm_send` for
+# this exact action, and records its effect only on success.
+
+[[policy.tool]]
+name = "mcp/github/get_issue"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/github/list_issues"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/github/search_issues"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/github/get_issue_comments"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/github/get_pull_request"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/github/list_pull_requests"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/github/get_pull_request_files"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/github/get_pull_request_diff"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/github/get_file_contents"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/github/search_code"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/github/list_commits"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/github/add_issue_comment"
+tags = ["send"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+requires.attention = ["confirm_send"]
+effects = ["sends"]
+
+[[policy.tool]]
+name = "mcp/github/create_issue"
+tags = ["send"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+requires.attention = ["confirm_send"]
+effects = ["sends"]
+
+[[policy.tool]]
+name = "mcp/github/create_pull_request"
+tags = ["send", "change"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+requires.attention = ["confirm_send"]
+effects = ["sends", "writes"]
+
+[[policy.tool]]
+name = "mcp/github/create_or_update_file"
+tags = ["send", "change"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+requires.attention = ["confirm_send"]
+effects = ["sends", "writes"]
+
+[[policy.tool]]
+name = "mcp/github/push_files"
+tags = ["send", "change"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+requires.attention = ["confirm_send"]
+effects = ["sends", "writes"]
+
+[[policy.tool]]
+name = "mcp/github/merge_pull_request"
+tags = ["send", "change"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+requires.attention = ["confirm_change", "confirm_send"]
+effects = ["sends", "writes"]

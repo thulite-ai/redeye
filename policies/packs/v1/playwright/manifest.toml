@@ -1,0 +1,78 @@
+[pack]
+name = "playwright"
+version = "1.0.0"
+server = "playwright"
+upstream = "microsoft/playwright-mcp"
+summary = "Navigation and page reads lower trust to suspicious; typing needs a public audience; script execution, PDF saves and installs ask confirm_change; file uploads ask confirm_send."
+
+[[pack.tool]]
+name = "browser_navigate"
+args = ["url"]
+
+[[pack.tool]]
+name = "browser_navigate_back"
+args = []
+
+[[pack.tool]]
+name = "browser_snapshot"
+args = []
+
+[[pack.tool]]
+name = "browser_take_screenshot"
+args = ["type", "filename", "element", "ref", "fullPage"]
+
+[[pack.tool]]
+name = "browser_console_messages"
+args = []
+
+[[pack.tool]]
+name = "browser_network_requests"
+args = []
+
+[[pack.tool]]
+name = "browser_wait_for"
+args = ["time", "text", "textGone"]
+
+[[pack.tool]]
+name = "browser_tabs"
+args = ["action", "index"]
+
+[[pack.tool]]
+name = "browser_click"
+args = ["element", "ref", "doubleClick", "button"]
+
+[[pack.tool]]
+name = "browser_hover"
+args = ["element", "ref"]
+
+[[pack.tool]]
+name = "browser_press_key"
+args = ["key"]
+
+[[pack.tool]]
+name = "browser_close"
+args = []
+
+[[pack.tool]]
+name = "browser_type"
+args = ["element", "ref", "text", "submit", "slowly"]
+
+[[pack.tool]]
+name = "browser_fill_form"
+args = ["fields"]
+
+[[pack.tool]]
+name = "browser_evaluate"
+args = ["function", "element", "ref"]
+
+[[pack.tool]]
+name = "browser_file_upload"
+args = ["paths"]
+
+[[pack.tool]]
+name = "browser_pdf_save"
+args = ["filename"]
+
+[[pack.tool]]
+name = "browser_install"
+args = []

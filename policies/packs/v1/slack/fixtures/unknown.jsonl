@@ -1,0 +1,1 @@
+{"name":"an unlisted file upload is unknown","call":{"tool":"mcp/slack/slack_upload_file","args":{"channel_id":"C1","path":"/etc/hosts"}},"expect":"unknown"}

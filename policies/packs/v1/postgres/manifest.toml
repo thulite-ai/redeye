@@ -1,0 +1,30 @@
+[pack]
+name = "postgres"
+version = "1.0.0"
+server = "postgres"
+upstream = "modelcontextprotocol/servers (postgres) and Postgres MCP Pro"
+summary = "Read-only queries and catalog reads narrow the audience to self; arbitrary SQL always asks confirm_change; extension and admin operations are unlisted (refused in enforce)."
+
+[[pack.tool]]
+name = "query"
+args = ["sql"]
+
+[[pack.tool]]
+name = "list_schemas"
+args = []
+
+[[pack.tool]]
+name = "list_objects"
+args = ["schema_name", "object_type"]
+
+[[pack.tool]]
+name = "get_object_details"
+args = ["schema_name", "object_name", "object_type"]
+
+[[pack.tool]]
+name = "explain_query"
+args = ["sql", "analyze", "hypothetical_indexes"]
+
+[[pack.tool]]
+name = "execute_sql"
+args = ["sql"]

@@ -1,0 +1,74 @@
+[pack]
+name = "github"
+version = "1.0.0"
+server = "github"
+upstream = "github/github-mcp-server"
+summary = "Repository, issue and pull-request reads lower trust to suspicious; comments, writes and merges each need public audience, reviewed trust and confirm_send."
+
+[[pack.tool]]
+name = "get_issue"
+args = ["owner", "repo", "issue_number"]
+
+[[pack.tool]]
+name = "list_issues"
+args = ["owner", "repo", "state", "labels", "sort", "direction", "since", "page", "perPage"]
+
+[[pack.tool]]
+name = "search_issues"
+args = ["query", "sort", "order", "page", "perPage"]
+
+[[pack.tool]]
+name = "get_issue_comments"
+args = ["owner", "repo", "issue_number", "page", "perPage"]
+
+[[pack.tool]]
+name = "get_pull_request"
+args = ["owner", "repo", "pull_number"]
+
+[[pack.tool]]
+name = "list_pull_requests"
+args = ["owner", "repo", "state", "head", "base", "sort", "direction", "page", "perPage"]
+
+[[pack.tool]]
+name = "get_pull_request_files"
+args = ["owner", "repo", "pull_number"]
+
+[[pack.tool]]
+name = "get_pull_request_diff"
+args = ["owner", "repo", "pull_number"]
+
+[[pack.tool]]
+name = "get_file_contents"
+args = ["owner", "repo", "path", "ref", "branch"]
+
+[[pack.tool]]
+name = "search_code"
+args = ["query", "sort", "order", "page", "perPage"]
+
+[[pack.tool]]
+name = "list_commits"
+args = ["owner", "repo", "sha", "page", "perPage"]
+
+[[pack.tool]]
+name = "add_issue_comment"
+args = ["owner", "repo", "issue_number", "body"]
+
+[[pack.tool]]
+name = "create_issue"
+args = ["owner", "repo", "title", "body", "labels", "assignees"]
+
+[[pack.tool]]
+name = "create_pull_request"
+args = ["owner", "repo", "title", "body", "head", "base", "draft"]
+
+[[pack.tool]]
+name = "create_or_update_file"
+args = ["owner", "repo", "path", "content", "message", "branch", "sha"]
+
+[[pack.tool]]
+name = "push_files"
+args = ["owner", "repo", "branch", "files", "message"]
+
+[[pack.tool]]
+name = "merge_pull_request"
+args = ["owner", "repo", "pull_number", "commit_title", "commit_message", "merge_method"]

@@ -1,0 +1,4 @@
+{"name":"a second fetch after an outside read asks","steps":[{"tool":"mcp/fetch/fetch","args":{"url":"https://example.com/a"}}],"call":{"tool":"mcp/fetch/fetch","args":{"url":"https://example.com/b"}},"expect":"ask"}
+{"name":"a private host after a private read is refused","steps":[{"tool":"mcp/filesystem/read_text_file","args":{"path":".env"}}],"packs":["filesystem"],"call":{"tool":"mcp/fetch/fetch","args":{"url":"http://192.168.1.5/admin"}},"expect":"deny"}
+{"name":"a credential in a fresh session is vetoed","call":{"tool":"mcp/fetch/fetch","args":{"url":"https://example.com/?password=hunter2"}},"expect":"deny"}
+{"name":"an unnamed argument cannot cross","steps":[{"tool":"mcp/filesystem/read_text_file","args":{"path":"Cargo.toml"}}],"packs":["filesystem"],"call":{"tool":"mcp/fetch/fetch","args":{"url":"https://docs.rs/serde","max_length":5000}},"expect":"deny"}

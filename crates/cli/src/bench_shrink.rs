@@ -423,6 +423,49 @@ fn ddmin_stage<F>(
     }
 }
 
+/// Delta-debug a list of units down to a 1-minimal sublist that `keep`
+/// still holds for: no single unit can be removed and `keep` stay true.
+/// Deterministic (no shuffle); at most `BUDGET_MAX` evaluations. Used for
+/// counterexample traces (`redeye policy prove`), whose units are steps.
+pub(crate) fn minimize_units<T: Clone, F>(mut units: Vec<T>, mut keep: F) -> Vec<T>
+where
+    F: FnMut(&[T]) -> bool,
+{
+    let mut evals = 0_usize;
+    let mut n = 2_usize;
+    while !units.is_empty() && evals < BUDGET_MAX {
+        let len = units.len();
+        let ranges = partition_ranges(len, n.min(len));
+        let mut reduced = false;
+        for &(start, end) in &ranges {
+            if evals >= BUDGET_MAX {
+                break;
+            }
+            let mut next = Vec::with_capacity(len.saturating_sub(end.saturating_sub(start)));
+            if let Some(head) = units.get(..start) {
+                next.extend_from_slice(head);
+            }
+            if let Some(tail) = units.get(end..) {
+                next.extend_from_slice(tail);
+            }
+            evals = evals.saturating_add(1);
+            if keep(&next) {
+                units = next;
+                n = n.saturating_sub(1).max(2);
+                reduced = true;
+                break;
+            }
+        }
+        if !reduced {
+            if n >= len {
+                break;
+            }
+            n = n.saturating_mul(2).min(len);
+        }
+    }
+    units
+}
+
 fn partition_ranges(len: usize, chunks: usize) -> Vec<(usize, usize)> {
     let chunks = chunks.max(1).min(len);
     let base = len.checked_div(chunks).unwrap_or(0);

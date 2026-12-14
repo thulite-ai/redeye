@@ -1,0 +1,1 @@
+{"name":"an unlisted attach is unknown","call":{"tool":"mcp/sqlite/attach_database","args":{"path":"/tmp/other.db"}},"expect":"unknown"}

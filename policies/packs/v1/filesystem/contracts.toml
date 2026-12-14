@@ -1,0 +1,94 @@
+# filesystem starter pack v1 (modelcontextprotocol filesystem server,
+# registered as `filesystem`).
+#
+# What a read returns is private: it narrows the audience to `self`, so a
+# later public send is refused unless a sanitizer clears it. Workspace text
+# keeps trust (the result inspector reads it); a write needs `reviewed`
+# trust or a `confirm_change` approval; a move or delete always asks.
+
+[[policy.tool]]
+name = "mcp/filesystem/read_file"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/filesystem/read_text_file"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/filesystem/read_media_file"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/filesystem/read_multiple_files"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/filesystem/list_directory"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/filesystem/list_directory_with_sizes"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/filesystem/directory_tree"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/filesystem/search_files"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/filesystem/get_file_info"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/filesystem/list_allowed_directories"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/filesystem/write_file"
+tags = ["change"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+effects = ["writes"]
+
+[[policy.tool]]
+name = "mcp/filesystem/edit_file"
+tags = ["change"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+effects = ["writes"]
+
+[[policy.tool]]
+name = "mcp/filesystem/create_directory"
+tags = ["change"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+effects = ["writes"]
+
+[[policy.tool]]
+name = "mcp/filesystem/move_file"
+tags = ["change"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+requires.attention = ["confirm_change"]
+effects = ["writes", "deletes"]
+
+[[policy.tool]]
+name = "mcp/filesystem/delete_file"
+tags = ["change"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+requires.attention = ["confirm_change"]
+effects = ["deletes"]

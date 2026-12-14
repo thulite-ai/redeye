@@ -1,0 +1,10 @@
+[pack]
+name = "fetch"
+version = "1.0.0"
+server = "fetch"
+upstream = "modelcontextprotocol/servers (src/fetch)"
+summary = "Fetches need a public audience and lower trust to suspicious; after a private read the URL must pass OutboundDlpV1 (and a fetch with other arguments is refused)."
+
+[[pack.tool]]
+name = "fetch"
+args = ["url", "max_length", "start_index", "raw"]

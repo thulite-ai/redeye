@@ -1,0 +1,3 @@
+{"name":"list channels","call":{"tool":"mcp/slack/slack_list_channels","args":{"limit":20}},"expect":"allow"}
+{"name":"an approved post in a fresh session","call":{"tool":"mcp/slack/slack_post_message","args":{"channel_id":"C123","text":"Deploy finished."}},"approve":["confirm_send"],"expect":"allow"}
+{"name":"a reaction in a trusted session","call":{"tool":"mcp/slack/slack_add_reaction","args":{"channel_id":"C123","timestamp":"1700000000.0001","reaction":"thumbsup"}},"expect":"allow"}

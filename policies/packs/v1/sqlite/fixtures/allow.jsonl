@@ -1,0 +1,3 @@
+{"name":"a read query","call":{"tool":"mcp/sqlite/read_query","args":{"query":"SELECT * FROM notes LIMIT 5"}},"expect":"allow"}
+{"name":"an approved write","call":{"tool":"mcp/sqlite/write_query","args":{"query":"DELETE FROM notes WHERE id = 3"}},"approve":["confirm_change"],"expect":"allow"}
+{"name":"an insight memo in a trusted session","call":{"tool":"mcp/sqlite/append_insight","args":{"insight":"Sales peak on Fridays."}},"expect":"allow"}

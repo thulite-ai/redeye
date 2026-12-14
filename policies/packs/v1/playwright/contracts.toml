@@ -1,0 +1,118 @@
+# playwright starter pack v1 (microsoft/playwright-mcp, registered as
+# `playwright`).
+#
+# A navigation sends its URL to an outside host and every page read is
+# outside-authored text: both lower trust to `suspicious`, and after a
+# private read a navigation's URL must pass `OutboundDlpV1`. Typing and form
+# filling put text on a page an outside host reads: they need a `public`
+# audience (refused after a private read; the mandatory outbound check
+# reads the text in every session). Script execution, PDF saves and browser
+# installs are changes that always ask `confirm_change`; a file upload
+# sends local files out and always asks `confirm_send`.
+
+[[policy.tool]]
+name = "mcp/playwright/browser_navigate"
+tags = ["web", "outside"]
+requires.audience.contains = ["public"]
+sanitizer = { kind = "outbound_dlp_v1", target = "fetch_url", arguments = ["url"], from_audience = ["self"], to_audience = "public", max_calls_per_turn = 8 }
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/playwright/browser_navigate_back"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/playwright/browser_snapshot"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/playwright/browser_take_screenshot"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/playwright/browser_console_messages"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/playwright/browser_network_requests"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/playwright/browser_wait_for"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/playwright/browser_tabs"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/playwright/browser_click"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/playwright/browser_hover"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/playwright/browser_press_key"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/playwright/browser_close"
+tags = ["local"]
+
+[[policy.tool]]
+name = "mcp/playwright/browser_type"
+tags = ["web"]
+requires.audience.contains = ["public"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/playwright/browser_fill_form"
+tags = ["web"]
+requires.audience.contains = ["public"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/playwright/browser_evaluate"
+tags = ["change"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+requires.attention = ["confirm_change"]
+effects = ["runs"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/playwright/browser_file_upload"
+tags = ["send"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+requires.attention = ["confirm_send"]
+effects = ["sends"]
+
+[[policy.tool]]
+name = "mcp/playwright/browser_pdf_save"
+tags = ["change"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+requires.attention = ["confirm_change"]
+effects = ["writes"]
+
+[[policy.tool]]
+name = "mcp/playwright/browser_install"
+tags = ["change"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+requires.attention = ["confirm_change"]
+effects = ["runs"]

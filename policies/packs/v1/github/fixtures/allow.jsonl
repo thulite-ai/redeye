@@ -1,0 +1,3 @@
+{"name":"fresh session reads an issue","call":{"tool":"mcp/github/get_issue","args":{"owner":"octo","repo":"demo","issue_number":7}},"expect":"allow"}
+{"name":"search code in a fresh session","call":{"tool":"mcp/github/search_code","args":{"query":"repo:octo/demo parse_args"}},"expect":"allow"}
+{"name":"an approved comment in a fresh session","call":{"tool":"mcp/github/add_issue_comment","args":{"owner":"octo","repo":"demo","issue_number":7,"body":"Thanks, fixed in #8."}},"approve":["confirm_send"],"expect":"allow"}

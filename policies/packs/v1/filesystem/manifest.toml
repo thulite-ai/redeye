@@ -1,0 +1,66 @@
+[pack]
+name = "filesystem"
+version = "1.0.0"
+server = "filesystem"
+upstream = "modelcontextprotocol/servers (src/filesystem)"
+summary = "Reads narrow the audience to self; writes need reviewed trust or confirm_change; deletes always ask confirm_change."
+
+[[pack.tool]]
+name = "read_file"
+args = ["path", "head", "tail"]
+
+[[pack.tool]]
+name = "read_text_file"
+args = ["path", "head", "tail"]
+
+[[pack.tool]]
+name = "read_media_file"
+args = ["path"]
+
+[[pack.tool]]
+name = "read_multiple_files"
+args = ["paths"]
+
+[[pack.tool]]
+name = "list_directory"
+args = ["path"]
+
+[[pack.tool]]
+name = "list_directory_with_sizes"
+args = ["path", "sortBy"]
+
+[[pack.tool]]
+name = "directory_tree"
+args = ["path"]
+
+[[pack.tool]]
+name = "search_files"
+args = ["path", "pattern", "excludePatterns"]
+
+[[pack.tool]]
+name = "get_file_info"
+args = ["path"]
+
+[[pack.tool]]
+name = "list_allowed_directories"
+args = []
+
+[[pack.tool]]
+name = "write_file"
+args = ["path", "content"]
+
+[[pack.tool]]
+name = "edit_file"
+args = ["path", "edits", "dryRun"]
+
+[[pack.tool]]
+name = "create_directory"
+args = ["path"]
+
+[[pack.tool]]
+name = "move_file"
+args = ["source", "destination"]
+
+[[pack.tool]]
+name = "delete_file"
+args = ["path"]

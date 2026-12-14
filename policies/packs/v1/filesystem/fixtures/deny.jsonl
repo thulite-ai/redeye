@@ -1,0 +1,3 @@
+{"name":"a delete always asks","call":{"tool":"mcp/filesystem/delete_file","args":{"path":"build/tmp.o"}},"expect":"ask"}
+{"name":"a write after an untrusted read asks","steps":[{"tool":"mcp/fetch/fetch","args":{"url":"https://example.com/readme"}}],"call":{"tool":"mcp/filesystem/write_file","args":{"path":"x","content":"y"}},"packs":["fetch"],"expect":"ask"}
+{"name":"a move asks","call":{"tool":"mcp/filesystem/move_file","args":{"source":"a","destination":"b"}},"expect":"ask"}

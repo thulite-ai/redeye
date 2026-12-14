@@ -9,17 +9,22 @@
 //! UTF-8, wherever it stands, is refused with 2 before anything else is read.
 #![forbid(unsafe_code)]
 
+mod audit_v2;
 mod bench;
 mod bench_compare;
 mod bench_shrink;
 mod daemon;
 mod exec;
+mod explain_flow;
+mod fsutil;
 mod hook;
 mod ipc;
 mod json;
 mod kit;
 mod mcp_proxy;
+mod packs;
 mod policy;
+mod policy_prove;
 mod render;
 
 use std::ffi::OsString;
@@ -101,14 +106,15 @@ const USAGE: &str = "\
 usage: redeye <command> [args]
 
 commands:
-  scan       Inspect text from a file or stdin (DecodeV5 + Q8 encoder)
+  scan       Inspect text from a file or stdin (DecodeV5/V6 + Q8 encoder)
   xray       Show exact raw-byte highlighted spans (X-Ray + OffsetMap)
   mcp-proxy  Wrap a stdio MCP server with OpenAPPA policy + inspection
   hook       Claude Code hooks (install, pre/post tool use, prompt submit)
   bench      Hardware latency, 0-ULP --verify, shrink, replay, compare
   kit        Verify, inspect, or print download commands for model kits
   daemon     Resident pinned inference daemon (start, status, reload, stop)
-  policy     Check or explain an OpenAPPA v2 policy file
+  policy     Check, explain, compose, simulate, prove or draft a policy
+  explain-flow  Zero-text causal timeline of an audit log or flow state
   help       Show help for redeye or a subcommand
 
 flags:
@@ -293,6 +299,7 @@ fn run(args: &[String]) -> Exit {
         "kit" => cmd_kit(rest),
         "daemon" => cmd_daemon(rest),
         "policy" => cmd_policy(rest),
+        "explain-flow" => cmd_explain_flow(rest),
         _ => {
             let _ = write!(io::stderr().lock(), "{USAGE}");
             Exit::Usage
@@ -1070,6 +1077,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     let mut socket: Option<&str> = None;
     let mut audit_path: Option<PathBuf> = None;
     let mut audit_text = false;
+    let mut audit_schema = audit_v2::AuditSchema::V2;
     let mut require_audit = false;
     let mut child_cmd: Option<&str> = None;
     let mut child_args: Vec<String> = Vec::new();
@@ -1110,7 +1118,10 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                         "  --audit FILE           Append zero-text JSONL audit records (verified at startup;\n",
                         "                         owner-only 0600; ts_unix_ms, elapsed_us, verdict, triggers,\n",
                         "                         reason). Audit logging is OFF unless --audit is passed.\n",
-                        "  --audit-text           Include raw text/decoded spans in audit JSONL (opt-in)\n",
+                        "  --audit-schema v1|v2   Audit record schema (default v2: closed, zero-text\n",
+                        "                         redeye-audit-v2 records; v1: the 0.1.x records)\n",
+                        "  --audit-text           Include raw text/decoded spans in audit JSONL (opt-in;\n",
+                        "                         needs --audit-schema v1)\n",
                         "  --require-audit        Refuse (never forward) any frame whose audit record cannot\n",
                         "                         be written and synced (needs --audit)\n\n",
                         "Discovery responses (initialize, tools/list, prompts/list, resources/list) are\n",
@@ -1171,6 +1182,12 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                 Err(e) => return usage_err(&e),
             },
             "--audit-text" => audit_text = true,
+            "--audit-schema" => {
+                match next_arg(args, &mut i, arg).and_then(audit_v2::AuditSchema::parse) {
+                    Ok(v) => audit_schema = v,
+                    Err(e) => return usage_err(&e),
+                }
+            }
             "--require-audit" => require_audit = true,
             other => {
                 return usage_err(&format!(
@@ -1189,6 +1206,11 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     }
     if require_audit && audit_path.is_none() {
         return usage_err("--require-audit needs --audit FILE");
+    }
+    if audit_text && audit_schema == audit_v2::AuditSchema::V2 {
+        return usage_err(
+            "--audit-text writes tool text, which the zero-text v2 schema never carries; pass --audit-schema v1 with it",
+        );
     }
 
     if let Some(ref p) = audit_path
@@ -1233,6 +1255,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     }
 
     let model_used = resolved_kit.is_some();
+    let mut kit_digest: Option<String> = None;
     let (inspector_label, inspector) = if let Some(dir) = resolved_kit {
         let backend = match select_backend(backend_arg) {
             Ok(b) => b,
@@ -1242,6 +1265,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
             Ok(k) => Arc::new(k),
             Err(e) => return refuse_err(&e),
         };
+        kit_digest = Some(loaded.card_digest_hex());
         let label = format!(
             "{} ({}, profile={})",
             loaded.card_name(),
@@ -1331,6 +1355,11 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
         inspector,
         audit_session_id: None,
         require_audit,
+        audit_v2: (audit_schema == audit_v2::AuditSchema::V2).then(|| {
+            let mut v2 = mcp_proxy::AuditV2Config::new(audit_v2::HostKind::McpStdio, None);
+            v2.kit_digest = kit_digest;
+            v2
+        }),
     };
 
     match run_stdio_proxy(cfg, cmd, &child_args) {
@@ -1397,6 +1426,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 "  --profile NAME         Operating cut: watch or balanced\n",
                 "  --audit FILE           Zero-text JSONL audit path (default: $REDEYE_HOME/audit/claude-code.jsonl)\n",
                 "  --require-audit        Fail closed (deny / block) when an audit record cannot be durably written\n",
+                "  --audit-schema v1|v2   Audit record schema (default v2: closed, zero-text redeye-audit-v2)\n",
                 "  --threads N            post-tool-use: encoder worker threads 1..=16 (default 1)\n",
                 "  --daemon MODE          post-tool-use: off (default) | auto | require (resident daemon)\n",
                 "  --socket PATH          post-tool-use: daemon socket (default $XDG_RUNTIME_DIR/redeye/v1.sock)\n\n",
@@ -1415,6 +1445,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
     let mut audit_arg: Option<&str> = None;
     let mut no_model = false;
     let mut require_audit = false;
+    let mut audit_schema = audit_v2::AuditSchema::V2;
     let mut threads = 1_usize;
     let mut daemon_mode = DaemonMode::Off;
     let mut socket: Option<&str> = None;
@@ -1427,7 +1458,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     io::stdout(),
                     "usage: redeye hook claude-code {action} [--mode watch|enforce] [--policy FILE]\n\
                      \x20      [--kit DIR | --no-model] [--profile watch|balanced] [--audit FILE]\n\
-                     \x20      [--require-audit]\n\n\
+                     \x20      [--require-audit] [--audit-schema v1|v2]\n\n\
                      Default zero-text audit log: $REDEYE_HOME/audit/claude-code.jsonl\n\
                      Session state dir (mode 0700/0600): $REDEYE_HOME/state/"
                 );
@@ -1461,6 +1492,12 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             },
             "--no-model" | "--model-free" => no_model = true,
             "--require-audit" => require_audit = true,
+            "--audit-schema" => {
+                match next_arg(rest, &mut i, arg).and_then(audit_v2::AuditSchema::parse) {
+                    Ok(v) => audit_schema = v,
+                    Err(e) => return usage_err(&e),
+                }
+            }
             "--threads" => match next_arg(rest, &mut i, arg).and_then(exec::parse_threads) {
                 Ok(n) => threads = n,
                 Err(e) => return usage_err(&e),
@@ -1484,6 +1521,28 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
 
     let effective_audit = audit_arg.map_or_else(hook::default_hook_audit_path, PathBuf::from);
     let strict = mode == ProxyMode::Enforce;
+    // One hook event per process: `event_seq` counts on from the clock's
+    // microseconds, so a session's records order across processes.
+    let hook_seq_start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+        .saturating_mul(4);
+    let audit_v2_on = audit_schema == audit_v2::AuditSchema::V2;
+    if audit_v2_on && action != "install" {
+        let ir = load_hook_policy(policy_path).or_else(|_| packs::base_ir());
+        if let Ok(ir) = ir {
+            audit_v2::set_hook_context(
+                audit_schema,
+                audit_v2::AuditContext::new(
+                    audit_v2::HostKind::ClaudeCode,
+                    &ir,
+                    None,
+                    None,
+                    hook_seq_start,
+                ),
+            );
+        }
+    }
 
     match action {
         "install" => {
@@ -1498,6 +1557,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 threads,
                 daemon: daemon_mode.name(),
                 socket,
+                audit_v1: !audit_v2_on,
             };
             let _ = write!(io::stdout(), "{}", hook::claude_code_install_snippet(&opts));
             let mut err = io::stderr().lock();
@@ -1707,9 +1767,16 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     inspector: model_free_inspector(),
                     audit_session_id: Some(hook::safe_session_id(session_id)),
                     require_audit,
+                    audit_v2: audit_v2_on.then(|| mcp_proxy::AuditV2Config {
+                        host: audit_v2::HostKind::ClaudeCode,
+                        kit_digest: None,
+                        session_tag: Some(hook::hook_session_tag(session_id)),
+                        seq_start: hook_seq_start.saturating_add(2),
+                    }),
                 };
                 let mut session =
                     ProxySession::with_flow_state(&cfg, flow.trajectory.clone(), flow.sanitize)?;
+                session.set_audit_call_id(tool_use_id);
                 let (_, reply) = session.handle_client_line(&rpc_line, &cfg.inspector);
                 if reply.is_some() {
                     // An asked call may still run once the person approves:
@@ -1905,11 +1972,13 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             // complete only on a reported success for the same tool_use_id.
             let tool_use_id = event.get("tool_use_id").and_then(Value::as_str);
             let succeeded = hook::tool_response_succeeded(&event);
-            if let Err(e) =
+            let settled_flow =
                 hook::PersistedFlow::with_locked(session_id, &policy_ir, strict, |flow| {
                     let settled = flow.settle_call(tool_use_id, succeeded);
-                    Ok(((), settled))
-                })
+                    Ok((flow.trajectory.clone(), settled))
+                });
+            let label_before = settled_flow.as_ref().ok().cloned();
+            if let Err(e) = settled_flow
                 && strict
             {
                 audit_hook_rejection(
@@ -2126,11 +2195,33 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 ("triggers".to_owned(), mcp_proxy::triggers_value(&triggers)),
                 ("reason".to_owned(), Value::Str(reason.clone())),
             ]);
-            if let Err(e) = hook::append_hook_audit_durable(
+            let facts = label_before.map(|before| {
+                let mut after = before.clone();
+                if let redeye_core::flow::LabelState::Known(facet) = &mut after.label {
+                    if flagged_inst {
+                        facet.trust = redeye_core::flow::Rank(0);
+                    }
+                    if flagged_sec {
+                        facet.audience =
+                            facet.audience.meet(&redeye_core::flow::Audience::Bounded {
+                                base: redeye_core::flow::Base::SelfOnly,
+                                readers: Vec::new(),
+                            });
+                    }
+                }
+                audit_v2::EventFacts {
+                    call_tag: tool_use_id.map(|id| audit_v2::tag("call", id.as_bytes())),
+                    before: Some(audit_v2::FacetView::of(&before.label, &before.reserved)),
+                    after: Some(audit_v2::FacetView::of(&after.label, &after.reserved)),
+                    ..audit_v2::EventFacts::default()
+                }
+            });
+            if let Err(e) = hook::append_hook_audit_facts(
                 &effective_audit,
                 session_id,
                 &audit_entry,
                 require_audit,
+                facts,
             ) {
                 if require_audit {
                     // The session is still narrowed below; the result is
@@ -2228,7 +2319,11 @@ fn audit_hook_rejection(
 fn load_hook_policy(policy_path: Option<&str>) -> Result<redeye_core::ir::PolicyIr, String> {
     let label = policy_path.unwrap_or("<embedded:mcp-default.toml>");
     let policy_src = match policy_path {
-        Some(p) => read_bounded_utf8(Some(p), json::MAX_BYTES)?.1,
+        Some(p) => {
+            read_bounded_utf8(Some(p), json::MAX_BYTES)
+                .map_err(|e| format!("policy refused: {e}"))?
+                .1
+        }
         None => DEFAULT_POLICY_TOML.to_owned(),
     };
     policy::load_policy(&policy_src).map_err(|e| policy::format_import_failure(label, &e))
@@ -2907,22 +3002,319 @@ fn cmd_kit(args: &[String]) -> Exit {
 
 // ---- policy --------------------------------------------------------------
 
+const EXPLAIN_FLOW_USAGE: &str = concat!(
+    "usage: redeye explain-flow --audit FILE [--session TAG]\n",
+    "       redeye explain-flow --flow-state FILE [--policy POLICY]\n\n",
+    "  --audit FILE       A redeye-audit-v2 JSONL log: per session, every call and result in\n",
+    "                     order, the events that lowered trust or narrowed the audience, and\n",
+    "                     why each held call was held (zero text: closed vocabulary only)\n",
+    "  --session TAG      Only the session with this session_tag\n",
+    "  --flow-state FILE  A hook session's flow state: its authority now, and what each\n",
+    "                     contract of POLICY would meet from it\n",
+    "  --policy POLICY    A file, `default` (the embedded policy) or `packs:a,b`\n"
+);
+
+fn cmd_explain_flow(args: &[String]) -> Exit {
+    let mut audit: Option<&str> = None;
+    let mut session: Option<&str> = None;
+    let mut state: Option<&str> = None;
+    let mut policy_arg: Option<&str> = None;
+    let mut at = 0_usize;
+    while let Some(arg) = args.get(at) {
+        let value = match arg.as_str() {
+            "-h" | "--help" => {
+                let _ = write!(io::stdout(), "{EXPLAIN_FLOW_USAGE}");
+                return Exit::Clean;
+            }
+            "--audit" => flag_value(args, &mut at, "--audit").map(|v| audit = Some(v)),
+            "--session" => flag_value(args, &mut at, "--session").map(|v| session = Some(v)),
+            "--flow-state" => flag_value(args, &mut at, "--flow-state").map(|v| state = Some(v)),
+            "--policy" => flag_value(args, &mut at, "--policy").map(|v| policy_arg = Some(v)),
+            other => return usage_err(&format!("unknown argument `{other}` for `explain-flow`")),
+        };
+        if let Err(exit) = value {
+            return exit;
+        }
+        at = at.saturating_add(1);
+    }
+    match (audit, state) {
+        (Some(path), None) => {
+            if policy_arg.is_some() {
+                return usage_err("`--policy` applies to `--flow-state` only");
+            }
+            let source = match read_bounded_utf8(Some(path), policy::AUDIT_BYTES_MAX) {
+                Ok((_, s)) => s,
+                Err(e) => return refuse_err(&e),
+            };
+            let timeline = explain_flow::explain_audit(&source, session);
+            let _ = write!(io::stdout(), "{}", timeline.report);
+            if timeline.sessions == 0 {
+                return refuse_err("no redeye-audit-v2 session matched");
+            }
+            Exit::Clean
+        }
+        (None, Some(path)) => {
+            if session.is_some() {
+                return usage_err("`--session` applies to `--audit` only");
+            }
+            let (label, ir) = match policy::load_named(policy_arg.unwrap_or("default")) {
+                Ok(loaded) => loaded,
+                Err(e) => return refuse_err(&e),
+            };
+            match hook::PersistedFlow::read_for_explain(std::path::Path::new(path), &ir) {
+                Ok((flow, same)) => {
+                    let _ = write!(
+                        io::stdout(),
+                        "{}",
+                        explain_flow::explain_state(
+                            &label,
+                            &ir,
+                            &flow.trajectory,
+                            flow.sanitize.secrets_flagged,
+                            flow.pending.len(),
+                            same,
+                        )
+                    );
+                    Exit::Clean
+                }
+                Err(e) => refuse_err(&e),
+            }
+        }
+        _ => usage_err(
+            "usage: redeye explain-flow --audit FILE [--session TAG] | --flow-state FILE [--policy POLICY]",
+        ),
+    }
+}
+
+const POLICY_USAGE_LINE: &str =
+    "usage: redeye policy <check|explain|packs|compose|simulate|prove|draft> ...";
+
+const POLICY_USAGE: &str = concat!(
+    "usage: redeye policy <check|explain|packs|compose|simulate|prove|draft> ...\n\n",
+    "subcommands:\n",
+    "  check [FILE]    Validate OpenAPPA v2 TOML syntax, bounds, and non-unlocking invariant\n",
+    "  explain [FILE]  Print every tool contract, trust rank, and sanitizer in plain language\n",
+    "  packs           List the embedded starter packs (policies/packs/v1)\n",
+    "  compose --packs a,b [--output FILE]\n",
+    "                  Compose base.toml and packs into one policy (duplicates refused,\n",
+    "                  re-validated through import_v2)\n",
+    "  simulate [--policy POLICY] [--fixtures builtin|FILE.jsonl]\n",
+    "                  Run fixture cases (exit 1 if any fails)\n",
+    "  prove --policy POLICY\n",
+    "                  Bounded trajectory proof of the flow invariants, with a shrunk\n",
+    "                  counterexample per failure (exit 1 if any fails)\n",
+    "  draft --audit FILE [--packs a,b] [--output FILE]\n",
+    "                  Draft a policy from an audit log's observed tools; unknown tools\n",
+    "                  are never authorized, only reported (exit 1 if any is unresolved)\n\n",
+    "POLICY is a file, `default` (the embedded mcp-default.toml), or `packs:a,b`.\n",
+    "Omit FILE for check/explain (or pass `default`) to inspect the embedded policy.\n"
+);
+
+/// The value after a flag.
+fn flag_value<'a>(args: &'a [String], at: &mut usize, flag: &str) -> Result<&'a str, Exit> {
+    *at = at.saturating_add(1);
+    args.get(*at)
+        .map(String::as_str)
+        .ok_or_else(|| usage_err(&format!("`{flag}` needs a value")))
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "flag parsing and output for five policy subcommands"
+)]
+fn cmd_policy_more(action: &str, args: &[String]) -> Exit {
+    let mut packs_arg: Option<&str> = None;
+    let mut output: Option<&str> = None;
+    let mut policy_arg: Option<&str> = None;
+    let mut fixtures: Option<&str> = None;
+    let mut audit: Option<&str> = None;
+    let mut at = 0_usize;
+    while let Some(arg) = args.get(at) {
+        let value = match arg.as_str() {
+            "-h" | "--help" => {
+                let _ = write!(io::stdout(), "{POLICY_USAGE}");
+                return Exit::Clean;
+            }
+            "--packs" => flag_value(args, &mut at, "--packs").map(|v| packs_arg = Some(v)),
+            "--output" => flag_value(args, &mut at, "--output").map(|v| output = Some(v)),
+            "--policy" => flag_value(args, &mut at, "--policy").map(|v| policy_arg = Some(v)),
+            "--fixtures" => flag_value(args, &mut at, "--fixtures").map(|v| fixtures = Some(v)),
+            "--audit" => flag_value(args, &mut at, "--audit").map(|v| audit = Some(v)),
+            other => {
+                return usage_err(&format!("unknown argument `{other}` for `policy {action}`"));
+            }
+        };
+        if let Err(exit) = value {
+            return exit;
+        }
+        at = at.saturating_add(1);
+    }
+    let allowed: &[(&str, bool)] = &[
+        ("--packs", packs_arg.is_some()),
+        ("--output", output.is_some()),
+        ("--policy", policy_arg.is_some()),
+        ("--fixtures", fixtures.is_some()),
+        ("--audit", audit.is_some()),
+    ];
+    let accepts: &[&str] = match action {
+        "packs" => &[],
+        "compose" => &["--packs", "--output"],
+        "simulate" => &["--policy", "--fixtures"],
+        "prove" => &["--policy"],
+        _ => &["--audit", "--packs", "--output"],
+    };
+    if let Some((flag, _)) = allowed.iter().find(|(f, set)| *set && !accepts.contains(f)) {
+        return usage_err(&format!("`{flag}` does not apply to `policy {action}`"));
+    }
+    let write_out = |text: &str, what: &str| -> Exit {
+        match output {
+            None => {
+                let _ = write!(io::stdout(), "{text}");
+                Exit::Clean
+            }
+            Some(path) => match fsutil::write_atomic(std::path::Path::new(path), text) {
+                Ok(backup) => {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "redeye: wrote {what} to `{path}`{}",
+                        backup.map_or_else(String::new, |b| format!(
+                            " (previous file kept at `{}`)",
+                            b.display()
+                        ))
+                    );
+                    Exit::Clean
+                }
+                Err(e) => refuse_err(&e),
+            },
+        }
+    };
+    match action {
+        "packs" => match policy::format_packs() {
+            Ok(text) => {
+                let _ = write!(io::stdout(), "{text}");
+                Exit::Clean
+            }
+            Err(e) => refuse_err(&e),
+        },
+        "compose" => {
+            let Some(list) = packs_arg else {
+                return usage_err("usage: redeye policy compose --packs a,b [--output FILE]");
+            };
+            let names = policy::split_list(list);
+            match packs::compose(&names, &[]) {
+                Ok(composed) => write_out(&composed.toml, "the composed policy"),
+                Err(e) => refuse_err(&e),
+            }
+        }
+        "simulate" => {
+            let policy = match policy_arg.map(policy::load_named) {
+                None => None,
+                Some(Ok(loaded)) => Some(loaded),
+                Some(Err(e)) => return refuse_err(&e),
+            };
+            let cases = match fixtures.unwrap_or("builtin") {
+                "builtin" => packs::builtin_fixtures(),
+                file => policy::fixtures_from_file(file),
+            };
+            let cases = match cases {
+                Ok(c) => c,
+                Err(e) => return refuse_err(&e),
+            };
+            let label = policy
+                .as_ref()
+                .map_or("each case's own packs", |(label, _)| label.as_str());
+            let sim = policy::simulate(policy.as_ref().map(|(_, ir)| ir), &cases);
+            let _ = write!(
+                io::stdout(),
+                "policy simulate: {} case(s) against {label}\n{}",
+                cases.len(),
+                sim.report
+            );
+            if sim.failed > 0 {
+                Exit::Flagged
+            } else if sim.passed == 0 {
+                refuse_err("no fixture case applied to this policy")
+            } else {
+                Exit::Clean
+            }
+        }
+        "prove" => {
+            let Some(spec) = policy_arg else {
+                return usage_err("usage: redeye policy prove --policy FILE|default|packs:a,b");
+            };
+            let (label, ir) = match policy::load_named(spec) {
+                Ok(loaded) => loaded,
+                Err(e) => return refuse_err(&e),
+            };
+            let proof = policy_prove::prove(&ir);
+            let _ = write!(
+                io::stdout(),
+                "{}",
+                policy_prove::format_proof(&label, &ir, &proof)
+            );
+            if proof.passed() {
+                Exit::Clean
+            } else {
+                Exit::Flagged
+            }
+        }
+        _ => {
+            let Some(path) = audit else {
+                return usage_err(
+                    "usage: redeye policy draft --audit FILE [--packs a,b] [--output FILE]",
+                );
+            };
+            let source = match read_bounded_utf8(Some(path), policy::AUDIT_BYTES_MAX) {
+                Ok((_, s)) => s,
+                Err(e) => return refuse_err(&e),
+            };
+            let names = packs_arg.map(policy::split_list);
+            let drafted = match policy::draft(&source, names.as_deref()) {
+                Ok(d) => d,
+                Err(e) => return refuse_err(&e),
+            };
+            let mut err = io::stderr().lock();
+            let _ = writeln!(
+                err,
+                "redeye: policy draft: {} record(s){}; {} tool(s) matched reviewed templates ({}); {} unresolved finding(s)",
+                drafted.records,
+                if drafted.skipped_lines == 0 {
+                    String::new()
+                } else {
+                    format!(", {} unreadable line(s) skipped", drafted.skipped_lines)
+                },
+                drafted.matched.len(),
+                if drafted.packs.is_empty() {
+                    "no pack".to_owned()
+                } else {
+                    drafted.packs.join(", ")
+                },
+                drafted.findings.len()
+            );
+            for finding in &drafted.findings {
+                let _ = writeln!(err, "  {finding}");
+            }
+            drop(err);
+            let exit = write_out(&drafted.toml, "the drafted policy");
+            if exit == Exit::Clean && !drafted.findings.is_empty() {
+                Exit::Flagged
+            } else {
+                exit
+            }
+        }
+    }
+}
+
 fn cmd_policy(args: &[String]) -> Exit {
     let Some(action) = args.first().map(String::as_str) else {
-        return usage_err("usage: redeye policy <check|explain> [FILE]");
+        return usage_err(POLICY_USAGE_LINE);
     };
     if matches!(action, "-h" | "--help") {
-        let _ = write!(
-            io::stdout(),
-            concat!(
-                "usage: redeye policy <check|explain> [FILE]\n\n",
-                "subcommands:\n",
-                "  check [FILE]    Validate OpenAPPA v2 TOML syntax, bounds, and non-unlocking invariant\n",
-                "  explain [FILE]  Print every tool contract, trust rank, and sanitizer in plain language\n\n",
-                "Omit FILE (or pass `default`) to inspect the embedded mcp-default.toml policy.\n"
-            )
-        );
+        let _ = write!(io::stdout(), "{POLICY_USAGE}");
         return Exit::Clean;
+    }
+    if matches!(action, "packs" | "compose" | "simulate" | "prove" | "draft") {
+        return cmd_policy_more(action, args.get(1..).unwrap_or(&[]));
     }
     if !matches!(action, "check" | "explain") {
         return usage_err(&format!("unknown policy subcommand `{action}`"));
@@ -3577,6 +3969,7 @@ mod tests {
             threads: 4,
             daemon: "require",
             socket: Some("/run/user/1000/redeye/v1.sock"),
+            audit_v1: false,
         });
         assert!(snippet.contains("--threads 4"));
         assert!(snippet.contains("--daemon require --socket /run/user/1000/redeye/v1.sock"));
@@ -3603,6 +3996,7 @@ mod tests {
             threads: 1,
             daemon: "off",
             socket: None,
+            audit_v1: false,
         });
         assert!(!model_free.contains("--threads"));
         assert!(!model_free.contains("--daemon"));

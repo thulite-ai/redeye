@@ -84,6 +84,8 @@ pub(crate) struct HookInstallOpts<'a> {
     pub daemon: &'a str,
     /// An explicit daemon socket (`--socket`).
     pub socket: Option<&'a str>,
+    /// Write the legacy v1 audit records (`--audit-schema v1`).
+    pub audit_v1: bool,
 }
 
 fn shell_quote(s: &str) -> String {
@@ -144,6 +146,10 @@ pub(crate) fn claude_code_install_snippet(opts: &HookInstallOpts<'_>) -> String 
     if opts.require_audit {
         pre_cmd.push_str(" --require-audit");
         post_cmd.push_str(" --require-audit");
+    }
+    if opts.audit_v1 {
+        pre_cmd.push_str(" --audit-schema v1");
+        post_cmd.push_str(" --audit-schema v1");
     }
 
     let prompt_json = json_escape_str(&prompt_cmd);
@@ -399,6 +405,23 @@ pub(crate) fn append_hook_audit_durable(
     entry: &Value,
     durable: bool,
 ) -> Result<(), String> {
+    append_hook_audit_facts(path, session_id, entry, durable, None)
+}
+
+/// [`append_hook_audit_durable`] with what the caller knows beyond the v1
+/// words (the session's label before and after, the call's tag), for a v2
+/// record ([`crate::audit_v2::set_hook_context`]); a v1 record ignores it.
+///
+/// # Errors
+///
+/// As [`append_hook_audit_durable`].
+pub(crate) fn append_hook_audit_facts(
+    path: &Path,
+    session_id: Option<&str>,
+    entry: &Value,
+    durable: bool,
+    facts: Option<crate::audit_v2::EventFacts>,
+) -> Result<(), String> {
     let mut fields = vec![
         (
             "ts_unix_ms".to_owned(),
@@ -417,7 +440,27 @@ pub(crate) fn append_hook_audit_durable(
         fields.extend(rest.iter().cloned());
     }
     crate::mcp_proxy::complete_audit_fields(&mut fields, hook_elapsed_us());
-    let entry = &Value::Object(fields);
+    let entry = &match crate::audit_v2::hook_context() {
+        None => Value::Object(fields),
+        Some(ctx) => {
+            let mut facts = facts.unwrap_or_default();
+            if facts.tool.is_none() {
+                facts.tool = fields
+                    .iter()
+                    .find(|(k, _)| k == "tool")
+                    .and_then(|(_, v)| v.as_str())
+                    .filter(|raw| *raw != "unknown")
+                    .map(canonical_hook_tool);
+            }
+            let mut record = crate::audit_v2::record(ctx, &fields, &facts);
+            if let Value::Object(items) = &mut record
+                && let Some((_, tag)) = items.iter_mut().find(|(k, _)| k == "session_tag")
+            {
+                *tag = Value::Str(hook_session_tag(session_id));
+            }
+            record
+        }
+    };
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
@@ -432,6 +475,20 @@ pub(crate) fn append_hook_audit_durable(
             .map_err(|e| format!("cannot sync hook audit log `{}`: {e}", path.display()))?;
     }
     Ok(())
+}
+
+/// The v2 session tag of a hook session (its sanitized id, tagged).
+pub(crate) fn hook_session_tag(session_id: Option<&str>) -> String {
+    crate::audit_v2::tag("session", safe_session_id(session_id).as_bytes())
+}
+
+/// A host tool name as the policy names it: `mcp/<server>/<tool>`.
+pub(crate) fn canonical_hook_tool(raw: &str) -> String {
+    if raw.starts_with("mcp/") {
+        return raw.to_owned();
+    }
+    let (server, leaf) = map_claude_tool_pair(raw);
+    format!("mcp/{server}/{leaf}")
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
@@ -810,6 +867,37 @@ impl PersistedFlow {
         flow.sanitize.sanitized_calls_used = sanitized_calls_used;
         flow.pending = pending;
         Ok(flow)
+    }
+
+    /// Read a flow state file for `redeye explain-flow`: unbound (any
+    /// session; the policy only checked), restored restrict-only onto
+    /// `policy`'s root like every load. Returns the flow and whether the
+    /// file was written under `policy`.
+    ///
+    /// # Errors
+    ///
+    /// A missing, unreadable, corrupted or legacy file.
+    pub(crate) fn read_for_explain(path: &Path, policy: &PolicyIr) -> Result<(Self, bool), String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("cannot read flow state `{}`: {e}", path.display()))?;
+        let val = json::parse(&raw)
+            .map_err(|e| format!("corrupted hook flow state ({}); refusing", e.name()))?;
+        let stored = val
+            .get("policy_digest")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let digest = policy.digest().map(|d| hex_string(&d)).unwrap_or_default();
+        let flow = Self::load_strict(
+            path,
+            policy,
+            Binding {
+                key: "",
+                policy: &digest,
+                strict: false,
+            },
+        )?;
+        Ok((flow, stored == digest))
     }
 
     fn serialize(&self, binding: Binding<'_>) -> String {

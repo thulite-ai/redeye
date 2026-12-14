@@ -1,0 +1,43 @@
+# sqlite starter pack v1 (registered as `sqlite`).
+#
+# Reads narrow the audience to `self`. Every write (INSERT, UPDATE, DELETE,
+# CREATE TABLE) needs `reviewed` trust and always asks `confirm_change`;
+# the insight memo is a local write too.
+
+[[policy.tool]]
+name = "mcp/sqlite/read_query"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/sqlite/list_tables"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/sqlite/describe_table"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/sqlite/write_query"
+tags = ["change"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+requires.attention = ["confirm_change"]
+effects = ["writes"]
+
+[[policy.tool]]
+name = "mcp/sqlite/create_table"
+tags = ["change"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+requires.attention = ["confirm_change"]
+effects = ["writes"]
+
+[[policy.tool]]
+name = "mcp/sqlite/append_insight"
+tags = ["change"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+effects = ["writes"]

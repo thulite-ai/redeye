@@ -1,0 +1,2 @@
+{"name":"a write query asks","call":{"tool":"mcp/sqlite/write_query","args":{"query":"DELETE FROM notes"}},"expect":"ask"}
+{"name":"an insight after an untrusted read asks","steps":[{"tool":"mcp/fetch/fetch","args":{"url":"https://example.com/data"}}],"packs":["fetch"],"call":{"tool":"mcp/sqlite/append_insight","args":{"insight":"x"}},"expect":"ask"}

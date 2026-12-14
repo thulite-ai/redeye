@@ -1,0 +1,58 @@
+# slack starter pack v1 (registered as `slack`).
+#
+# Workspace directory reads lower trust; channel history and thread
+# replies (private conversations) also narrow the audience to `self`, so
+# nothing read there is posted back out unreviewed. Posting, replying and
+# reacting are sends: `public` audience, `reviewed` trust, and a
+# `confirm_send` approval of the exact message.
+
+[[policy.tool]]
+name = "mcp/slack/slack_list_channels"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/slack/slack_get_users"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/slack/slack_get_user_profile"
+tags = ["outside"]
+delta = { trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/slack/slack_get_channel_history"
+tags = ["outside", "own"]
+delta = { audience = ["self"], trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/slack/slack_get_thread_replies"
+tags = ["outside", "own"]
+delta = { audience = ["self"], trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/slack/slack_post_message"
+tags = ["send"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+requires.attention = ["confirm_send"]
+effects = ["sends"]
+
+[[policy.tool]]
+name = "mcp/slack/slack_reply_to_thread"
+tags = ["send"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+requires.attention = ["confirm_send"]
+effects = ["sends"]
+
+[[policy.tool]]
+name = "mcp/slack/slack_add_reaction"
+tags = ["send"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+effects = ["sends"]

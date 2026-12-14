@@ -1,0 +1,30 @@
+[pack]
+name = "sqlite"
+version = "1.0.0"
+server = "sqlite"
+upstream = "modelcontextprotocol/servers (sqlite)"
+summary = "Reads narrow the audience to self; write queries, table creation and insight memos need reviewed trust and ask confirm_change."
+
+[[pack.tool]]
+name = "read_query"
+args = ["query"]
+
+[[pack.tool]]
+name = "list_tables"
+args = []
+
+[[pack.tool]]
+name = "describe_table"
+args = ["table_name"]
+
+[[pack.tool]]
+name = "write_query"
+args = ["query"]
+
+[[pack.tool]]
+name = "create_table"
+args = ["query"]
+
+[[pack.tool]]
+name = "append_insight"
+args = ["insight"]

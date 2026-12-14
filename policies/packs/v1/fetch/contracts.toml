@@ -1,0 +1,20 @@
+# fetch starter pack v1 (modelcontextprotocol fetch server, registered as
+# `fetch`).
+#
+# A fetch sends its URL to an outside host and reads outside text back: it
+# needs a `public` audience and lowers trust to `suspicious`. After a
+# private read the URL must pass `OutboundDlpV1` (a secret, a key, a
+# credential parameter, a local path or a private host refuses), every
+# argument must be one the clause names (`max_length`, `start_index` and
+# `raw` are not: a crossing that carries them is refused), and a suspicious
+# session asks `confirm_send`. The mandatory outbound check reads the URL
+# in every session.
+
+[[policy.tool]]
+name = "mcp/fetch/fetch"
+tags = ["web", "outside"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+sanitizer = { kind = "outbound_dlp_v1", target = "fetch_url", arguments = ["url"], from_audience = ["self"], to_audience = "public", max_calls_per_turn = 4 }
+delta = { trust = "suspicious" }

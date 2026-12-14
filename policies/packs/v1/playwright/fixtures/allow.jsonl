@@ -1,0 +1,3 @@
+{"name":"navigate in a fresh session","call":{"tool":"mcp/playwright/browser_navigate","args":{"url":"https://example.com"}},"expect":"allow"}
+{"name":"snapshot then click","steps":[{"tool":"mcp/playwright/browser_snapshot","args":{}}],"call":{"tool":"mcp/playwright/browser_click","args":{"element":"Sign in button","ref":"e12"}},"expect":"allow"}
+{"name":"type into a page in a public session","steps":[{"tool":"mcp/playwright/browser_navigate","args":{"url":"https://example.com/search"}}],"call":{"tool":"mcp/playwright/browser_type","args":{"element":"Search box","ref":"e3","text":"rust borrow checker"}},"expect":"allow"}

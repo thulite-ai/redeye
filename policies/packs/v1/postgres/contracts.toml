@@ -1,0 +1,43 @@
+# postgres starter pack v1 (registered as `postgres`).
+#
+# `query` runs in a read-only transaction on the reference server: its rows
+# are private, so it narrows the audience to `self`, as do the catalog
+# reads. `execute_sql` runs arbitrary SQL (writes, DDL, extensions): it
+# needs `reviewed` trust and always asks `confirm_change`. Extension
+# installs, vacuum and other admin tools are deliberately unlisted: the
+# wildcard refuses them in `--mode enforce` until a reviewed contract names
+# them.
+
+[[policy.tool]]
+name = "mcp/postgres/query"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/postgres/list_schemas"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/postgres/list_objects"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/postgres/get_object_details"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/postgres/explain_query"
+tags = ["own"]
+delta = { audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/postgres/execute_sql"
+tags = ["change"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+requires.attention = ["confirm_change"]
+effects = ["writes"]
+delta = { audience = ["self"] }

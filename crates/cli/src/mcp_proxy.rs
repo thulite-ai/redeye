@@ -19,7 +19,7 @@
 //! - Audit JSONL emits zero raw or decoded tool text unless `--audit-text` is
 //!   explicitly enabled.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
@@ -399,6 +399,44 @@ pub(crate) struct ProxyConfig {
     /// `--require-audit`: every audit record must be written and synced, or
     /// the frame it describes is refused instead of forwarded.
     pub require_audit: bool,
+    /// `Some`: write closed zero-text `redeye-audit-v2` records (the CLI's
+    /// default); `None`: the v1 records (`--audit-schema v1`).
+    pub audit_v2: Option<AuditV2Config>,
+}
+
+/// What a v2 audit writer stamps on its records.
+#[derive(Clone, Debug)]
+pub(crate) struct AuditV2Config {
+    pub host: crate::audit_v2::HostKind,
+    /// The kit's digest (hex), when a kit inspects.
+    pub kit_digest: Option<String>,
+    /// The session's tag (`None`: one is made for this process).
+    pub session_tag: Option<String>,
+    /// `event_seq` counts from `seq_start + 1`.
+    pub seq_start: u64,
+}
+
+impl AuditV2Config {
+    /// A config for `host`, its session tagged from `session` (a host
+    /// session id) or, without one, from this process.
+    pub(crate) fn new(host: crate::audit_v2::HostKind, session: Option<&str>) -> Self {
+        let tag = if let Some(sid) = session {
+            crate::audit_v2::tag("session", sid.as_bytes())
+        } else {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let mut seed = std::process::id().to_le_bytes().to_vec();
+            seed.extend_from_slice(&nanos.to_le_bytes());
+            crate::audit_v2::tag("session", &seed)
+        };
+        Self {
+            host,
+            kit_digest: None,
+            session_tag: Some(tag),
+            seq_start: 0,
+        }
+    }
 }
 
 /// One tracked in-flight client JSON-RPC request awaiting a server response.
@@ -444,6 +482,16 @@ pub(crate) struct ProxySession {
     /// a host that completes them itself on a correlated success
     /// (`PostToolUse`).
     last_dispatched: Option<Vec<Name>>,
+    /// The v2 writer's context (`None`: v1 records).
+    audit_ctx: Option<crate::audit_v2::AuditContext>,
+    /// The session's label when the frame now being handled arrived.
+    audit_before: crate::audit_v2::FacetView,
+    /// What the frame's handler knows beyond its v1 words, taken by the
+    /// next record written.
+    audit_facts: RefCell<crate::audit_v2::EventFacts>,
+    /// The host's own id of the call now in hand (a hook's `tool_use_id`),
+    /// tagged as the record's `call_tag` in place of the JSON-RPC id.
+    audit_call_id: Option<String>,
 }
 
 /// Milliseconds since the Unix epoch (UTC), for audit records.
@@ -937,7 +985,6 @@ impl ProxySession {
             mode: cfg.mode,
             policy: cfg.policy.clone(),
             policy_digest,
-            trajectory,
             sanitize,
             pending: HashMap::new(),
             pending_order: VecDeque::new(),
@@ -952,6 +999,19 @@ impl ProxySession {
             require_audit: cfg.require_audit,
             audit_failed: Cell::new(false),
             last_dispatched: None,
+            audit_before: crate::audit_v2::FacetView::of(&trajectory.label, &trajectory.reserved),
+            audit_ctx: cfg.audit_v2.as_ref().map(|v2| {
+                crate::audit_v2::AuditContext::new(
+                    v2.host,
+                    &cfg.policy,
+                    v2.kit_digest.clone(),
+                    v2.session_tag.clone(),
+                    v2.seq_start,
+                )
+            }),
+            audit_facts: RefCell::new(crate::audit_v2::EventFacts::default()),
+            audit_call_id: None,
+            trajectory,
         })
     }
 
@@ -1005,7 +1065,22 @@ impl ProxySession {
             fields.extend(rest.iter().cloned());
         }
         complete_audit_fields(&mut fields, self.frame_elapsed());
-        let stamped = Value::Object(fields);
+        let stamped = match &self.audit_ctx {
+            None => Value::Object(fields),
+            Some(ctx) => {
+                let mut facts = self.audit_facts.take();
+                if facts.before.is_none() {
+                    facts.before = Some(self.audit_before.clone());
+                }
+                if facts.after.is_none() {
+                    facts.after = Some(crate::audit_v2::FacetView::of(
+                        &self.trajectory.label,
+                        &self.trajectory.reserved,
+                    ));
+                }
+                crate::audit_v2::record(ctx, &fields, &facts)
+            }
+        };
         let written = open_audit_append(path, "audit log").and_then(|mut file| {
             writeln!(file, "{}", stamped.to_json_string())
                 .map_err(|e| format!("audit write failed on `{}`: {e}", path.display()))?;
@@ -1018,6 +1093,28 @@ impl ProxySession {
         if let Err(e) = written {
             self.audit_failed.set(true);
             let _ = writeln!(io::stderr().lock(), "redeye mcp-proxy: {e}");
+        }
+    }
+
+    /// A frame arrived: its records' `before` is the label now, and no
+    /// earlier frame's facts carry over.
+    fn audit_frame_start(&mut self) {
+        if self.audit_ctx.is_some() {
+            self.audit_before =
+                crate::audit_v2::FacetView::of(&self.trajectory.label, &self.trajectory.reserved);
+            self.audit_facts.take();
+        }
+    }
+
+    /// Tag the next `tools/call` record by the host's own call id.
+    pub(crate) fn set_audit_call_id(&mut self, id: Option<&str>) {
+        self.audit_call_id = id.map(str::to_owned);
+    }
+
+    /// Facts for the next record written (v2 only).
+    fn set_audit_facts(&self, facts: crate::audit_v2::EventFacts) {
+        if self.audit_ctx.is_some() {
+            *self.audit_facts.borrow_mut() = facts;
         }
     }
 
@@ -1382,6 +1479,7 @@ impl ProxySession {
         inspector: &TextInspector,
     ) -> (Option<String>, Option<String>) {
         self.frame_t0 = Some(std::time::Instant::now());
+        self.audit_frame_start();
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return (Some(line.to_owned()), None);
@@ -1613,6 +1711,57 @@ impl ProxySession {
             }
         };
 
+        if self.audit_ctx.is_some() {
+            let forwarded = !blocked || self.mode == ProxyMode::Watch;
+            let mut after = self.trajectory.clone();
+            if forwarded {
+                after.admit_result(&decision.obligations.result);
+                reserve_or_overflow(&mut after, &decision.obligations.effects);
+            }
+            self.set_audit_facts(crate::audit_v2::EventFacts {
+                call_tag: Some(if let Some(id) = &self.audit_call_id {
+                    crate::audit_v2::tag("call", id.as_bytes())
+                } else {
+                    let session = self
+                        .audit_ctx
+                        .as_ref()
+                        .and_then(|c| c.session_tag.clone())
+                        .unwrap_or_default();
+                    crate::audit_v2::tag("call", format!("{session}\0{id_key}").as_bytes())
+                }),
+                tool: Some(full_tool.clone()),
+                args: Some(crate::audit_v2::ArgShape::of(&args_ref)),
+                after: Some(crate::audit_v2::FacetView::of(
+                    &after.label,
+                    &after.reserved,
+                )),
+                reason: Some(crate::audit_v2::reason_of_outcome(&decision.outcome)),
+                attention: match &decision.outcome {
+                    Outcome::Ask(marks) => marks.iter().map(|m| m.as_str().to_owned()).collect(),
+                    _ => Vec::new(),
+                },
+                sanitizer_kind: self
+                    .policy
+                    .contracts
+                    .iter()
+                    .find(|c| c.tool.as_str() == full_tool)
+                    .and_then(|c| c.sanitizer.as_ref())
+                    .map(|_| "outbound_dlp_v1"),
+                sanitizer_result: if decision.obligations.sanitized {
+                    Some("clean")
+                } else if decision.outbound.finding.is_some() {
+                    Some("refused")
+                } else {
+                    None
+                },
+                outbound_finding: decision
+                    .outbound
+                    .finding
+                    .map(redeye_core::outbound::OutboundFinding::name),
+                network_mask: decision.outbound.network.0,
+                ..crate::audit_v2::EventFacts::default()
+            });
+        }
         let mut audit_fields = vec![
             ("direction".to_owned(), Value::Str("request".to_owned())),
             ("tool".to_owned(), Value::Str(full_tool.clone())),
@@ -1724,6 +1873,7 @@ impl ProxySession {
     )]
     fn handle_server_line_inner(&mut self, line: &str, inspector: &TextInspector) -> ServerAction {
         self.frame_t0 = Some(std::time::Instant::now());
+        self.audit_frame_start();
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return ServerAction {
@@ -2290,6 +2440,7 @@ mod tests {
             inspector: model_free_inspector(),
             audit_session_id: None,
             require_audit: false,
+            audit_v2: None,
         }
     }
 
@@ -2997,6 +3148,7 @@ effects = ["deploys"]
             let cfg = ProxyConfig {
                 server_name: "filesystem".to_owned(),
                 require_audit: true,
+                audit_v2: None,
                 ..config(mode, Some(dir.clone()))
             };
             let mut session = ProxySession::new(&cfg).unwrap();
@@ -3028,6 +3180,7 @@ effects = ["deploys"]
         let cfg = ProxyConfig {
             server_name: "filesystem".to_owned(),
             require_audit: true,
+            audit_v2: None,
             ..config(ProxyMode::Enforce, Some(audit.clone()))
         };
         let mut session = ProxySession::new(&cfg).unwrap();

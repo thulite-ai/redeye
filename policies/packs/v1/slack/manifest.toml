@@ -1,0 +1,38 @@
+[pack]
+name = "slack"
+version = "1.0.0"
+server = "slack"
+upstream = "modelcontextprotocol/servers (slack)"
+summary = "Channel and thread reads narrow the audience to self and lower trust to suspicious; posting, replying and reacting need public audience, reviewed trust and confirm_send."
+
+[[pack.tool]]
+name = "slack_list_channels"
+args = ["limit", "cursor"]
+
+[[pack.tool]]
+name = "slack_get_users"
+args = ["limit", "cursor"]
+
+[[pack.tool]]
+name = "slack_get_user_profile"
+args = ["user_id"]
+
+[[pack.tool]]
+name = "slack_get_channel_history"
+args = ["channel_id", "limit"]
+
+[[pack.tool]]
+name = "slack_get_thread_replies"
+args = ["channel_id", "thread_ts"]
+
+[[pack.tool]]
+name = "slack_post_message"
+args = ["channel_id", "text"]
+
+[[pack.tool]]
+name = "slack_reply_to_thread"
+args = ["channel_id", "thread_ts", "text"]
+
+[[pack.tool]]
+name = "slack_add_reaction"
+args = ["channel_id", "timestamp", "reaction"]

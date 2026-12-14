@@ -1,0 +1,1 @@
+{"name":"an unlisted fetch variant is unknown","call":{"tool":"mcp/fetch/fetch_raw","args":{"url":"https://example.com"}},"expect":"unknown"}
