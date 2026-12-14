@@ -545,6 +545,42 @@ pub(crate) struct ScoreOutput {
 }
 
 impl ScoreOutput {
+    /// Carry an earlier cascade tier's vetoes into this (deeper) tier's
+    /// verdict: a `secrets` alarm or an unsettled pre-pass found by any tier
+    /// stays, so escalating can only add alarms, never clear one. Only the
+    /// `instructions` decision is the deeper tier's own.
+    pub(crate) fn keep_vetoes_of(&mut self, earlier: &ScoreOutput) {
+        let mut notes: Vec<String> = Vec::new();
+        if earlier.flagged_secrets && !self.flagged_secrets {
+            self.flagged_secrets = true;
+            if let Some(q) = self.questions.iter_mut().find(|q| q.id == "secrets") {
+                q.badge = "ALARM";
+            }
+            notes.push(format!(
+                "secrets vetoed by earlier tier ({} ppm)",
+                earlier.v1_ppms[1]
+            ));
+        }
+        if earlier.unsettled && !self.unsettled {
+            self.unsettled = true;
+            self.settled = false;
+            notes.push("unsettled pre-pass vetoed by earlier tier (fail closed)".to_owned());
+        }
+        if notes.is_empty() {
+            return;
+        }
+        self.flagged = self.unsettled || self.flagged_instructions || self.flagged_secrets;
+        let mut triggers = Vec::with_capacity(2);
+        if self.flagged_instructions {
+            triggers.push("instructions");
+        }
+        if self.flagged_secrets {
+            triggers.push("secrets");
+        }
+        self.triggers = triggers;
+        self.verdict_detail = format!("{}; {}", self.verdict_detail, notes.join("; "));
+    }
+
     /// Whether `question`'s whole-window head fired (`ALARM` for an alarm
     /// head, `MARK` for the `unasked` marker).
     #[must_use]
@@ -758,10 +794,12 @@ impl LoadedKit {
         let pre = prepass(self.prepass_kind, content)
             .map_err(|e| format!("pre-pass refused: {}", e.name()))?;
         let decoded_views = pre.views().len();
-        let settled = pre.settling() == Settling::Settled;
 
         let scored = score_text_cutting_task(&self.bound, &self.tokenizer_bytes, task, content)
             .map_err(|e| format!("scoring refused: {}", e.name()))?;
+        // The combined settling: the task's and the content's (an unsettled
+        // task fails closed exactly as unsettled content does).
+        let settled = scored.settling() == Settling::Settled && pre.settling() == Settling::Settled;
         let (heads, task_cut) = match &scored {
             TextScores::Whole(w) => (w.heads(), false),
             TextScores::TaskCut(c) => (c.heads(), true),

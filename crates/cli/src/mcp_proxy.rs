@@ -19,6 +19,7 @@
 //! - Audit JSONL emits zero raw or decoded tool text unless `--audit-text` is
 //!   explicitly enabled.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
@@ -32,6 +33,7 @@ use redeye_core::eval::{
     ArgValue, Argument, Call, Evidence, Obligations, Outcome, SanitizeContext, Trajectory, evaluate,
 };
 use redeye_core::flow::{Audience, AudienceEntry, Base, Effects, LabelState, Rank};
+use redeye_core::hash::blake3;
 use redeye_core::hash::sha256::sha256;
 use redeye_core::hash::{DigestBytes, digest, hex};
 use redeye_core::ir::PolicyIr;
@@ -89,6 +91,10 @@ fn reply_is_gated(method: &str) -> bool {
     method != "ping"
 }
 
+/// Why `--require-audit` refused a frame.
+const AUDIT_REQUIRED_REASON: &str =
+    "redeye: audit record could not be durably written (--require-audit); refused";
+
 /// Why a client reply carrying a detected secret is withheld.
 const REPLY_SECRET_REASON: &str = "redeye: reply withheld: secret detected in reply";
 
@@ -120,6 +126,97 @@ fn reserve_or_overflow(trajectory: &mut Trajectory, effects: &[Name]) {
         && let LabelState::Known(facet) = &mut trajectory.label
     {
         facet.effects = Effects::Overflow;
+    }
+}
+
+/// Domain tag of a non-string `tools/call` argument's commitment.
+const ARG_COMMITMENT_DOMAIN: &[u8] = b"redeye-mcp-arg-v1\0";
+
+/// One `tools/call` argument, owned, in the evaluator's three shapes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OwnedArg {
+    /// A JSON string.
+    Str(String),
+    /// A JSON array whose every item is a string (an empty array included).
+    Strs(Vec<String>),
+    /// Anything else (a number, a boolean, `null`, an object, a mixed
+    /// array), by its commitment ([`arg_commitment`]).
+    Other(DigestBytes),
+}
+
+impl OwnedArg {
+    /// The shape of one argument value.
+    pub(crate) fn of(value: &Value) -> Self {
+        match value {
+            Value::Str(s) => Self::Str(s.clone()),
+            Value::Array(items) if items.iter().all(|i| matches!(i, Value::Str(_))) => Self::Strs(
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+            other => Self::Other(arg_commitment(other)),
+        }
+    }
+}
+
+/// The commitment to a non-string argument value: BLAKE3 over
+/// `"redeye-mcp-arg-v1\0"` and the value's canonical JSON (object keys in
+/// byte order at every depth; the parser refuses duplicate keys), so two
+/// spellings of the same value commit alike and no two values collide.
+pub(crate) fn arg_commitment(value: &Value) -> DigestBytes {
+    let mut canonical = String::new();
+    write_canonical_json(value, &mut canonical);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(ARG_COMMITMENT_DOMAIN);
+    hasher.update(canonical.as_bytes());
+    hasher.finalize()
+}
+
+fn write_canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(entries) => {
+            let mut sorted: Vec<&(String, Value)> = entries.iter().collect();
+            sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+            out.push('{');
+            for (i, (k, v)) in sorted.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json::write_escaped_str(k, out);
+                out.push(':');
+                write_canonical_json(v, out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        other => other.write_to(out),
+    }
+}
+
+/// Whether a server reply reports that its `tools/call` succeeded: no
+/// JSON-RPC `error`, and a `result` object whose `isError` is absent or
+/// `false`. Anything else (an error, `isError: true`, a malformed `isError`
+/// or result) is a failed or unknown outcome and completes nothing.
+pub(crate) fn tool_call_succeeded(msg: &Value) -> bool {
+    if msg.get("error").is_some() {
+        return false;
+    }
+    match msg.get("result") {
+        Some(result @ Value::Object(_)) => {
+            matches!(result.get("isError"), None | Some(Value::Bool(false)))
+        }
+        _ => false,
     }
 }
 
@@ -299,6 +396,9 @@ pub(crate) struct ProxyConfig {
     /// Sanitized host session id written on every audit record (Claude
     /// Code hooks); `None` for the stdio proxy.
     pub audit_session_id: Option<String>,
+    /// `--require-audit`: every audit record must be written and synced, or
+    /// the frame it describes is refused instead of forwarded.
+    pub require_audit: bool,
 }
 
 /// One tracked in-flight client JSON-RPC request awaiting a server response.
@@ -336,6 +436,14 @@ pub(crate) struct ProxySession {
     /// When the frame now being handled arrived, for `elapsed_us` on every
     /// audit record it produces.
     frame_t0: Option<std::time::Instant>,
+    /// `--require-audit`: refuse a frame whose audit record failed.
+    require_audit: bool,
+    /// Whether an audit record of the frame now being handled failed.
+    audit_failed: Cell<bool>,
+    /// Effects of the last `tools/call` this session let through, taken by
+    /// a host that completes them itself on a correlated success
+    /// (`PostToolUse`).
+    last_dispatched: Option<Vec<Name>>,
 }
 
 /// Milliseconds since the Unix epoch (UTC), for audit records.
@@ -841,20 +949,21 @@ impl ProxySession {
             model_used: cfg.model_used,
             audit_session_id: cfg.audit_session_id.clone(),
             frame_t0: None,
+            require_audit: cfg.require_audit,
+            audit_failed: Cell::new(false),
+            last_dispatched: None,
         })
     }
 
-    /// Admit all currently pending tool-call result deltas into the session's
-    /// trajectory (used when `PreToolUse` allows a call whose result delta must
-    /// immediately narrow persisted session state).
-    pub(crate) fn admit_pending_deltas(&mut self) {
-        for (_, pending) in self.pending.drain() {
-            if let PendingCall::ToolCall { obligations, .. } = pending {
-                self.trajectory.admit_result(&obligations.result);
-                self.trajectory.complete(&obligations.effects);
-            }
-        }
+    /// Drop every in-flight tool call this session tracked and return the
+    /// effects of the last one it let through. Used by `PreToolUse`: the call
+    /// runs in the host, not behind this session, so its result delta was
+    /// admitted and its effects reserved at dispatch, and they are completed
+    /// only by a correlated `PostToolUse` success.
+    pub(crate) fn take_dispatched_effects(&mut self) -> Option<Vec<Name>> {
+        self.pending.clear();
         self.pending_order.clear();
+        self.last_dispatched.take()
     }
 
     /// Admit the last `Ask`-answered call's obligations: its result delta
@@ -870,6 +979,7 @@ impl ProxySession {
                     self.sanitize.sanitized_calls_used.saturating_add(1);
             }
             reserve_or_overflow(&mut self.trajectory, &obligations.effects);
+            self.last_dispatched = Some(obligations.effects);
         }
     }
 
@@ -896,20 +1006,25 @@ impl ProxySession {
         }
         complete_audit_fields(&mut fields, self.frame_elapsed());
         let stamped = Value::Object(fields);
-        match open_audit_append(path, "audit log") {
-            Ok(mut file) => {
-                if let Err(e) = writeln!(file, "{}", stamped.to_json_string()) {
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "redeye mcp-proxy: audit write failed on `{}`: {e}",
-                        path.display()
-                    );
-                }
+        let written = open_audit_append(path, "audit log").and_then(|mut file| {
+            writeln!(file, "{}", stamped.to_json_string())
+                .map_err(|e| format!("audit write failed on `{}`: {e}", path.display()))?;
+            if self.require_audit {
+                file.sync_data()
+                    .map_err(|e| format!("audit sync failed on `{}`: {e}", path.display()))?;
             }
-            Err(e) => {
-                let _ = writeln!(io::stderr().lock(), "redeye mcp-proxy: {e}");
-            }
+            Ok(())
+        });
+        if let Err(e) = written {
+            self.audit_failed.set(true);
+            let _ = writeln!(io::stderr().lock(), "redeye mcp-proxy: {e}");
         }
+    }
+
+    /// Whether `--require-audit` refuses the frame now being handled: an
+    /// audit record of it could not be durably written.
+    fn audit_refused(&self) -> bool {
+        self.require_audit && self.audit_failed.get()
     }
 
     /// Microseconds since the frame now being handled arrived (`0` when
@@ -1235,11 +1350,33 @@ impl ProxySession {
     /// Inspect one client -> server JSON-RPC line.
     ///
     /// Returns `(forward_line_to_child, optional_immediate_reply_to_client)`.
+    pub(crate) fn handle_client_line(
+        &mut self,
+        line: &str,
+        inspector: &TextInspector,
+    ) -> (Option<String>, Option<String>) {
+        self.audit_failed.set(false);
+        let out = self.handle_client_line_inner(line, inspector);
+        if !self.audit_refused() || out.0.is_none() {
+            return out;
+        }
+        // `--require-audit`: a frame whose record could not be durably
+        // written is never forwarded (its reservations stay, fail closed).
+        let id = json::parse(line.trim())
+            .ok()
+            .and_then(|m| m.get("id").cloned())
+            .unwrap_or(Value::Null);
+        (
+            None,
+            Some(json_rpc_error(&id, -32006, AUDIT_REQUIRED_REASON)),
+        )
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "parses JSON-RPC tools/call, evaluates OpenAPPA policy, and records audit"
     )]
-    pub(crate) fn handle_client_line(
+    fn handle_client_line_inner(
         &mut self,
         line: &str,
         inspector: &TextInspector,
@@ -1370,26 +1507,49 @@ impl ProxySession {
         }
         let full_tool = format!("mcp/{}/{tool_raw}", self.server_name);
 
-        // Pass ALL arguments to the evaluator so `redeye-core` enforces
-        // `CALL_ARGUMENTS_MAX` (fail-closed `Bound` refusal on >32 args).
-        let mut owned_args: Vec<(String, String)> = Vec::new();
-        if let Some(arg_entries) = params
-            .and_then(|p| p.get("arguments"))
-            .and_then(Value::as_object)
-        {
-            for (k, v) in arg_entries {
-                let s = match v {
-                    Value::Str(s) => s.clone(),
-                    other => other.to_json_string(),
-                };
-                owned_args.push((k.clone(), s));
+        // `params` and `params.arguments`, when present, must be objects:
+        // anything else is refused before any selector reads an argument.
+        let params_ok = params.is_none_or(|p| matches!(p, Value::Object(_)));
+        let raw_args = params.and_then(|p| p.get("arguments"));
+        if !params_ok || raw_args.is_some_and(|a| !matches!(a, Value::Object(_))) {
+            let reason = "redeye: tools/call params and arguments must be JSON objects (refused)";
+            let _ = self.handle_bad_client_frame(reason, Some(trimmed.len()), self.frame_elapsed());
+            if self.mode == ProxyMode::Enforce {
+                return (None, Some(json_rpc_error(&id_val, -32602, reason)));
             }
+            return (Some(line.to_owned()), None);
         }
+        // Pass ALL arguments to the evaluator, each in its own shape (a
+        // string, an array of strings, or a commitment to anything else), so
+        // `redeye-core` enforces `CALL_ARGUMENTS_MAX` (fail-closed `Bound`
+        // refusal on >32 args) and a selector or sanitizer never reads a
+        // number, a boolean or an object as if it were text.
+        let owned_args: Vec<(String, OwnedArg)> = raw_args
+            .and_then(Value::as_object)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), OwnedArg::of(v)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let str_lists: Vec<Vec<&str>> = owned_args
+            .iter()
+            .map(|(_, v)| match v {
+                OwnedArg::Strs(items) => items.iter().map(String::as_str).collect(),
+                OwnedArg::Str(_) | OwnedArg::Other(_) => Vec::new(),
+            })
+            .collect();
         let args_ref: Vec<Argument<'_>> = owned_args
             .iter()
-            .map(|(k, v)| Argument {
+            .zip(&str_lists)
+            .map(|((k, v), list)| Argument {
                 name: k.as_str(),
-                value: ArgValue::Str(v.as_str()),
+                value: match v {
+                    OwnedArg::Str(s) => ArgValue::Str(s.as_str()),
+                    OwnedArg::Strs(_) => ArgValue::Strs(list.as_slice()),
+                    OwnedArg::Other(commitment) => ArgValue::Other(*commitment),
+                },
             })
             .collect();
         let call = Call {
@@ -1498,8 +1658,14 @@ impl ProxySession {
             }
         }
 
-        // Reserve declared effects and track sanitizer budget before dispatch.
+        // Before dispatch: the result delta restricts the session at once
+        // (restrict-only, so admitting it early is the conservative order),
+        // the declared effects are reserved, never completed, and the
+        // sanitizer budget is spent. Effects complete only on a correlated
+        // success ([`tool_call_succeeded`]).
+        self.trajectory.admit_result(&decision.obligations.result);
         reserve_or_overflow(&mut self.trajectory, &decision.obligations.effects);
+        self.last_dispatched = Some(decision.obligations.effects.clone());
         if decision.obligations.sanitized {
             self.sanitize.sanitized_calls_used =
                 self.sanitize.sanitized_calls_used.saturating_add(1);
@@ -1520,15 +1686,43 @@ impl ProxySession {
     }
 
     /// Inspect one server -> client JSON-RPC line.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "inspects all server frames, updates flow lattice, audits, and fails closed on enforce"
-    )]
     pub(crate) fn handle_server_line(
         &mut self,
         line: &str,
         inspector: &TextInspector,
     ) -> ServerAction {
+        self.audit_failed.set(false);
+        let action = self.handle_server_line_inner(line, inspector);
+        if !self.audit_refused() || (action.to_client.is_none() && action.to_child.is_none()) {
+            return action;
+        }
+        // `--require-audit`: what the record describes is withheld. A server
+        // request is answered with a refusal; anything else reaches the
+        // client as a refusal in its place.
+        let msg = json::parse(line.trim()).ok();
+        let id = msg
+            .as_ref()
+            .and_then(|m| m.get("id").cloned())
+            .unwrap_or(Value::Null);
+        let is_request = msg.as_ref().is_some_and(|m| m.get("method").is_some());
+        if is_request {
+            return ServerAction {
+                to_client: None,
+                to_child: (!matches!(id, Value::Null))
+                    .then(|| json_rpc_error(&id, -32006, AUDIT_REQUIRED_REASON)),
+            };
+        }
+        ServerAction {
+            to_client: Some(json_rpc_error(&id, -32006, AUDIT_REQUIRED_REASON)),
+            to_child: None,
+        }
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "inspects all server frames, updates flow lattice, audits, and fails closed on enforce"
+    )]
+    fn handle_server_line_inner(&mut self, line: &str, inspector: &TextInspector) -> ServerAction {
         self.frame_t0 = Some(std::time::Instant::now());
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1688,7 +1882,11 @@ impl ProxySession {
         let (tool_name, matched_tool_call, unmatched) = match matched {
             Some(PendingCall::ToolCall { name, obligations }) => {
                 self.trajectory.admit_result(&obligations.result);
-                self.trajectory.complete(&obligations.effects);
+                // A failed or error reply completes nothing: its reservation
+                // stays, so an uncertain effect is never refunded.
+                if tool_call_succeeded(&msg) {
+                    self.trajectory.complete(&obligations.effects);
+                }
                 (name, true, false)
             }
             Some(PendingCall::Control { method }) => {
@@ -2064,8 +2262,9 @@ pub(crate) fn run_stdio_proxy(
 )]
 mod tests {
     use super::{
-        ContentInspection, ProxyConfig, ProxyMode, ProxySession, TextInspector, Value, json,
-        model_free_inspector, verify_audit_writable,
+        ContentInspection, Name, OwnedArg, ProxyConfig, ProxyMode, ProxySession, TextInspector,
+        Value, arg_commitment, json, model_free_inspector, tool_call_succeeded, unix_ms,
+        verify_audit_writable,
     };
     use std::path::PathBuf;
 
@@ -2090,6 +2289,7 @@ mod tests {
             model_used: false,
             inspector: model_free_inspector(),
             audit_session_id: None,
+            require_audit: false,
         }
     }
 
@@ -2576,6 +2776,273 @@ requires.effects.excludes = ["deploys"]
         assert!(!trajectory.reserved.iter().any(|n| n.as_str() == "deploys"));
         assert!(contains.contains("-32003"), "{contains}");
         assert!(excludes.contains("-32003"), "{excludes}");
+    }
+
+    fn call_line(id: u32, name: &str, args: &str) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#
+        )
+    }
+
+    #[test]
+    fn typed_arguments_keep_their_shape_for_selectors() {
+        let policy = crate::policy::load_policy(
+            r#"
+[policy]
+version = 2
+trust_chain = ["suspicious", "reviewed", "trusted"]
+
+[[policy.tool]]
+name = "mcp/github/push(branch:main)"
+"#,
+        )
+        .unwrap();
+        let cfg = ProxyConfig {
+            policy,
+            ..config(ProxyMode::Enforce, None)
+        };
+        let decide = |args: &str| {
+            let mut session = ProxySession::new(&cfg).unwrap();
+            session.handle_client_line(&call_line(7, "push", args), &cfg.inspector)
+        };
+        // A string and an array of strings are read as text.
+        for ok in [r#"{"branch":"main"}"#, r#"{"branch":["main","main"]}"#] {
+            let (fwd, reply) = decide(ok);
+            assert!(fwd.is_some() && reply.is_none(), "{ok}: {reply:?}");
+        }
+        // A number, a boolean, null, an object or a mixed array is never read
+        // as text: the selector meets the wrong shape and the call is refused.
+        for other in [
+            r#"{"branch":5}"#,
+            r#"{"branch":true}"#,
+            r#"{"branch":null}"#,
+            r#"{"branch":{"name":"main"}}"#,
+            r#"{"branch":["main",1]}"#,
+        ] {
+            let (fwd, reply) = decide(other);
+            let reply = reply.unwrap();
+            assert!(fwd.is_none(), "{other}");
+            assert!(reply.contains("argument-schema"), "{other}: {reply}");
+        }
+        // An empty array of strings matches no selector.
+        let (fwd, reply) = decide(r#"{"branch":[]}"#);
+        assert!(fwd.is_none() && reply.is_some());
+        // Malformed `arguments` / `params` are refused before any selector.
+        for bad in ["[]", r#""main""#, "7", "null"] {
+            let (fwd, reply) = decide(bad);
+            let reply = reply.unwrap();
+            assert!(fwd.is_none(), "{bad}");
+            assert!(reply.contains("-32602"), "{bad}: {reply}");
+        }
+        let mut session = ProxySession::new(&cfg).unwrap();
+        let (fwd, reply) = session.handle_client_line(
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":["push"]}"#,
+            &cfg.inspector,
+        );
+        assert!(fwd.is_none() && reply.unwrap().contains("-32602"));
+        // Watch mode audits and forwards, as for any other bad frame.
+        let watch = ProxyConfig {
+            policy: cfg.policy.clone(),
+            ..config(ProxyMode::Watch, None)
+        };
+        let mut session = ProxySession::new(&watch).unwrap();
+        let (fwd, _) = session.handle_client_line(&call_line(1, "push", "[]"), &watch.inspector);
+        assert!(fwd.is_some());
+    }
+
+    #[test]
+    fn a_sanitizer_never_reads_a_number_as_text() {
+        let cfg = ProxyConfig {
+            server_name: "web".to_owned(),
+            ..config(ProxyMode::Enforce, None)
+        };
+        // After a private read the session's audience is `self`, so the
+        // search crosses the `OutboundDlpV1` sanitizer.
+        let decide = |args: &str| {
+            use redeye_core::flow::{Audience, Base, LabelState};
+            let (mut trajectory, sanitize) = ProxySession::new(&cfg).unwrap().flow_state();
+            if let LabelState::Known(facet) = &mut trajectory.label {
+                facet.audience = Audience::Bounded {
+                    base: Base::SelfOnly,
+                    readers: Vec::new(),
+                };
+            }
+            let mut session = ProxySession::with_flow_state(&cfg, trajectory, sanitize).unwrap();
+            session.handle_client_line(&call_line(2, "search", args), &cfg.inspector)
+        };
+        let (fwd, reply) = decide(r#"{"query":"rust docs"}"#);
+        assert!(fwd.is_some(), "{reply:?}");
+        for other in [r#"{"query":42}"#, r#"{"query":{"q":"rust"}}"#] {
+            let (fwd, reply) = decide(other);
+            assert!(fwd.is_none(), "{other}");
+            assert!(reply.unwrap().contains("-32001"), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_non_string_argument_commits_to_its_canonical_json() {
+        let v = |s: &str| json::parse(s).unwrap();
+        assert_eq!(
+            arg_commitment(&v(r#"{"a":1,"b":[true,null]}"#)),
+            arg_commitment(&v(r#"{"b":[true,null],"a":1}"#))
+        );
+        let distinct = [
+            r#"{"a":1}"#,
+            r#"{"a":"1"}"#,
+            r#"{"a":1.5}"#,
+            "[1]",
+            "1",
+            "true",
+            "null",
+            r#"["a",1]"#,
+        ];
+        for (i, a) in distinct.iter().enumerate() {
+            for b in distinct.iter().skip(i + 1) {
+                assert_ne!(arg_commitment(&v(a)), arg_commitment(&v(b)), "{a} vs {b}");
+            }
+        }
+        assert_eq!(OwnedArg::of(&v(r#""x""#)), OwnedArg::Str("x".to_owned()));
+        assert_eq!(
+            OwnedArg::of(&v(r#"["x","y"]"#)),
+            OwnedArg::Strs(vec!["x".to_owned(), "y".to_owned()])
+        );
+        assert!(matches!(OwnedArg::of(&v("3")), OwnedArg::Other(_)));
+    }
+
+    #[test]
+    fn effects_are_reserved_at_dispatch_and_completed_only_on_success() {
+        use redeye_core::flow::{Effects, LabelState};
+        let policy = crate::policy::load_policy(
+            r#"
+[policy]
+version = 2
+trust_chain = ["suspicious", "reviewed", "trusted"]
+
+[[policy.tool]]
+name = "mcp/github/deploy"
+effects = ["deploys"]
+"#,
+        )
+        .unwrap();
+        let cfg = ProxyConfig {
+            policy,
+            ..config(ProxyMode::Enforce, None)
+        };
+        let completed = |s: &ProxySession| match &s.flow_state().0.label {
+            LabelState::Known(facet) => facet.effects.clone(),
+            other => panic!("{other:?}"),
+        };
+        let reserved = |s: &ProxySession| {
+            s.flow_state()
+                .0
+                .reserved
+                .iter()
+                .any(|n| n.as_str() == "deploys")
+        };
+        let mut session = ProxySession::new(&cfg).unwrap();
+        let none = Effects::Listed(Vec::new());
+        for (id, reply) in [
+            (
+                3,
+                r#"{"jsonrpc":"2.0","id":3,"result":{"isError":true,"content":[]}}"#,
+            ),
+            (
+                4,
+                r#"{"jsonrpc":"2.0","id":4,"error":{"code":-1,"message":"boom"}}"#,
+            ),
+            (
+                5,
+                r#"{"jsonrpc":"2.0","id":5,"result":{"isError":"yes","content":[]}}"#,
+            ),
+            (6, r#"{"jsonrpc":"2.0","id":6,"result":"done"}"#),
+        ] {
+            let (fwd, _) =
+                session.handle_client_line(&call_line(id, "deploy", "{}"), &cfg.inspector);
+            assert!(fwd.is_some());
+            assert!(reserved(&session), "reserved before dispatch");
+            assert_eq!(completed(&session), none, "nothing completed at dispatch");
+            let _ = session.handle_server_line(reply, &cfg.inspector);
+            assert_eq!(completed(&session), none, "{reply} must not complete");
+            assert!(reserved(&session), "{reply} keeps the reservation");
+        }
+        // No reply at all: the reservation stays.
+        let (fwd, _) = session.handle_client_line(&call_line(8, "deploy", "{}"), &cfg.inspector);
+        assert!(fwd.is_some());
+        assert_eq!(completed(&session), none);
+        // A correlated success completes the effect.
+        let _ = session.handle_server_line(
+            r#"{"jsonrpc":"2.0","id":8,"result":{"content":[{"type":"text","text":"ok"}]}}"#,
+            &cfg.inspector,
+        );
+        assert_eq!(
+            completed(&session),
+            Effects::Listed(vec![Name::new("deploys").unwrap()])
+        );
+        assert!(!reserved(&session));
+        assert!(tool_call_succeeded(
+            &json::parse(r#"{"result":{"isError":false}}"#).unwrap()
+        ));
+    }
+
+    #[test]
+    fn require_audit_refuses_a_frame_whose_record_cannot_be_written() {
+        // A directory as the audit path: every append fails.
+        let dir = std::env::temp_dir().join(format!(
+            "redeye-proxy-unit-reqaudit-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for mode in [ProxyMode::Watch, ProxyMode::Enforce] {
+            let cfg = ProxyConfig {
+                server_name: "filesystem".to_owned(),
+                require_audit: true,
+                ..config(mode, Some(dir.clone()))
+            };
+            let mut session = ProxySession::new(&cfg).unwrap();
+            let (fwd, reply) = session.handle_client_line(
+                &call_line(1, "read_file", r#"{"path":"a"}"#),
+                &cfg.inspector,
+            );
+            assert!(fwd.is_none(), "{mode:?}");
+            assert!(reply.unwrap().contains("-32006"));
+            let action = session.handle_server_line(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#,
+                &cfg.inspector,
+            );
+            assert!(action.to_client.unwrap().contains("-32006"), "{mode:?}");
+            // Without --require-audit the same failure only warns.
+            let lax = ProxyConfig {
+                server_name: "filesystem".to_owned(),
+                ..config(mode, Some(dir.clone()))
+            };
+            let mut session = ProxySession::new(&lax).unwrap();
+            let (fwd, _) = session.handle_client_line(
+                &call_line(1, "read_file", r#"{"path":"a"}"#),
+                &lax.inspector,
+            );
+            assert!(fwd.is_some(), "{mode:?}");
+        }
+        // A writable audit file is written and the frame forwarded.
+        let audit = temp_audit("reqaudit-ok");
+        let cfg = ProxyConfig {
+            server_name: "filesystem".to_owned(),
+            require_audit: true,
+            ..config(ProxyMode::Enforce, Some(audit.clone()))
+        };
+        let mut session = ProxySession::new(&cfg).unwrap();
+        let (fwd, _) = session.handle_client_line(
+            &call_line(1, "read_file", r#"{"path":"a"}"#),
+            &cfg.inspector,
+        );
+        assert!(fwd.is_some());
+        assert!(
+            std::fs::read_to_string(&audit)
+                .unwrap()
+                .contains("\"verdict\":\"allow\"")
+        );
+        let _ = std::fs::remove_file(&audit);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A stand-in for the neural classifier's failure mode on discovery

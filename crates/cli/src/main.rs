@@ -485,31 +485,51 @@ fn cmd_scan(args: &[String]) -> Exit {
     };
     let mut infer_dur = t_infer.elapsed();
 
-    // Optional 150M -> 380M cascade escalation at the card near line.
+    // Optional 150M -> 380M cascade escalation at the card near line. An
+    // escalation that is due but cannot run fails closed when the verdict
+    // gates (`--mode enforce` or `--fail-on-flag`), and is never silent;
+    // the deeper tier keeps every earlier `secrets` / unsettled veto.
     let mut cascaded = false;
+    let mut cascade_note: Option<&str> = None;
     if cascade {
         let should_escalate = !scored.settled
             || loaded
                 .near_cut_ppm()
                 .is_some_and(|near| scored.v1_ppms[0] >= near);
-        if should_escalate
-            && let Some(deep_dir) = resolve_sibling_kit(&dir, "redeye-e-380m-0.1")
-            && deep_dir != dir
-        {
-            let t_load2 = Instant::now();
-            let deep_kit = match LoadedKit::load(&deep_dir, backend) {
-                Ok(k) => k,
-                Err(e) => return refuse_err(&e),
-            };
-            load_dur = load_dur.saturating_add(t_load2.elapsed());
-            let t_infer2 = Instant::now();
-            scored = match deep_kit.score(task, &content, profile) {
-                Ok(s) => s,
-                Err(e) => return refuse_err(&e),
-            };
-            infer_dur = infer_dur.saturating_add(t_infer2.elapsed());
-            loaded = deep_kit;
-            cascaded = true;
+        let gating = mode == ProxyMode::Enforce || fail_on_flag;
+        if should_escalate {
+            match resolve_sibling_kit(&dir, "redeye-e-380m-0.1").filter(|d| *d != dir) {
+                None if gating => {
+                    return refuse_err(
+                        "--cascade escalation is due but the 380M deep kit is not installed (fail closed); run `redeye kit fetch 380m`",
+                    );
+                }
+                None => {
+                    cascade_note = Some("escalation due but the 380M deep kit is unavailable");
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "redeye: warning: --cascade escalation is due but the 380M deep kit is not installed; reporting the first tier's verdict"
+                    );
+                }
+                Some(deep_dir) => {
+                    let t_load2 = Instant::now();
+                    let deep_kit = match LoadedKit::load(&deep_dir, backend) {
+                        Ok(k) => k,
+                        Err(e) => return refuse_err(&format!("cascade deep kit refused: {e}")),
+                    };
+                    load_dur = load_dur.saturating_add(t_load2.elapsed());
+                    let t_infer2 = Instant::now();
+                    let mut deep_scored = match deep_kit.score(task, &content, profile) {
+                        Ok(s) => s,
+                        Err(e) => return refuse_err(&e),
+                    };
+                    infer_dur = infer_dur.saturating_add(t_infer2.elapsed());
+                    deep_scored.keep_vetoes_of(&scored);
+                    scored = deep_scored;
+                    loaded = deep_kit;
+                    cascaded = true;
+                }
+            }
         }
     }
 
@@ -549,6 +569,10 @@ fn cmd_scan(args: &[String]) -> Exit {
                 Value::Str(loaded.backend_name.to_owned()),
             ),
             ("cascaded".to_owned(), Value::Bool(cascaded)),
+            (
+                "cascade_note".to_owned(),
+                cascade_note.map_or(Value::Null, |n| Value::Str(n.to_owned())),
+            ),
             (
                 "prepass".to_owned(),
                 Value::Str(scored.prepass_name.to_owned()),
@@ -889,6 +913,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     let mut backend_arg = "auto";
     let mut audit_path: Option<PathBuf> = None;
     let mut audit_text = false;
+    let mut require_audit = false;
     let mut child_cmd: Option<&str> = None;
     let mut child_args: Vec<String> = Vec::new();
 
@@ -925,7 +950,9 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                         "  --audit FILE           Append zero-text JSONL audit records (verified at startup;\n",
                         "                         owner-only 0600; ts_unix_ms, elapsed_us, verdict, triggers,\n",
                         "                         reason). Audit logging is OFF unless --audit is passed.\n",
-                        "  --audit-text           Include raw text/decoded spans in audit JSONL (opt-in)\n\n",
+                        "  --audit-text           Include raw text/decoded spans in audit JSONL (opt-in)\n",
+                        "  --require-audit        Refuse (never forward) any frame whose audit record cannot\n",
+                        "                         be written and synced (needs --audit)\n\n",
                         "Discovery responses (initialize, tools/list, prompts/list, resources/list) are\n",
                         "inspected as one document of their prose (titles, descriptions, instructions);\n",
                         "schema keywords and plain identifiers are skipped, malformed ones are not.\n\n",
@@ -972,6 +999,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                 Err(e) => return usage_err(&e),
             },
             "--audit-text" => audit_text = true,
+            "--require-audit" => require_audit = true,
             other => {
                 return usage_err(&format!(
                     "unknown flag `{other}` (use `--` before server cmd)"
@@ -986,6 +1014,9 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     };
     if no_model && profile.is_some() {
         return usage_err("--profile requires a model kit and cannot be combined with --no-model");
+    }
+    if require_audit && audit_path.is_none() {
+        return usage_err("--require-audit needs --audit FILE");
     }
 
     if let Some(ref p) = audit_path
@@ -1123,6 +1154,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
         model_used,
         inspector,
         audit_session_id: None,
+        require_audit,
     };
 
     match run_stdio_proxy(cfg, cmd, &child_args) {
@@ -1187,7 +1219,11 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 "  --no-model             post-tool-use: DecodeV5 pre-pass only, without a kit\n",
                 "                         (enforce without a kit and without this flag fails closed)\n",
                 "  --profile NAME         Operating cut: watch or balanced\n",
-                "  --audit FILE           Zero-text JSONL audit path (default: $REDEYE_HOME/audit/claude-code.jsonl)\n"
+                "  --audit FILE           Zero-text JSONL audit path (default: $REDEYE_HOME/audit/claude-code.jsonl)\n",
+                "  --require-audit        Fail closed (deny / block) when an audit record cannot be durably written\n\n",
+                "In --mode enforce a missing session_id, or session state written under another\n",
+                "policy or session, fails closed. Declared effects are reserved at PreToolUse and\n",
+                "completed only when PostToolUse reports success for the same tool_use_id.\n"
             )
         );
         return Exit::Clean;
@@ -1199,6 +1235,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
     let mut profile: Option<OperatingProfile> = None;
     let mut audit_arg: Option<&str> = None;
     let mut no_model = false;
+    let mut require_audit = false;
 
     let mut i = 0_usize;
     while let Some(arg) = rest.get(i).map(String::as_str) {
@@ -1207,7 +1244,8 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 let _ = writeln!(
                     io::stdout(),
                     "usage: redeye hook claude-code {action} [--mode watch|enforce] [--policy FILE]\n\
-                     \x20      [--kit DIR | --no-model] [--profile watch|balanced] [--audit FILE]\n\n\
+                     \x20      [--kit DIR | --no-model] [--profile watch|balanced] [--audit FILE]\n\
+                     \x20      [--require-audit]\n\n\
                      Default zero-text audit log: $REDEYE_HOME/audit/claude-code.jsonl\n\
                      Session state dir (mode 0700/0600): $REDEYE_HOME/state/"
                 );
@@ -1240,6 +1278,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 Err(e) => return usage_err(&e),
             },
             "--no-model" | "--model-free" => no_model = true,
+            "--require-audit" => require_audit = true,
             other => return usage_err(&format!("unknown hook flag `{other}`")),
         }
         i = i.saturating_add(1);
@@ -1250,6 +1289,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
     }
 
     let effective_audit = audit_arg.map_or_else(hook::default_hook_audit_path, PathBuf::from);
+    let strict = mode == ProxyMode::Enforce;
 
     match action {
         "install" => {
@@ -1260,6 +1300,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 profile: profile.map(OperatingProfile::name),
                 audit_path: audit_arg,
                 no_model,
+                require_audit,
             };
             let _ = write!(io::stdout(), "{}", hook::claude_code_install_snippet(&opts));
             let mut err = io::stderr().lock();
@@ -1274,7 +1315,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             );
             let _ = writeln!(
                 err,
-                "redeye: UserPromptSubmit stores the current turn prompt in $REDEYE_HOME/state/task-<session>.txt (mode 0600)."
+                "redeye: UserPromptSubmit stores the current turn prompt in $REDEYE_HOME/state/task-<session-key>.txt (mode 0600; the key is a BLAKE3 digest of the session id)."
             );
             let _ = writeln!(
                 err,
@@ -1282,7 +1323,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             );
             let _ = writeln!(
                 err,
-                "redeye: per-session flow state lives in $REDEYE_HOME/state/flow-<session>.json; restrictions persist for the session (see docs/POLICY.md to inspect or reset)."
+                "redeye: per-session flow state lives in $REDEYE_HOME/state/flow-<session-key>.json, bound to the policy's digest; restrictions persist for the session (see docs/POLICY.md to inspect or reset)."
             );
             if mode == ProxyMode::Enforce {
                 let _ = writeln!(
@@ -1332,7 +1373,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             // Reset per-turn sanitizer counter atomically under the session
             // lock while preserving cumulative session trust/audience narrowing.
             if let Ok(ir) = load_hook_policy(policy_path) {
-                let _ = hook::PersistedFlow::with_locked(session_id, &ir, |flow| {
+                let _ = hook::PersistedFlow::with_locked(session_id, &ir, strict, |flow| {
                     flow.sanitize.sanitized_calls_used = 0;
                     Ok(((), true))
                 });
@@ -1410,10 +1451,17 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 }
             };
             let session_id = event.get("session_id").and_then(Value::as_str);
+            let tool_use_id = event.get("tool_use_id").and_then(Value::as_str);
             let raw_tool = event
                 .get("tool_name")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
+            if strict && session_id.is_none_or(str::is_empty) {
+                let msg = "hook event has no session_id; refusing in enforce mode (fail closed)";
+                audit_hook_rejection(&effective_audit, None, "pre_tool_use", raw_tool, mode, msg);
+                let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", msg));
+                return Exit::Clean;
+            }
             let (server_name, tool_leaf) = hook::map_claude_tool_pair(raw_tool);
             let tool_input = event
                 .get("tool_input")
@@ -1435,7 +1483,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             let pre_audit_path = if let Some(p) = audit_arg {
                 let pb = PathBuf::from(p);
                 if let Err(e) = verify_audit_writable(&pb) {
-                    if mode == ProxyMode::Enforce {
+                    if mode == ProxyMode::Enforce || require_audit {
                         let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &e));
                         return Exit::Clean;
                     }
@@ -1443,10 +1491,15 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 }
                 Some(pb)
             } else {
-                let _ = verify_audit_writable(&effective_audit);
+                if let Err(e) = verify_audit_writable(&effective_audit)
+                    && require_audit
+                {
+                    let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &e));
+                    return Exit::Clean;
+                }
                 Some(effective_audit.clone())
             };
-            let tx_res = hook::PersistedFlow::with_locked(session_id, &policy_ir, |flow| {
+            let tx_res = hook::PersistedFlow::with_locked(session_id, &policy_ir, strict, |flow| {
                 let cfg = ProxyConfig {
                     server_name,
                     mode,
@@ -1456,27 +1509,38 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     model_used: false,
                     inspector: model_free_inspector(),
                     audit_session_id: Some(hook::safe_session_id(session_id)),
+                    require_audit,
                 };
                 let mut session =
                     ProxySession::with_flow_state(&cfg, flow.trajectory.clone(), flow.sanitize)?;
                 let (_, reply) = session.handle_client_line(&rpc_line, &cfg.inspector);
                 if reply.is_some() {
                     // An asked call may still run once the person approves:
-                    // its result delta and effects are admitted now (fail
-                    // closed). A denied call admits nothing. The state is
+                    // its result delta is admitted and its effects reserved
+                    // now (fail closed), awaiting a correlated PostToolUse
+                    // success. A denied call admits nothing. The state is
                     // persisted either way, so every session that ever ran a
                     // tool has a state file an unattributed taint
                     // (`lower_all_sessions`) can reach.
                     session.admit_last_ask();
+                    let dispatched = session.take_dispatched_effects();
                     let (trajectory, sanitize) = session.flow_state();
                     flow.trajectory = trajectory;
                     flow.sanitize = sanitize;
+                    if let Some(effects) = dispatched {
+                        flow.record_dispatch(tool_use_id, effects);
+                    }
                     return Ok((reply, true));
                 }
-                session.admit_pending_deltas();
+                // Allowed: the delta was admitted and the effects reserved at
+                // dispatch; they complete only on PostToolUse success.
+                let dispatched = session.take_dispatched_effects();
                 let (trajectory, sanitize) = session.flow_state();
                 flow.trajectory = trajectory;
                 flow.sanitize = sanitize;
+                if let Some(effects) = dispatched {
+                    flow.record_dispatch(tool_use_id, effects);
+                }
                 Ok((None, true))
             });
             let reply = match tx_res {
@@ -1552,7 +1616,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             let raw = match hook::read_bounded_hook_stdin(json::MAX_BYTES) {
                 hook::BoundedHookInput::WithinLimit(v) => v,
                 hook::BoundedHookInput::Rejected { reason, session_id } => {
-                    lower_hook_trust(session_id.as_deref(), &policy_ir);
+                    lower_hook_trust(session_id.as_deref(), &policy_ir, strict);
                     let session_scope = if session_id.is_some() {
                         "session"
                     } else {
@@ -1597,7 +1661,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 Ok(v) => v,
                 Err(e) => {
                     let sid = hook::extract_top_level_session_id(raw.as_bytes());
-                    lower_hook_trust(sid.as_deref(), &policy_ir);
+                    lower_hook_trust(sid.as_deref(), &policy_ir, strict);
                     let msg = format!("invalid hook JSON: {e}");
                     let audit_entry = Value::Object(vec![
                         (
@@ -1623,17 +1687,51 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     return Exit::Clean;
                 }
             };
-            let session_id = event.get("session_id").and_then(Value::as_str);
+            let session_id = event
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|sid| !sid.is_empty());
             let raw_tool = event
                 .get("tool_name")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
+            if strict && session_id.is_none() {
+                // Unattributable in enforce: every session is lowered and
+                // the result is blocked (fail closed).
+                lower_hook_trust(None, &policy_ir, strict);
+                let msg = "hook event has no session_id; refusing in enforce mode (fail closed)";
+                audit_hook_rejection(&effective_audit, None, "post_tool_use", raw_tool, mode, msg);
+                let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(msg));
+                return Exit::Clean;
+            }
+            // Settle the call this result answers: its reserved effects
+            // complete only on a reported success for the same tool_use_id.
+            let tool_use_id = event.get("tool_use_id").and_then(Value::as_str);
+            let succeeded = hook::tool_response_succeeded(&event);
+            if let Err(e) =
+                hook::PersistedFlow::with_locked(session_id, &policy_ir, strict, |flow| {
+                    let settled = flow.settle_call(tool_use_id, succeeded);
+                    Ok(((), settled))
+                })
+                && strict
+            {
+                audit_hook_rejection(
+                    &effective_audit,
+                    session_id,
+                    "post_tool_use",
+                    raw_tool,
+                    mode,
+                    &e,
+                );
+                let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(&e));
+                return Exit::Clean;
+            }
             let saved_task = fs::read_to_string(hook::task_state_path(session_id)).ok();
             let text = hook::extract_tool_response_text(&event);
             if text.len() > INPUT_BYTES {
                 // Lower persisted trust to suspicious whenever an uninspected
                 // >256 KiB tool response is encountered.
-                lower_hook_trust(session_id, &policy_ir);
+                lower_hook_trust(session_id, &policy_ir, strict);
                 let audit_entry = Value::Object(vec![
                     (
                         "direction".to_owned(),
@@ -1683,7 +1781,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 // Enforce mode never degrades silently to a pre-pass-only
                 // inspector: an uninspected result is unknown, so trust is
                 // lowered and the result blocked, as for any other unknown.
-                lower_hook_trust(session_id, &policy_ir);
+                lower_hook_trust(session_id, &policy_ir, strict);
                 let msg = "no model kit found in --mode enforce (fail closed); run `redeye kit fetch`, pass --kit DIR, or pass --no-model for DecodeV5 only";
                 audit_hook_rejection(
                     &effective_audit,
@@ -1703,7 +1801,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 let loaded = match LoadedKit::load(&dir, BestQ8::detect()) {
                     Ok(k) => k,
                     Err(e) => {
-                        lower_hook_trust(session_id, &policy_ir);
+                        lower_hook_trust(session_id, &policy_ir, strict);
                         audit_hook_rejection(
                             &effective_audit,
                             session_id,
@@ -1738,7 +1836,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         )
                     }
                     Err(e) => {
-                        lower_hook_trust(session_id, &policy_ir);
+                        lower_hook_trust(session_id, &policy_ir, strict);
                         audit_hook_rejection(
                             &effective_audit,
                             session_id,
@@ -1777,7 +1875,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         )
                     }
                     Err(r) => {
-                        lower_hook_trust(session_id, &policy_ir);
+                        lower_hook_trust(session_id, &policy_ir, strict);
                         let msg = format!("pre-pass refused: {}", r.name());
                         audit_hook_rejection(
                             &effective_audit,
@@ -1827,36 +1925,56 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 ("triggers".to_owned(), mcp_proxy::triggers_value(&triggers)),
                 ("reason".to_owned(), Value::Str(reason.clone())),
             ]);
-            if let Err(e) = hook::append_hook_audit(&effective_audit, session_id, &audit_entry)
-                && audit_arg.is_some()
-            {
-                let _ = writeln!(io::stderr().lock(), "redeye: {e}");
+            if let Err(e) = hook::append_hook_audit_durable(
+                &effective_audit,
+                session_id,
+                &audit_entry,
+                require_audit,
+            ) {
+                if require_audit {
+                    // The session is still narrowed below; the result is
+                    // reported blocked because its record is missing.
+                    lower_hook_trust(session_id, &policy_ir, strict);
+                    let _ = writeln!(
+                        io::stdout(),
+                        "{}",
+                        hook::post_tool_block_response(&format!(
+                            "redeye: audit record could not be durably written (--require-audit): {e}"
+                        ))
+                    );
+                    return Exit::Clean;
+                }
+                if audit_arg.is_some() {
+                    let _ = writeln!(io::stderr().lock(), "redeye: {e}");
+                }
             }
             if flagged_inst || flagged_sec {
-                let lock_res = hook::PersistedFlow::with_locked(session_id, &policy_ir, |flow| {
-                    if flagged_inst
-                        && let redeye_core::flow::LabelState::Known(facet) =
-                            &mut flow.trajectory.label
-                    {
-                        facet.trust = redeye_core::flow::Rank(0);
-                    }
-                    if flagged_sec {
-                        if let redeye_core::flow::LabelState::Known(facet) =
-                            &mut flow.trajectory.label
+                let lock_res =
+                    hook::PersistedFlow::with_locked(session_id, &policy_ir, strict, |flow| {
+                        if flagged_inst
+                            && let redeye_core::flow::LabelState::Known(facet) =
+                                &mut flow.trajectory.label
                         {
-                            // Restrict-only: meet, never replace (a narrower
-                            // audience such as `nobody` must stay narrower).
-                            facet.audience =
-                                facet.audience.meet(&redeye_core::flow::Audience::Bounded {
-                                    base: redeye_core::flow::Base::SelfOnly,
-                                    readers: Vec::new(),
-                                });
+                            facet.trust = redeye_core::flow::Rank(0);
                         }
-                        flow.sanitize.secrets_flagged = true;
-                        flow.sanitize.confidentiality = redeye_core::label::Confidentiality::Secret;
-                    }
-                    Ok(((), true))
-                });
+                        if flagged_sec {
+                            if let redeye_core::flow::LabelState::Known(facet) =
+                                &mut flow.trajectory.label
+                            {
+                                // Restrict-only: meet, never replace (a narrower
+                                // audience such as `nobody` must stay narrower).
+                                facet.audience =
+                                    facet.audience.meet(&redeye_core::flow::Audience::Bounded {
+                                        base: redeye_core::flow::Base::SelfOnly,
+                                        readers: Vec::new(),
+                                    });
+                            }
+                            flow.sanitize.secrets_flagged = true;
+                            flow.sanitize.confidentiality =
+                                redeye_core::label::Confidentiality::Secret;
+                        }
+                        Ok(((), true))
+                    });
                 if let Err(e) = lock_res
                     && mode == ProxyMode::Enforce
                 {
@@ -1920,12 +2038,12 @@ fn load_hook_policy(policy_path: Option<&str>) -> Result<redeye_core::ir::Policy
 /// (no `session_id` found, e.g. an oversized event whose id lies past the
 /// scanned prefix), every persisted session is lowered: an uninspected
 /// payload must not leave the real session at its earlier trust.
-fn lower_hook_trust(session_id: Option<&str>, policy_ir: &redeye_core::ir::PolicyIr) {
-    if session_id.is_none() {
-        let _ = hook::PersistedFlow::lower_all_sessions(policy_ir);
+fn lower_hook_trust(session_id: Option<&str>, policy_ir: &redeye_core::ir::PolicyIr, strict: bool) {
+    if session_id.is_none_or(str::is_empty) {
+        let _ = hook::PersistedFlow::lower_all_sessions(policy_ir, strict);
         return;
     }
-    let _ = hook::PersistedFlow::with_locked(session_id, policy_ir, |flow| {
+    let _ = hook::PersistedFlow::with_locked(session_id, policy_ir, strict, |flow| {
         if let redeye_core::flow::LabelState::Known(facet) = &mut flow.trajectory.label {
             facet.trust = redeye_core::flow::Rank(0);
         }
@@ -3129,6 +3247,7 @@ mod tests {
             profile: Some("balanced"),
             audit_path: Some("/var/tmp/hook.jsonl"),
             no_model: false,
+            require_audit: true,
         });
         let parsed = super::json::parse(&snippet);
         assert!(
@@ -3141,6 +3260,7 @@ mod tests {
         assert!(snippet.contains("--profile balanced"));
         assert!(snippet.contains("--audit /var/tmp/hook.jsonl"));
         assert!(!snippet.contains("--no-model"));
+        assert!(snippet.contains("pre-tool-use --mode enforce --policy '/etc/redeye/my policy.toml' --audit /var/tmp/hook.jsonl --require-audit"));
         let model_free = super::hook::claude_code_install_snippet(&super::HookInstallOpts {
             mode: "enforce",
             policy_path: None,
@@ -3148,7 +3268,9 @@ mod tests {
             profile: None,
             audit_path: None,
             no_model: true,
+            require_audit: false,
         });
+        assert!(!model_free.contains("--require-audit"));
         assert!(model_free.contains("post-tool-use --mode enforce --no-model"));
 
         let broken = policy::load_policy("not = [valid");

@@ -23,6 +23,15 @@ fn redeye_cmd() -> Command {
     cmd
 }
 
+/// The state-file key `redeye hook` names a session's files by: hex BLAKE3
+/// of `"redeye-hook-session-v1\0claude-code\0" || session_id`.
+fn skey(session_id: &str) -> String {
+    let mut h = redeye_core::hash::blake3::Hasher::new();
+    h.update(b"redeye-hook-session-v1\0claude-code\0");
+    h.update(session_id.as_bytes());
+    String::from_utf8(redeye_core::hash::hex(&h.finalize()).to_vec()).unwrap()
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -544,7 +553,7 @@ fn hook_claude_code_install_task_persistence_and_enforce() {
         .write_all(br#"{"session_id":"sess-42","prompt":"Summarize README"}"#)
         .unwrap();
     assert_eq!(ups.wait().unwrap().code(), Some(0));
-    let saved_path = dir.join("state/task-sess-42.txt");
+    let saved_path = dir.join(format!("state/task-{}.txt", skey("sess-42")));
     let saved = fs::read_to_string(&saved_path).unwrap();
     assert_eq!(saved, "Summarize README");
     #[cfg(unix)]
@@ -859,7 +868,8 @@ fn hook_claude_code_install_task_persistence_and_enforce() {
             .contains("\"decision\":\"block\"")
     );
     assert!(
-        !dir.join("state/flow-spoof-sid.json").exists(),
+        !dir.join(format!("state/flow-{}.json", skey("spoof-sid")))
+            .exists(),
         "spoofed session_id inside tool_response must not be touched"
     );
     let mut edit_after_5m = redeye_cmd()
@@ -1054,7 +1064,11 @@ fn hook_claude_code_install_task_persistence_and_enforce() {
     );
 
     // Corrupted persisted flow state file MUST fail closed (deny) in enforce mode!
-    fs::write(dir.join("state/flow-corrupt.json"), "{\"trust_rank\":").unwrap();
+    fs::write(
+        dir.join(format!("state/flow-{}.json", skey("corrupt"))),
+        "{\"trust_rank\":",
+    )
+    .unwrap();
     let mut pre_corrupt = redeye_cmd()
         .env("REDEYE_HOME", &dir)
         .args(["hook", "claude-code", "pre-tool-use", "--mode", "enforce"])
@@ -1119,7 +1133,8 @@ fn hook_claude_code_install_task_persistence_and_enforce() {
         assert_eq!(p_read.wait().unwrap().code(), Some(0));
         assert_eq!(p_web.wait().unwrap().code(), Some(0));
 
-        let state_txt = fs::read_to_string(dir.join(format!("state/flow-{sid}.json"))).unwrap();
+        let state_txt =
+            fs::read_to_string(dir.join(format!("state/flow-{}.json", skey(&sid)))).unwrap();
         assert!(
             state_txt.contains("\"audience\":{\"base\":\"self\""),
             "race round {round} lost Read audience narrowing: {state_txt}"
@@ -1634,7 +1649,7 @@ excludes = ["fetched"]
         pre(&dir, &extra, "aud", "mcp__chat__post_internal", "{}").trim(),
         ""
     );
-    let state = fs::read_to_string(dir.join("state/flow-aud.json")).unwrap();
+    let state = fs::read_to_string(dir.join(format!("state/flow-{}.json", skey("aud")))).unwrap();
     assert!(
         state.contains(r#""audience":{"base":"internal","readers":["carol@example.com"]}"#),
         "{state}"
@@ -1665,7 +1680,7 @@ excludes = ["fetched"]
 
     // A legacy (pre-v2) state file is refused, never read as wider.
     fs::write(
-        dir.join("state/flow-legacy.json"),
+        dir.join(format!("state/flow-{}.json", skey("legacy"))),
         r#"{"trust_rank":2,"audience_self_only":false,"secrets_flagged":false,"sanitized_calls_used":0}"#,
     )
     .unwrap();
@@ -2251,5 +2266,219 @@ fn hook_refuses_a_symlinked_audit_path() {
     );
     assert!(!out.contains("symbolic link"), "{out}");
     assert!(!out.contains("cannot"), "{out}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hook_completes_effects_only_on_a_correlated_post_tool_use_success() {
+    let dir = temp_dir("effects-settle");
+    let policy = dir.join("fx.toml");
+    fs::write(
+        &policy,
+        r#"[policy]
+version = 2
+trust_chain = ["suspicious", "reviewed", "trusted"]
+
+[[policy.tool]]
+name = "mcp/web/fetch"
+effects = ["fetched"]
+
+[[policy.tool]]
+name = "mcp/mail/send_email"
+requires.effects.contains = ["fetched"]
+"#,
+    )
+    .unwrap();
+    let p = policy.display().to_string();
+    let extra = ["--policy", p.as_str()];
+    let post_extra = ["--policy", p.as_str(), "--no-model"];
+    let pre_id = |id: &str| {
+        let event = format!(
+            r#"{{"session_id":"s1","tool_use_id":"{id}","tool_name":"WebFetch","tool_input":{{"url":"https://example.org/"}}}}"#
+        );
+        hook_run(&dir, "pre-tool-use", &extra, &event)
+    };
+    let post_id = |id: &str, response: &str| {
+        let event = format!(
+            r#"{{"session_id":"s1","tool_use_id":"{id}","tool_name":"WebFetch","tool_response":{response}}}"#
+        );
+        hook_run(&dir, "post-tool-use", &post_extra, &event)
+    };
+    let send_denied = || {
+        let out = pre(&dir, &extra, "s1", "mcp__mail__send_email", "{}");
+        out.contains("\"permissionDecision\":\"deny\"")
+    };
+
+    // Allowed fetch: reserved, not completed.
+    assert_eq!(pre_id("t1"), (0, String::new()));
+    assert!(send_denied(), "a dispatched call has not completed");
+    // Its PostToolUse reports failure: still not completed.
+    let (code, _) = post_id("t1", r#"{"isError":true,"content":"boom"}"#);
+    assert_eq!(code, 0);
+    assert!(send_denied(), "a failed call completes nothing");
+    // A success for another id completes nothing.
+    assert_eq!(pre_id("t2").0, 0);
+    let (code, _) = post_id("t9", r#""fetched page""#);
+    assert_eq!(code, 0);
+    assert!(send_denied(), "an uncorrelated success completes nothing");
+    // The correlated success completes the effect.
+    let (code, out) = post_id("t2", r#""fetched page""#);
+    assert_eq!((code, out.trim()), (0, ""));
+    assert!(!send_denied(), "a correlated success completes the effect");
+    let state = fs::read_to_string(dir.join(format!("state/flow-{}.json", skey("s1")))).unwrap();
+    assert!(
+        state.contains(r#""format":"redeye-hook-flow-v3""#),
+        "{state}"
+    );
+    assert!(state.contains(r#""effects":["fetched"]"#), "{state}");
+    assert!(
+        !state.contains("t1") && !state.contains("t2"),
+        "no raw ids: {state}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hook_enforce_refuses_a_missing_session_id_or_a_state_of_another_policy() {
+    let dir = temp_dir("hook-bind");
+    // No session id: deny before and block after, in enforce.
+    let (code, out) = hook_run(
+        &dir,
+        "pre-tool-use",
+        &[],
+        r#"{"tool_name":"Read","tool_input":{"file_path":"a"}}"#,
+    );
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("\"permissionDecision\":\"deny\"") && out.contains("session_id"),
+        "{out}"
+    );
+    let (code, out) = hook_run(
+        &dir,
+        "post-tool-use",
+        &["--no-model"],
+        r#"{"session_id":"","tool_name":"Read","tool_response":"x"}"#,
+    );
+    assert_eq!(code, 0);
+    assert!(out.contains("\"decision\":\"block\""), "{out}");
+
+    // A state written under one policy is refused under another in enforce.
+    let a = dir.join("a.toml");
+    let b = dir.join("b.toml");
+    let body = |extra: &str| {
+        format!(
+            "[policy]\nversion = 2\ntrust_chain = [\"suspicious\", \"reviewed\", \"trusted\"]\n\n[[policy.tool]]\nname = \"mcp/filesystem/read_file\"\n{extra}"
+        )
+    };
+    fs::write(&a, body("")).unwrap();
+    fs::write(&b, body("description = \"other\"\n")).unwrap();
+    let pa = a.display().to_string();
+    let pb = b.display().to_string();
+    assert_eq!(
+        pre(
+            &dir,
+            &["--policy", &pa],
+            "pm",
+            "Read",
+            r#"{"file_path":"a"}"#
+        )
+        .trim(),
+        ""
+    );
+    let refused = pre(
+        &dir,
+        &["--policy", &pb],
+        "pm",
+        "Read",
+        r#"{"file_path":"a"}"#,
+    );
+    assert!(
+        refused.contains("\"permissionDecision\":\"deny\"") && refused.contains("another policy"),
+        "{refused}"
+    );
+    // Deleting the state beside its lock never resets the session in enforce.
+    fs::remove_file(dir.join(format!("state/flow-{}.json", skey("pm")))).unwrap();
+    let reset = pre(
+        &dir,
+        &["--policy", &pa],
+        "pm",
+        "Read",
+        r#"{"file_path":"a"}"#,
+    );
+    assert!(
+        reset.contains("\"permissionDecision\":\"deny\"") && reset.contains("missing"),
+        "{reset}"
+    );
+    // Watch mode restores restrict-only and lets the call through.
+    let mut watch = redeye_cmd()
+        .env("REDEYE_HOME", &dir)
+        .args([
+            "hook",
+            "claude-code",
+            "pre-tool-use",
+            "--mode",
+            "watch",
+            "--policy",
+            &pb,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    watch
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"session_id":"pm2","tool_name":"Read","tool_input":{"file_path":"a"}}"#)
+        .unwrap();
+    let out = watch.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!String::from_utf8(out.stdout).unwrap().contains("deny"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hook_require_audit_fails_closed_when_the_record_cannot_be_written() {
+    let dir = temp_dir("hook-reqaudit");
+    let audit_dir = dir.join("audit-is-a-dir");
+    fs::create_dir_all(&audit_dir).unwrap();
+    let audit = audit_dir.display().to_string();
+    for mode in ["watch", "enforce"] {
+        let mut child = redeye_cmd()
+            .env("REDEYE_HOME", &dir)
+            .args([
+                "hook",
+                "claude-code",
+                "pre-tool-use",
+                "--mode",
+                mode,
+                "--audit",
+                &audit,
+                "--require-audit",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"session_id":"ra","tool_name":"Read","tool_input":{"file_path":"a"}}"#)
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.contains("\"permissionDecision\":\"deny\""),
+            "{mode}: {stdout}"
+        );
+    }
+    // mcp-proxy: --require-audit needs --audit.
+    let out = redeye_cmd()
+        .args(["mcp-proxy", "--require-audit", "--no-model", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(64));
     let _ = fs::remove_dir_all(&dir);
 }

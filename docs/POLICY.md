@@ -42,13 +42,17 @@ delta = { trust = "suspicious" }
 
 ## Session State
 
-`hook claude-code` persists each session's flow facet in `$REDEYE_HOME/state/flow-<session>.json` (directory `0700`, file `0600`; `$REDEYE_HOME` defaults to `~/.local/share/redeye`). Restrictions are monotonic within a session by design:
+`hook claude-code` persists each session's flow facet in `$REDEYE_HOME/state/flow-<key>.json` (directory `0700`, file `0600`; `$REDEYE_HOME` defaults to `~/.local/share/redeye`). `<key>` is the lowercase hex BLAKE3 of `"redeye-hook-session-v1\0claude-code\0" || session_id`, so every distinct session id has its own file however long it is or whatever it holds (`default` when there is no id; `--mode enforce` refuses an event without one). The file (`redeye-hook-flow-v3`) is bound to the loaded policy's digest and to its own key: in `--mode enforce` a state written under another policy, for another session, or missing beside the `flow-<key>.lock` its session created is refused (fail closed). Restrictions are monotonic within a session by design:
 
 - After an approved `Bash` call (`mcp/shell/exec`: `requires.attention = ["confirm_change"]`, `delta = { audience = ["self"], trust = "suspicious" }`, `effects = ["runs"]`), the session holds `"trust_rank": 0` (`suspicious`), `"audience": {"base": "self", ...}`, and `"reserved": ["runs"]`. Later public sends are denied (`flow-audience-missing`), and calls that require `reviewed` trust ask for confirmation.
 - A `PostToolUse` alarm restricts the same way: `instructions` lowers trust to `suspicious`; `secrets` narrows the audience to `self` and sets `secrets_flagged`, which also makes `OutboundDlpV1` refuse every crossing (`dlp-private-data-taint`).
 - `UserPromptSubmit` resets only the per-turn sanitizer counter (`sanitized_calls_used`), never trust or audience.
+- Effects are reserved, never completed, when `PreToolUse` lets a call through (or asks for it); the state remembers them under a digest of the call's `tool_use_id`. They complete only when `PostToolUse` for the same `tool_use_id` reports success (`isError`/`is_error` not true, `success` not false, `interrupted` not true). A failed or unknown outcome keeps the reservation. `mcp-proxy` does the same: a `tools/call` reply completes its effects only with no JSON-RPC `error` and `isError` absent or `false`.
+- `--require-audit` (on `hook claude-code` and `mcp-proxy`) refuses the call or withholds the result whenever its audit record cannot be written and synced.
 
-Inspect a session with `cat "$REDEYE_HOME/state/flow-<session>.json"`. To reset one deliberately (for example after reviewing what a `Bash` call returned), delete `flow-<session>.json` and its `flow-<session>.lock`; the next hook call starts that session from the policy's root (`trusted`, `public`, no effects). A corrupted or legacy state file is refused (fail closed), never read as wider.
+Inspect a session with `cat "$REDEYE_HOME/state/flow-<key>.json"`. To reset one deliberately (for example after reviewing what a `Bash` call returned), delete both `flow-<key>.json` and its `flow-<key>.lock`; the next hook call starts that session from the policy's root (`trusted`, `public`, no effects). A corrupted or legacy (`v1`, `v2`) state file is refused (fail closed), never read as wider.
+
+`tools/call` arguments keep their JSON shape: a string, an array of strings, or (for a number, boolean, `null`, object or mixed array) a domain-separated BLAKE3 commitment to the value's canonical JSON. A selector or `OutboundDlpV1` sanitizer that meets a non-string value refuses the call (`flow-argument-schema` / `UncheckedArgument`) rather than reading it as text, and `params` / `arguments` that are not JSON objects are refused before any selector runs.
 
 ## Inspecting Policies
 
