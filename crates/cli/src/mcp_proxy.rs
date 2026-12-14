@@ -376,13 +376,93 @@ pub(crate) fn complete_audit_fields(fields: &mut Vec<(String, Value)>, elapsed: 
     }
 }
 
+/// `O_NOFOLLOW` for this target: `open(2)` fails with `ELOOP` when the
+/// final path component is a symbolic link (directories earlier in the path,
+/// such as macOS `/tmp -> /private/tmp`, are still followed). The values
+/// are the kernel/libc ones: Linux's asm-generic `0o400000`, Linux arm,
+/// aarch64 and powerpc's `0o100000`, and the BSDs' and Darwin's `0x0100`.
+/// On a Unix target not listed here it is `None`, and only the
+/// `lstat` checks in [`open_audit_append`] guard the path.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "s390x"
+    )
+))]
+const O_NOFOLLOW: Option<i32> = Some(0x2_0000);
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const O_NOFOLLOW: Option<i32> = Some(0x8000);
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW: Option<i32> = Some(0x0100);
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "loongarch64",
+                target_arch = "s390x",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NOFOLLOW: Option<i32> = None;
+
+/// Make `opts` refuse a symbolic link at the final path component, where
+/// this target's `O_NOFOLLOW` is known (see [`O_NOFOLLOW`]).
+#[cfg(unix)]
+pub(crate) fn no_follow(opts: &mut OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if let Some(flag) = O_NOFOLLOW {
+        opts.custom_flags(flag);
+    }
+}
+
 /// Open an audit log for append, owner-only (`0600`) on Unix.
+///
+/// A symbolic link at the audit path is refused before anything is opened,
+/// changed or written: `lstat` first (every platform), then `O_NOFOLLOW` on
+/// the open itself (Unix), then a check that the opened file is still the
+/// one at the path. Otherwise an audit path that is a link would have the
+/// link's target chmodded and appended to.
 ///
 /// `OpenOptionsExt::mode` applies only when the file is created, so an
 /// existing regular file with a wider mode (`0644`) is tightened to `0600`
-/// here; one whose mode cannot be changed (owned by another user) is
-/// refused rather than written readable by others. A non-regular path
-/// (`/dev/null`, a FIFO) is left as it is.
+/// here, through the open handle; one whose mode cannot be changed (owned
+/// by another user) is refused rather than written readable by others. A
+/// non-regular path (`/dev/null`, a FIFO) is left as it is.
 ///
 /// # Errors
 ///
@@ -391,22 +471,52 @@ pub(crate) fn open_audit_append(
     path: &std::path::Path,
     label: &str,
 ) -> Result<std::fs::File, String> {
+    let refuse_link = || {
+        format!(
+            "refusing {label} `{}`: it is a symbolic link",
+            path.display()
+        )
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => return Err(refuse_link()),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("cannot stat {label} `{}`: {e}", path.display()));
+        }
+    }
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
+        no_follow(&mut opts);
     }
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("cannot open {label} `{}`: {e}", path.display()))?;
+    let file = opts.open(path).map_err(|e| {
+        // ELOOP: the final component turned into a link after the lstat.
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            refuse_link()
+        } else {
+            format!("cannot open {label} `{}`: {e}", path.display())
+        }
+    })?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let meta = file
             .metadata()
             .map_err(|e| format!("cannot stat {label} `{}`: {e}", path.display()))?;
+        // The file opened must be the one at the path, not a link's target
+        // (this also covers a target with no known `O_NOFOLLOW`).
+        let at_path = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("cannot stat {label} `{}`: {e}", path.display()))?;
+        if at_path.file_type().is_symlink()
+            || at_path.dev() != meta.dev()
+            || at_path.ino() != meta.ino()
+        {
+            return Err(refuse_link());
+        }
         if meta.is_file() && meta.permissions().mode() & 0o777 != 0o600 {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| {
@@ -2756,5 +2866,129 @@ requires.effects.excludes = ["deploys"]
         let log = std::fs::read_to_string(&audit).unwrap();
         let _ = std::fs::remove_file(&audit);
         assert_eq!(log.lines().count(), 1, "{log}");
+    }
+
+    /// A `0755` target file with sentinel content and a symlink to it,
+    /// in a fresh directory.
+    #[cfg(unix)]
+    fn linked_target(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_audit(tag).with_extension("d");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.sh");
+        std::fs::write(&target, "#!/bin/sh\necho sentinel\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.join("audit.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        (dir, target, link)
+    }
+
+    #[cfg(unix)]
+    fn assert_target_untouched(target: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = std::fs::metadata(target).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o755, "mode kept");
+        assert_eq!(
+            std::fs::read_to_string(target).unwrap(),
+            "#!/bin/sh\necho sentinel\n",
+            "zero bytes appended"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_audit_path_is_refused_and_its_target_untouched() {
+        let (dir, target, link) = linked_target("symlink");
+        let err = verify_audit_writable(&link).unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+        assert_target_untouched(&target);
+        let err = super::open_audit_append(&link, "audit log").unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+        assert_target_untouched(&target);
+
+        // A session whose audit path is a link writes nothing through it.
+        let cfg = config(ProxyMode::Watch, Some(link.clone()));
+        let mut session = ProxySession::new(&cfg).unwrap();
+        let _ = session.handle_client_line("{not json", &cfg.inspector);
+        assert_target_untouched(&target);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // A dangling link is refused too, and its target is not created.
+        let dangling = dir.join("dangling.jsonl");
+        let missing = dir.join("missing");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        let err = verify_audit_writable(&dangling).unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+        assert!(!missing.exists(), "a dangling link's target is not created");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `O_NOFOLLOW` alone refuses a link at the final component.
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android", target_os = "macos"),
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[test]
+    fn o_nofollow_refuses_a_final_component_link() {
+        let (dir, target, link) = linked_target("nofollow");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.append(true);
+        super::no_follow(&mut opts);
+        assert!(opts.open(&link).is_err(), "O_NOFOLLOW refuses the link");
+        assert!(opts.open(&target).is_ok(), "a regular file still opens");
+        assert_target_untouched(&target);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_null_and_a_fifo_stay_writable_with_their_modes() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode =
+            |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let null = std::path::Path::new("/dev/null");
+        let before = mode(null);
+        verify_audit_writable(null).unwrap();
+        let mut f = super::open_audit_append(null, "audit log").unwrap();
+        writeln!(f, "{{}}").unwrap();
+        assert_eq!(mode(null), before, "/dev/null keeps its mode");
+
+        let dir = temp_audit("fifo").with_extension("d");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("audit.fifo");
+        let mkfifo = std::process::Command::new("mkfifo")
+            .args(["-m", "0666"])
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(mkfifo.success());
+        assert_eq!(mode(&fifo), 0o666);
+        let reader_path = fifo.clone();
+        let reader = std::thread::spawn(move || {
+            let mut got = String::new();
+            std::fs::File::open(&reader_path)
+                .unwrap()
+                .read_to_string(&mut got)
+                .unwrap();
+            got
+        });
+        let mut f = super::open_audit_append(&fifo, "audit log").unwrap();
+        writeln!(f, "record").unwrap();
+        drop(f);
+        assert_eq!(reader.join().unwrap(), "record\n");
+        assert_eq!(mode(&fifo), 0o666, "a FIFO keeps 0666");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

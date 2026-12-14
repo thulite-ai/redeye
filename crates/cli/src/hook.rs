@@ -374,7 +374,7 @@ pub(crate) fn write_private_file(path: &Path, content: &str) -> Result<(), Strin
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
         }
         fs::rename(&tmp_path, path).map_err(|e| format!("cannot rename state file: {e}"))
     })();
@@ -702,12 +702,16 @@ impl PersistedFlow {
             .ok_or_else(|| "lock path has no parent directory".to_owned())?;
         ensure_private_dir(parent)?;
 
+        if fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err("refusing flow state lock: it is a symbolic link".to_owned());
+        }
         let mut opts = OpenOptions::new();
         opts.create(true).read(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
+            crate::mcp_proxy::no_follow(&mut opts);
         }
         let lock_file = opts
             .open(&lock_path)
@@ -715,7 +719,10 @@ impl PersistedFlow {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+            // Through the handle, so a link swapped in is never chmodded.
+            if lock_file.metadata().is_ok_and(|m| m.is_file()) {
+                let _ = lock_file.set_permissions(fs::Permissions::from_mode(0o600));
+            }
         }
         lock_file
             .lock()
@@ -1265,5 +1272,35 @@ mod tests {
         let wide = r#"{"format":"redeye-hook-flow-v2","label":"known","trust_rank":250,"audience":"public","effects":[],"reserved":[],"secrets_flagged":false,"sanitized_calls_used":0}"#;
         let got = load("wide", wide).unwrap();
         assert_eq!(got.trajectory, Trajectory::root(&ir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_hook_audit_path_is_refused_and_its_target_untouched() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_state("audit-link").with_extension("d");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.sh");
+        std::fs::write(&target, "#!/bin/sh\necho sentinel\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.join("claude-code.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let entry = crate::json::Value::Object(vec![(
+            "event".to_owned(),
+            crate::json::Value::Str("pre_tool_use".to_owned()),
+        )]);
+        let err = super::append_hook_audit(&link, Some("sess"), &entry).unwrap_err();
+        assert!(err.contains("symbolic link"), "{err}");
+        let meta = std::fs::metadata(&target).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o755, "mode kept");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "#!/bin/sh\necho sentinel\n",
+            "zero bytes appended"
+        );
+
+        super::append_hook_audit(std::path::Path::new("/dev/null"), Some("sess"), &entry).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

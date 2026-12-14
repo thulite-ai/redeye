@@ -2149,3 +2149,107 @@ fn bench_takes_a_backend_like_scan_and_xray() {
     assert!(String::from_utf8_lossy(&help.stdout).contains("--backend NAME"));
     let _ = fs::remove_dir_all(&home);
 }
+
+/// A `0755` target file with sentinel content and a symlink to it.
+#[cfg(unix)]
+fn audit_link_to_target(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::create_dir_all(dir).unwrap();
+    let target = dir.join("target.sh");
+    fs::write(&target, "#!/bin/sh\necho sentinel\n").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    let link = dir.join("audit.jsonl");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    (target, link)
+}
+
+#[cfg(unix)]
+fn assert_audit_target_untouched(target: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = fs::metadata(target).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o755, "the link's target keeps 0755");
+    assert_eq!(
+        fs::read_to_string(target).unwrap(),
+        "#!/bin/sh\necho sentinel\n",
+        "zero bytes appended to the link's target"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_proxy_refuses_a_symlinked_audit_path() {
+    let dir = temp_dir("proxy-audit-link");
+    let (target, link) = audit_link_to_target(&dir);
+    let run = |audit: &std::path::Path| {
+        redeye_cmd()
+            .env("REDEYE_HOME", &dir)
+            .args(["mcp-proxy", "--no-model", "--audit"])
+            .arg(audit)
+            .args(["--", "true"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let out = run(&link);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "fails closed: {stderr}");
+    assert!(stderr.contains("symbolic link"), "{stderr}");
+    assert_audit_target_untouched(&target);
+
+    let out = run(std::path::Path::new("/dev/null"));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_refuses_a_symlinked_audit_path() {
+    let dir = temp_dir("hook-audit-link");
+    let (target, link) = audit_link_to_target(&dir);
+    let link_arg = link.to_str().unwrap();
+
+    // PreToolUse on an MCP tool in enforce mode denies.
+    let out = pre(
+        &dir,
+        &["--audit", link_arg],
+        "link",
+        "mcp__chat__post_message",
+        "{}",
+    );
+    assert!(out.contains("\"permissionDecision\":\"deny\""), "{out}");
+    assert!(out.contains("symbolic link"), "{out}");
+    assert_audit_target_untouched(&target);
+
+    // A malformed event's refusal record is not written through the link.
+    let (code, out) = hook_run(&dir, "pre-tool-use", &["--audit", link_arg], "{");
+    assert_eq!(code, 0);
+    assert!(out.contains("\"permissionDecision\":\"deny\""), "{out}");
+    assert_audit_target_untouched(&target);
+
+    // PostToolUse's inspection record is not written through the link.
+    let (code, _) = hook_run(
+        &dir,
+        "post-tool-use",
+        &["--no-model", "--audit", link_arg],
+        r#"{"session_id":"link","tool_name":"Read","tool_response":"text"}"#,
+    );
+    assert_eq!(code, 0);
+    assert_audit_target_untouched(&target);
+
+    // /dev/null still works.
+    let out = pre(
+        &dir,
+        &["--audit", "/dev/null"],
+        "null",
+        "mcp__chat__post_message",
+        "{}",
+    );
+    assert!(!out.contains("symbolic link"), "{out}");
+    assert!(!out.contains("cannot"), "{out}");
+    let _ = fs::remove_dir_all(&dir);
+}
