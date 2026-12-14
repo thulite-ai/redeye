@@ -2,7 +2,7 @@
 
 All notable changes to Redeye are documented in this file.
 
-## [Unreleased]
+## [0.1.1] - 2026-12-14
 
 ### Added
 - **Stateless pinned resident daemon (`redeye daemon`):** Local Unix-domain-socket inference worker (`--daemon auto|require|off`, `--socket`) using a 52-byte little-endian binary protocol (`RDEY` v1) bound to the kit's cryptographic `config_pin` with owner-only `0700`/`0600` directory and lock enforcement (zero `unsafe`). Eliminates per-process cold kit admission on hooks and CLI pipes (1,654 ms → 17 ms warm wall time on short tool outputs).
@@ -19,6 +19,21 @@ All notable changes to Redeye are documented in this file.
 - Replaced truncated hook session filenames with domain-separated BLAKE3 digests bound to `policy_digest`.
 - Added `--require-audit` fail-closed audit mode, combined task+content settling propagation, strict cascade enforcement when deep kits are missing, and host FP-environment verification on scalar backends.
 - Fixed macOS `SO_RCVTIMEO` `EINVAL` handling on peer-closed Unix sockets after `ERROR` frames and eliminated an aarch64 single-variant clippy warning in `crates/simd`.
+- Mandatory outbound DLP reads every string leaf of a structured argument (refusing one too large or deep to read whole), applies to every declared external sink, and judges a shell call as a whole, so a network tool in one argument and a credential in another refuse it together; remote-image detection reads nested alt text and every `srcset` candidate.
+- `DecodeV6` fails closed on an over-long compressed carrier instead of reading part of it.
+- `mcp-proxy` refuses an ask when a required audit record cannot be written, completes a contract's effects only on a valid `CallToolResult`, holds in-flight request ids to a byte budget, and gives payload-bearing requests other than `tools/call` (`resources/read`, `prompts/get`, ...) the outbound screen.
+- The Streamable HTTP proxy keeps each MCP session's state apart (a request naming no live session is refused, `DELETE` ends the whole session, no request rides another session's id), frees a request id on an upstream error, and bounds every exchange by wall-clock deadlines and every discarded body by a drain limit.
+- Hooks persist a session's restrictions before auditing and close a race on the session lock.
+- `policy prove` follows first-match contract selection with a witness call per branch, so an earlier overlapping contract can no longer hide a send, and reports a partial run (an unreachable contract or an unwitnessed branch) as `INCONCLUSIVE` with exit code `2` instead of passing it.
+- Every multi-threaded encoder run enters the backend's FP-environment check before its work, not only the first.
+- The daemon client verifies the kit pin on the same connection it scores on, and the request budget is handed to the engine as a deadline, so scoring stops at it.
+- `policy draft` and `explain-flow` refuse `redeye-audit-v2` records outside the closed vocabulary (counted, never echoed), and a tool no pack knows is named by its tag.
+- Written files and their `.bak` backups are replaced through fresh temp files and never written through a symlink; a temp name already taken is never removed.
+- `scan --cascade` admits its deep kit only by the 380M tier its card declares, and `--daemon require` refuses an escalation rather than run the deep tier locally.
+- Fixture files are kinded by their name (`allow*`, `deny*`, `ask*`, `unknown*`) only when it says so; otherwise every case states its own `expect`.
+- The eval runner judges outbound DLP cases by the mandatory check in the session each row names, counts scan errors apart from detections, and starts and stops a private daemon for `--daemon auto|require`; the CI gate example installs from the release tarball's folder and runs `policy simulate`.
+- `bench --verify` lists each matrix cell it does not run (the scalar oracle's overlapping-window case between one thread and the highest count).
+- Documentation: Cursor's server is read from `mcp_server_name`, and the threat model separates the mandatory outbound check (every sink, fresh sessions included) from the crossing sanitizer.
 
 ## [0.1.0] - 2026-12-14
 
