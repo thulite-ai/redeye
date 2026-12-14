@@ -86,38 +86,47 @@ impl Drop for Proxy {
     }
 }
 
-fn start(listen: u16, upstream: u16, audit: &std::path::Path) -> Proxy {
-    let child = redeye()
-        .args([
-            "mcp-proxy",
-            "--transport",
-            "http",
-            "--listen",
-            &format!("127.0.0.1:{listen}"),
-            "--upstream",
-            &format!("http://127.0.0.1:{upstream}/mcp"),
-            "--no-model",
-            "--name",
-            "filesystem",
-            "--mode",
-            "enforce",
-            "--audit",
-            audit.to_str().unwrap(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let start = Instant::now();
-    while TcpStream::connect(("127.0.0.1", listen)).is_err() {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "proxy never listened"
-        );
-        std::thread::sleep(Duration::from_millis(20));
+fn start(upstream: u16, audit: &std::path::Path) -> (u16, Proxy) {
+    for _attempt in 0..5 {
+        let listen = free_port();
+        let mut child = redeye()
+            .args([
+                "mcp-proxy",
+                "--transport",
+                "http",
+                "--listen",
+                &format!("127.0.0.1:{listen}"),
+                "--upstream",
+                &format!("http://127.0.0.1:{upstream}/mcp"),
+                "--no-model",
+                "--name",
+                "filesystem",
+                "--mode",
+                "enforce",
+                "--audit",
+                audit.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            if TcpStream::connect(("127.0.0.1", listen)).is_ok() {
+                return (listen, Proxy(child));
+            }
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "proxy never listened"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
-    Proxy(child)
+    panic!("proxy failed to bind after 5 attempts");
 }
 
 fn post(port: u16, body: &str, session: Option<&str>) -> String {
@@ -141,8 +150,7 @@ fn the_binary_proxies_a_session_and_writes_a_v2_audit() {
     let _ = std::fs::create_dir_all(&dir);
     let audit = dir.join("audit.jsonl");
     let upstream = mock("CANARY_RESULT_TEXT is fine");
-    let listen = free_port();
-    let _proxy = start(listen, upstream, &audit);
+    let (listen, _proxy) = start(upstream, &audit);
     let init = post(
         listen,
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,

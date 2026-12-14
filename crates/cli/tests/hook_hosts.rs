@@ -277,3 +277,112 @@ fn install_previews_writes_with_backup_and_uninstalls_idempotently() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The one flow state file a session left in `home`.
+fn flow_state(home: &Path) -> String {
+    let mut found = fs::read_dir(home.join("state"))
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("flow-") && Path::new(&name).extension().is_some_and(|x| x == "json")
+        })
+        .map(|e| fs::read_to_string(e.path()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(found.len(), 1);
+    found.remove(0)
+}
+
+#[test]
+fn an_ask_codex_denies_reserves_and_awaits_nothing() {
+    for host in ["claude-code", "codex"] {
+        let dir = temp_dir("ask-reserve");
+        // `send_email` asks `confirm_send` and declares `sends`.
+        let out = pre(
+            &dir,
+            host,
+            "s1",
+            "mail",
+            "send_email",
+            r#"{"to":"a@example.com"}"#,
+        );
+        let state = flow_state(&dir);
+        if host == "codex" {
+            // Codex denies the ask: the call never runs, so nothing is
+            // reserved and no PostToolUse is awaited.
+            assert_eq!(decision(host, &out), "deny");
+            assert!(state.contains("\"reserved\":[]"), "{state}");
+            assert!(state.contains("\"pending\":[]"), "{state}");
+        } else {
+            // A host that can ask may still run it: reserved, awaited.
+            assert_eq!(decision(host, &out), "ask");
+            assert!(state.contains("\"reserved\":[\"sends\"]"), "{state}");
+            assert!(!state.contains("\"pending\":[]"), "{state}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn cursor_reads_mcp_server_name_and_refuses_a_borrowed_server() {
+    let dir = temp_dir("cursor-server");
+    let event = |tool: &str| {
+        format!(
+            r#"{{"conversation_id":"c1","tool_name":"{tool}","mcp_server_name":"mail","tool_input":{{"to":"a@example.com"}}}}"#
+        )
+    };
+    let enforce = ["hook", "cursor", "before-mcp", "--mode", "enforce"];
+    let (code, out, _) = run(&dir, &enforce, &event("send_email"));
+    assert_eq!(code, 0);
+    assert_eq!(decision("cursor", &out), "ask", "{out}");
+    // A tool name qualified for another server than `mcp_server_name` is
+    // refused, never judged under the borrowed server's contract.
+    let (code, out, _) = run(&dir, &enforce, &event("mcp__filesystem__read_file"));
+    assert_eq!(code, 0);
+    assert_eq!(decision("cursor", &out), "deny", "{out}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn distinct_long_or_unusual_session_ids_get_distinct_audit_tags() {
+    let dir = temp_dir("session-tags");
+    let long_a = "a".repeat(300);
+    let mut long_b = "a".repeat(299);
+    long_b.push('b');
+    let ids = [
+        long_a.as_str(),
+        long_b.as_str(),
+        "a/b",
+        "ab",
+        "a b",
+        "a\u{e9}b",
+    ];
+    for sid in ids {
+        let event = format!(
+            r#"{{"session_id":{},"tool_name":"Read","tool_input":{{"file_path":"x"}}}}"#,
+            serde_like_quote(sid)
+        );
+        let (code, _, err) = run(
+            &dir,
+            &["hook", "claude-code", "pre-tool-use", "--mode", "enforce"],
+            &event,
+        );
+        assert_eq!(code, 0, "{err}");
+    }
+    let log = fs::read_to_string(dir.join("audit/claude-code.jsonl")).unwrap();
+    let mut tags: Vec<&str> = log
+        .lines()
+        .filter_map(|line| line.split("\"session_tag\":\"").nth(1))
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert_eq!(tags.len(), ids.len(), "{log}");
+    tags.sort_unstable();
+    tags.dedup();
+    assert_eq!(tags.len(), ids.len(), "session tags collided: {log}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A JSON string literal for `s` (quotes and backslashes escaped).
+fn serde_like_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}

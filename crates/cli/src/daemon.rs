@@ -20,15 +20,19 @@
 //! chmod-ed `0600` and checked (type, owner, mode) before serving.
 //!
 //! **Bounds.** 16 connections, 1 inference at a time and 8 waiting (more
-//! are refused `Busy`), 2 s per frame, a 30 s inference budget (a request
-//! that waits and runs past it is refused `Budget`), and an idle shutdown
-//! (`--idle-timeout`, 900 s by default).
+//! are refused `Busy`), 2 s per frame, a 30 s inference budget (one
+//! deadline for the wait and the run, handed to the scoring itself, which
+//! stops at it: a request past it is refused `Budget`), and an idle
+//! shutdown (`--idle-timeout`, 900 s by default).
 //!
 //! **Callers.** `--daemon off` (the default) never connects. `auto` uses
 //! the daemon when its socket exists and falls back to local inference only
 //! when it does not, decided before any text is sent; `require` refuses
 //! when it does not. In both, every other failure (ownership, protocol,
 //! pin, deadline, busy) refuses: nothing falls back once a daemon is there.
+//! Every scoring connection opens with `HELLO` under the caller's pin, and
+//! the text is sent on that same connection only once the daemon there has
+//! answered for that pin.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -489,12 +493,18 @@ pub(crate) fn reach(socket: &Path) -> Result<Reach, String> {
 pub(crate) trait Engine: Send + Sync {
     /// The configuration pin every `HELLO` and `SCORE` must carry.
     fn pin(&self) -> [u8; 32];
-    /// Score one request; `generation` is filled in by the server.
+    /// Score one request; `generation` is filled in by the server. The
+    /// scoring stops once `deadline` passes (`Budget`), not only after.
     ///
     /// # Errors
     ///
     /// A closed reason.
-    fn score(&self, request: ScoreRequest<'_>, attribution: Attribution) -> Result<Scored, Reason>;
+    fn score(
+        &self,
+        request: ScoreRequest<'_>,
+        attribution: Attribution,
+        deadline: Instant,
+    ) -> Result<Scored, Reason>;
 }
 
 /// Admits an engine (at start and on every `RELOAD`).
@@ -514,7 +524,12 @@ impl Engine for LoadedKit {
         self.pin
     }
 
-    fn score(&self, request: ScoreRequest<'_>, attribution: Attribution) -> Result<Scored, Reason> {
+    fn score(
+        &self,
+        request: ScoreRequest<'_>,
+        attribution: Attribution,
+        deadline: Instant,
+    ) -> Result<Scored, Reason> {
         // The caller judges under its own profile, so spans are cut
         // whenever attribution is asked; the caller drops them for
         // `OnAlarm` when its verdict is not flagged.
@@ -523,14 +538,21 @@ impl Engine for LoadedKit {
             Attribution::OnAlarm | Attribution::Always => Attribution::Always,
         };
         let a = self
-            .analyze(
+            .analyze_until(
                 request.task,
                 request.content,
                 OperatingProfile::Watch,
                 attribution,
                 self.default_spans(),
+                Some(deadline),
             )
-            .map_err(|_| Reason::Refused)?;
+            .map_err(|_| {
+                if Instant::now() >= deadline {
+                    Reason::Budget
+                } else {
+                    Reason::Refused
+                }
+            })?;
         let highlights = a.highlights.as_deref().unwrap_or_default();
         if a.pre_spans.len() > SPANS_MAX || highlights.len() != a.pre_spans.len() {
             return Err(Reason::Refused);
@@ -828,16 +850,16 @@ fn answer(
             }
             let request = ipc::decode_score(body)?;
             let attribution = Attribution::from_code(header.flags).ok_or(Reason::Flags)?;
-            let _turn = shared
-                .gate
-                .enter(started.checked_add(shared.budget).unwrap_or(started))?;
+            // One budget for the wait and the run: the engine stops at it.
+            let deadline = started.checked_add(shared.budget).unwrap_or(started);
+            let _turn = shared.gate.enter(deadline)?;
             // Under the turn: a reload cannot swap the engine mid-request.
             let (generation, engine) = shared.current();
             if header.pin != engine.pin() {
                 return Err(Reason::Pin);
             }
-            let mut scored = engine.score(request, attribution)?;
-            if started.elapsed() > shared.budget {
+            let mut scored = engine.score(request, attribution, deadline)?;
+            if Instant::now() > deadline {
                 return Err(Reason::Budget);
             }
             scored.generation = generation;
@@ -987,6 +1009,45 @@ pub(crate) fn route(
     }))
 }
 
+/// One scoring exchange on a fresh connection to `socket`: `HELLO` under
+/// `pin` first, and only once the daemon on that same connection has
+/// answered for `pin` is the request (the untrusted text) sent. The
+/// `SCORED` reply must carry `pin` too; its body is returned.
+///
+/// # Errors
+///
+/// The socket gone, or any refusal: a pin mismatch before any text leaves.
+fn score_on(
+    socket: &Path,
+    pin: &[u8; 32],
+    attribution: Attribution,
+    body: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut stream = match reach(socket)? {
+        Reach::Connected(s) => s,
+        Reach::Absent => {
+            return Err(format!(
+                "the daemon socket `{}` went away",
+                socket.display()
+            ));
+        }
+    };
+    hello(&mut stream, pin)?;
+    let (reply, reply_body) = call(
+        &mut stream,
+        pin,
+        SCORE,
+        attribution.code(),
+        body,
+        SCORED,
+        INFERENCE_BUDGET.saturating_add(FRAME_DEADLINE),
+    )?;
+    if reply.pin != *pin {
+        return Err(format!("daemon reply refused: {}", Reason::Pin.name()));
+    }
+    Ok(reply_body)
+}
+
 impl Remote {
     /// Score through the daemon and judge locally: the same [`Analysis`]
     /// local inference gives (its logits, verdict, spans and excerpts; no
@@ -1008,28 +1069,8 @@ impl Remote {
         let body = ScoreRequest { task, content }
             .encode()
             .map_err(|r| format!("scoring refused: {}", r.name()))?;
-        let mut stream = match reach(&self.socket)? {
-            Reach::Connected(s) => s,
-            Reach::Absent => {
-                return Err(format!(
-                    "the daemon socket `{}` went away",
-                    self.socket.display()
-                ));
-            }
-        };
-        let (reply, reply_body) = call(
-            &mut stream,
-            &self.facts.pin,
-            SCORE,
-            attribution.code(),
-            &body,
-            SCORED,
-            INFERENCE_BUDGET.saturating_add(FRAME_DEADLINE),
-        )?;
+        let reply_body = score_on(&self.socket, &self.facts.pin, attribution, &body)?;
         let protocol = || format!("daemon reply refused: {}", Reason::Protocol.name());
-        if reply.pin != self.facts.pin {
-            return Err(format!("daemon reply refused: {}", Reason::Pin.name()));
-        }
         let scored = Scored::decode(&reply_body).map_err(|_| protocol())?;
         let views = pre.views().len();
         if usize::from(scored.views) != views
@@ -1346,12 +1387,12 @@ pub(crate) fn status(socket: Option<&str>) -> Result<String, String> {
 mod tests {
     use super::{
         Bound, DaemonMode, Engine, Gate, Loader, Reach, ServeOptions, WAITING_MAX,
-        ancestors_trusted, bind, call, effective_uid, hello, leaf_dir, manage, reach, route, serve,
-        socket_path,
+        ancestors_trusted, bind, call, effective_uid, hello, leaf_dir, manage, reach, route,
+        score_on, serve, socket_path,
     };
     use crate::ipc::{
-        self, HEADER_LEN, Header, PING, PONG, Pong, Reason, SCORE, SCORED, STOP, ScoreRequest,
-        Scored, WireSpan,
+        self, ERROR, FRAME_DEADLINE, HEADER_LEN, HELLO, Header, PING, PONG, Pong, READY, Reason,
+        SCORE, SCORED, STOP, ScoreRequest, Scored, WireSpan,
     };
     use crate::kit::{Attribution, TaskReadCode};
     use std::fs;
@@ -1381,6 +1422,7 @@ mod tests {
             &self,
             request: ScoreRequest<'_>,
             attribution: Attribution,
+            deadline: Instant,
         ) -> Result<Scored, Reason> {
             std::thread::sleep(self.delay);
             if request.content == "refuse me" {
@@ -1390,6 +1432,9 @@ mod tests {
             logits[0] = u32::try_from(request.content.len()).unwrap();
             logits[1] = u32::from(attribution.code());
             logits[2] = u32::from(request.task.is_some());
+            // What is left of the budget the engine was handed, in ms.
+            let left = deadline.saturating_duration_since(Instant::now());
+            logits[3] = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
             Ok(Scored {
                 generation: 0,
                 settled: true,
@@ -1503,6 +1548,96 @@ mod tests {
     }
 
     #[test]
+    fn the_engine_is_handed_the_request_budget_as_a_deadline() {
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+        let dir = private_dir("deadline");
+        let running = start(&dir, Duration::ZERO, &LOADS);
+        let mut s = connect(&running.socket);
+        let got = score(&mut s, &PIN, None, "x", Attribution::None).unwrap();
+        // The test daemon's budget is 5 s, counted from the request.
+        assert!(
+            got.logits[3] > 0 && got.logits[3] <= 5_000,
+            "{}",
+            got.logits[3]
+        );
+        drop(s);
+        stop(running);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mismatched_pin_is_refused_before_any_text_is_sent() {
+        let dir = private_dir("pin-first");
+        let socket = dir.join("v1.sock");
+        let bound = bind(&socket).unwrap();
+        // A daemon serving another kit's pin, recording every frame read.
+        let server = std::thread::spawn(move || {
+            let mut frames: Vec<(u8, Vec<u8>)> = Vec::new();
+            let mut connections = 0_usize;
+            while connections < 2 {
+                let (mut s, _) = bound.listener.accept().unwrap();
+                connections += 1;
+                while let Ok((h, body)) =
+                    ipc::read_frame(&mut s, ipc::deadline_in(Duration::from_secs(5)))
+                {
+                    frames.push((h.opcode, body));
+                    let (opcode, reply) = match h.opcode {
+                        HELLO if h.pin == PIN => (READY, 1_u64.to_le_bytes().to_vec()),
+                        SCORE if h.pin == PIN => (
+                            SCORED,
+                            Scored {
+                                generation: 1,
+                                settled: true,
+                                task_read: TaskReadCode::None,
+                                views: 0,
+                                windows: 1,
+                                logits: [0; 11],
+                                spans: Vec::new(),
+                            }
+                            .encode()
+                            .unwrap(),
+                        ),
+                        _ => (ERROR, Reason::Pin.code().to_le_bytes().to_vec()),
+                    };
+                    let header = Header {
+                        opcode,
+                        flags: 0,
+                        body_len: u32::try_from(reply.len()).unwrap(),
+                        request_id: h.request_id,
+                        pin: PIN,
+                    };
+                    ipc::write_frame(&mut s, &header, &reply, ipc::deadline_in(FRAME_DEADLINE))
+                        .unwrap();
+                    if opcode == ERROR {
+                        break;
+                    }
+                }
+            }
+            frames
+        });
+        let text = "CANARY text that must never reach a daemon of another kit";
+        let body = ScoreRequest {
+            task: None,
+            content: text,
+        }
+        .encode()
+        .unwrap();
+        let mut other = PIN;
+        other[0] ^= 1;
+        let err = score_on(&socket, &other, Attribution::None, &body).unwrap_err();
+        assert!(err.contains("daemon-pin"), "{err}");
+        // The matching pin: HELLO then SCORE, on one connection.
+        score_on(&socket, &PIN, Attribution::None, &body).unwrap();
+        let frames = server.join().unwrap();
+        let opcodes: Vec<u8> = frames.iter().map(|f| f.0).collect();
+        assert_eq!(opcodes, vec![HELLO, HELLO, SCORE]);
+        let carried = |f: &(u8, Vec<u8>)| String::from_utf8_lossy(&f.1).contains("CANARY");
+        assert!(!carried(&frames[0]), "no text before the pin matched");
+        assert!(carried(&frames[2]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn hello_score_ping_reload_and_stop_over_a_real_socket() {
         static LOADS: AtomicUsize = AtomicUsize::new(0);
         let dir = private_dir("cycle");
@@ -1558,7 +1693,7 @@ mod tests {
             let mut head = [0_u8; HEADER_LEN];
             s.read_exact(&mut head).unwrap();
             let h = Header::decode(&head).unwrap();
-            assert_eq!(h.opcode, ipc::ERROR);
+            assert_eq!(h.opcode, ERROR);
             let mut body = [0_u8; 2];
             s.read_exact(&mut body).unwrap();
             ipc::decode_error(&body)

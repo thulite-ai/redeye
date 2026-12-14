@@ -262,6 +262,13 @@ pub(crate) fn hook_host() -> crate::audit_v2::HostKind {
         .unwrap_or(crate::audit_v2::HostKind::ClaudeCode)
 }
 
+/// Whether the host can hand an asked call to a person. Codex cannot: its
+/// `PreToolUse` reads an ask as a denial, so an asked call never runs
+/// there and nothing may be reserved for it.
+pub(crate) fn host_can_ask() -> bool {
+    hook_host() != crate::audit_v2::HostKind::Codex
+}
+
 /// An adapter's translated event, read in place of stdin (once).
 static EVENT_INPUT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -341,6 +348,11 @@ const CALL_KEY_DOMAIN: &[u8] = b"redeye-hook-call-v1\0";
 /// Most dispatched calls whose effects a session's state awaits; past it
 /// the oldest is dropped, and its reservation stays (fail closed).
 pub(crate) const PENDING_CALLS_MAX: usize = 64;
+
+/// Why a second `PreToolUse` under a `tool_use_id` still pending is
+/// refused.
+pub(crate) const DUPLICATE_CALL_REASON: &str =
+    "hook event repeats a tool_use_id whose call is still pending; refusing (fail closed)";
 
 fn hex_string(bytes: &[u8; 32]) -> String {
     String::from_utf8(redeye_core::hash::hex(bytes).to_vec()).unwrap_or_default()
@@ -564,9 +576,12 @@ pub(crate) fn append_hook_audit_facts(
     Ok(())
 }
 
-/// The v2 session tag of a hook session (its sanitized id, tagged).
+/// The v2 session tag of a hook session: its full session key
+/// ([`session_key`]: the host and the whole id, hashed), tagged. Never the
+/// filtered and cut display id, so two distinct sessions never share a
+/// tag on an audit timeline.
 pub(crate) fn hook_session_tag(session_id: Option<&str>) -> String {
-    crate::audit_v2::tag("session", safe_session_id(session_id).as_bytes())
+    crate::audit_v2::tag("session", session_key(session_id).as_bytes())
 }
 
 /// A host tool name as the policy names it: `mcp/<server>/<tool>`.
@@ -583,7 +598,8 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot restrict hook state dir to 0700: {e}"))?;
     }
     Ok(())
 }
@@ -649,24 +665,45 @@ pub(crate) struct PersistedFlow {
 }
 
 impl PersistedFlow {
+    /// Whether the call `tool_use_id` is already awaiting its
+    /// `PostToolUse`.
+    pub(crate) fn is_pending(&self, tool_use_id: Option<&str>) -> bool {
+        tool_use_id.filter(|id| !id.is_empty()).is_some_and(|id| {
+            let key = call_key(id);
+            self.pending.iter().any(|(k, _)| *k == key)
+        })
+    }
+
     /// Remember that the call `tool_use_id` was let through with `effects`
     /// reserved, so a `PostToolUse` success for the same id completes them.
     /// Without an id nothing can be correlated: the reservation simply
     /// stays. Past [`PENDING_CALLS_MAX`] the oldest entry is dropped (its
     /// reservation stays too).
-    pub(crate) fn record_dispatch(&mut self, tool_use_id: Option<&str>, effects: Vec<Name>) {
+    ///
+    /// # Errors
+    ///
+    /// The id is already pending: a second dispatch under one id would let
+    /// one `PostToolUse` settle either call, so it is refused (fail closed)
+    /// and the first entry kept.
+    pub(crate) fn record_dispatch(
+        &mut self,
+        tool_use_id: Option<&str>,
+        effects: Vec<Name>,
+    ) -> Result<(), String> {
         let Some(id) = tool_use_id.filter(|id| !id.is_empty()) else {
-            return;
+            return Ok(());
         };
-        if effects.is_empty() {
-            return;
+        if self.is_pending(Some(id)) {
+            return Err(DUPLICATE_CALL_REASON.to_owned());
         }
-        let key = call_key(id);
-        self.pending.retain(|(k, _)| *k != key);
-        self.pending.push((key, effects));
+        if effects.is_empty() {
+            return Ok(());
+        }
+        self.pending.push((call_key(id), effects));
         while self.pending.len() > PENDING_CALLS_MAX {
             self.pending.remove(0);
         }
+        Ok(())
     }
 
     /// Settle the call `tool_use_id`: its entry is removed, and only when
@@ -686,6 +723,140 @@ impl PersistedFlow {
         }
         true
     }
+}
+
+/// Restrict `flow` after a result's alarm, restrict-only: an
+/// `instructions` alarm (or an unknown result) lowers trust to the least
+/// trusted rank; a `secrets` alarm narrows the audience to `self` (by the
+/// meet, so a narrower audience such as `nobody` stays narrower) and sets
+/// `secrets_flagged` and the `secret` confidentiality.
+pub(crate) fn restrict_after_alarm(flow: &mut PersistedFlow, instructions: bool, secrets: bool) {
+    if let LabelState::Known(facet) = &mut flow.trajectory.label {
+        if instructions {
+            facet.trust = Rank(0);
+        }
+        if secrets {
+            facet.audience = facet.audience.meet(&Audience::Bounded {
+                base: Base::SelfOnly,
+                readers: Vec::new(),
+            });
+        }
+    }
+    if secrets {
+        flow.sanitize.secrets_flagged = true;
+        flow.sanitize.confidentiality = Confidentiality::Secret;
+    }
+}
+
+/// What a `PostToolUse` result owes, and where its record goes.
+pub(crate) struct ResultRecord<'a> {
+    /// The result raised an `instructions` alarm (or was unsettled).
+    pub instructions: bool,
+    /// The result raised a `secrets` alarm.
+    pub secrets: bool,
+    /// The zero-text audit log.
+    pub audit_path: &'a Path,
+    /// The record.
+    pub entry: &'a Value,
+    /// `--require-audit`: the record must be durably written.
+    pub require_audit: bool,
+    /// What the v2 record knows beyond the v1 words.
+    pub facts: Option<crate::audit_v2::EventFacts>,
+}
+
+/// Persist a result's restrictions, then write its audit record: the
+/// outcome of each, in that order.
+///
+/// Every restriction the result earned ([`restrict_after_alarm`]) is saved
+/// under the session lock, in one write, before the record is attempted.
+/// When `--require-audit` cannot write the record, the session is also
+/// treated as having read untrusted text (trust lowered, the secrets
+/// restriction applied again), so a missing record never leaves the
+/// session wider than its result made it while the host holds that
+/// result.
+pub(crate) fn restrict_then_audit(
+    session_id: Option<&str>,
+    policy: &PolicyIr,
+    strict: bool,
+    record: ResultRecord<'_>,
+) -> (Result<(), String>, Result<(), String>) {
+    restrict_then_audit_in(&state_dir(), session_id, policy, strict, record)
+}
+
+fn restrict_then_audit_in(
+    dir: &Path,
+    session_id: Option<&str>,
+    policy: &PolicyIr,
+    strict: bool,
+    record: ResultRecord<'_>,
+) -> (Result<(), String>, Result<(), String>) {
+    let key = session_key(session_id);
+    let restrict = |instructions: bool| {
+        PersistedFlow::with_locked_in(dir, &key, policy, strict, |flow| {
+            restrict_after_alarm(flow, instructions, record.secrets);
+            Ok(((), true))
+        })
+    };
+    let restricted = if record.instructions || record.secrets {
+        restrict(record.instructions)
+    } else {
+        Ok(())
+    };
+    let audited = append_hook_audit_facts(
+        record.audit_path,
+        session_id,
+        record.entry,
+        record.require_audit,
+        record.facts,
+    );
+    if audited.is_err() && record.require_audit {
+        let _ = restrict(true);
+    }
+    (restricted, audited)
+}
+
+/// Open a flow state file for reading, never through a symbolic link
+/// (`O_NOFOLLOW` on Unix): a link at the path fails the open itself, so no
+/// separate look at the path can be raced.
+fn open_state(path: &Path) -> io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    crate::mcp_proxy::no_follow(&mut opts);
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("flow state is not a regular file"));
+    }
+    Ok(file)
+}
+
+/// The bounded text of an opened flow state file.
+fn read_state(file: fs::File) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut raw = String::new();
+    let limit = u64::try_from(json::MAX_BYTES).unwrap_or(u64::MAX);
+    file.take(limit.saturating_add(1))
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("cannot read persisted hook flow state: {e}"))?;
+    if raw.len() > json::MAX_BYTES {
+        return Err(corrupt("oversize"));
+    }
+    Ok(raw)
+}
+
+/// The text a session lock holds once its session's first state is on
+/// disk.
+const LOCK_MARKER: &[u8] = b"redeye-hook-lock-v1\n";
+
+/// Mark a held session lock as initialized: its marker written from the
+/// start and synced.
+fn mark_lock(lock: &mut fs::File) -> Result<(), String> {
+    use std::io::{Seek as _, SeekFrom};
+    let fail = |e: io::Error| format!("cannot mark flow state lock: {e}");
+    lock.set_len(0).map_err(fail)?;
+    lock.seek(SeekFrom::Start(0)).map_err(fail)?;
+    lock.write_all(LOCK_MARKER).map_err(fail)?;
+    lock.sync_data().map_err(fail)
 }
 
 /// The persisted flow state's format tag. A state file without it (the
@@ -858,22 +1029,35 @@ impl PersistedFlow {
     }
 
     /// Load persisted flow state strictly (fails closed if the state file
-    /// exists on disk but cannot be read or parsed, or is in a legacy
-    /// format; and, under a strict binding, if it was written under another
-    /// policy or for another session).
+    /// exists on disk but cannot be read or parsed, is a symbolic link or
+    /// not a regular file, or is in a legacy format; and, under a strict
+    /// binding, if it is missing, or was written under another policy or
+    /// for another session).
     ///
     /// The stored facet is restored restrict-only onto the policy's root:
     /// trust takes the lesser rank, the audience the meet, the effects the
     /// union, so a state file can narrow a session but never widen it past a
     /// genuine new root.
+    #[cfg(test)]
     fn load_strict(path: &Path, policy: &PolicyIr, binding: Binding<'_>) -> Result<Self, String> {
+        match open_state(path) {
+            Ok(file) => Self::parse(&read_state(file)?, policy, binding),
+            // A missing state is a new session's root only where the
+            // binding is not held strictly; in enforce mode it is refused.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !binding.strict => {
+                Ok(Self::root(policy))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err("hook flow state is missing; refusing in enforce mode (fail closed)".to_owned())
+            }
+            Err(e) => Err(format!("cannot read persisted hook flow state: {e}")),
+        }
+    }
+
+    /// Parse a state file's text strictly ([`PersistedFlow::load_strict`]).
+    fn parse(raw: &str, policy: &PolicyIr, binding: Binding<'_>) -> Result<Self, String> {
         let mut flow = Self::root(policy);
-        let raw = match fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(flow),
-            Err(e) => return Err(format!("cannot read persisted hook flow state: {e}")),
-        };
-        let val = json::parse(&raw)
+        let val = json::parse(raw)
             .map_err(|e| format!("corrupted hook flow state ({}); refusing", e.name()))?;
         if !matches!(val, Value::Object(_)) {
             return Err(corrupt("non-object"));
@@ -965,8 +1149,9 @@ impl PersistedFlow {
     ///
     /// A missing, unreadable, corrupted or legacy file.
     pub(crate) fn read_for_explain(path: &Path, policy: &PolicyIr) -> Result<(Self, bool), String> {
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("cannot read flow state `{}`: {e}", path.display()))?;
+        let raw = open_state(path)
+            .map_err(|e| format!("cannot read flow state `{}`: {e}", path.display()))
+            .and_then(read_state)?;
         let val = json::parse(&raw)
             .map_err(|e| format!("corrupted hook flow state ({}); refusing", e.name()))?;
         let stored = val
@@ -975,8 +1160,8 @@ impl PersistedFlow {
             .unwrap_or_default()
             .to_owned();
         let digest = policy.digest().map(|d| hex_string(&d)).unwrap_or_default();
-        let flow = Self::load_strict(
-            path,
+        let flow = Self::parse(
+            &raw,
             policy,
             Binding {
                 key: "",
@@ -1077,11 +1262,17 @@ impl PersistedFlow {
     /// under an exclusive OS file lock (`File::lock`), persisting updates
     /// atomically via temp-file + `fs::rename`.
     ///
-    /// Fails closed if an existing flow state file is unreadable or
+    /// The lock is acquired before anything about the session is read.
+    /// Inside it, the lock's marker says whether the session was
+    /// initialized (its first state written), and the state file is opened
+    /// once, never through a symbolic link, and parsed from that handle.
+    ///
+    /// Fails closed if an existing flow state file is unreadable, a link or
     /// corrupted; with `strict` (`enforce` mode) also if it is bound to
     /// another policy or session, or if the state is missing beside a lock
-    /// the session already created (a deleted state file never resets a
-    /// session to its root).
+    /// its session initialized (a deleted state file never resets a session
+    /// to its root). A lock another process created but has not yet
+    /// initialized is no existing session.
     ///
     /// # Errors
     ///
@@ -1103,6 +1294,20 @@ impl PersistedFlow {
     where
         F: FnOnce(&mut Self) -> Result<(T, bool), String>,
     {
+        Self::with_locked_in(&state_dir(), key, policy, strict, f)
+    }
+
+    /// [`PersistedFlow::with_locked`] on the state files in `dir`.
+    fn with_locked_in<T, F>(
+        dir: &Path,
+        key: &str,
+        policy: &PolicyIr,
+        strict: bool,
+        f: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(&mut Self) -> Result<(T, bool), String>,
+    {
         if !is_session_key(key) {
             return Err("invalid hook session key; refusing".to_owned());
         }
@@ -1116,16 +1321,13 @@ impl PersistedFlow {
             policy: &policy_hex,
             strict,
         };
-        let dir = state_dir();
-        ensure_private_dir(&dir)?;
+        ensure_private_dir(dir)?;
         let lock_path = dir.join(format!("flow-{key}.lock"));
         let state_path = dir.join(format!("flow-{key}.json"));
 
-        let lock_meta = fs::symlink_metadata(&lock_path);
-        if lock_meta.as_ref().is_ok_and(|m| m.file_type().is_symlink()) {
+        if fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err("refusing flow state lock: it is a symbolic link".to_owned());
         }
-        let lock_existed = lock_meta.is_ok();
         let mut opts = OpenOptions::new();
         opts.create(true).read(true).write(true);
         #[cfg(unix)]
@@ -1134,34 +1336,59 @@ impl PersistedFlow {
             opts.mode(0o600);
             crate::mcp_proxy::no_follow(&mut opts);
         }
-        let lock_file = opts
+        let mut lock_file = opts
             .open(&lock_path)
             .map_err(|e| format!("cannot open flow state lock: {e}"))?;
+        if !lock_file.metadata().is_ok_and(|m| m.is_file()) {
+            return Err("refusing flow state lock: it is not a regular file".to_owned());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             // Through the handle, so a link swapped in is never chmodded.
-            if lock_file.metadata().is_ok_and(|m| m.is_file()) {
-                let _ = lock_file.set_permissions(fs::Permissions::from_mode(0o600));
-            }
+            lock_file
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("cannot restrict flow state lock to 0600: {e}"))?;
         }
+        // The lock is taken first; whether the session already exists is
+        // read only inside it. Its marker is written once the session's
+        // first state is on disk, so a lock another process has merely
+        // created (and not yet initialized) never reads as an existing
+        // session.
         lock_file
             .lock()
             .map_err(|e| format!("cannot acquire flow state lock: {e}"))?;
-
-        let state_present = fs::symlink_metadata(&state_path).is_ok();
-        if !state_present {
-            if lock_existed && strict {
-                return Err(
-                    "hook flow state is missing beside its session lock (inconsistent state); refusing in enforce mode"
-                        .to_owned(),
-                );
+        let lock_initialized = lock_file
+            .metadata()
+            .map_err(|e| format!("cannot read flow state lock: {e}"))?
+            .len()
+            > 0;
+        let mut flow = match open_state(&state_path) {
+            Ok(file) => {
+                let flow = Self::parse(&read_state(file)?, policy, binding)?;
+                if !lock_initialized {
+                    mark_lock(&mut lock_file)?;
+                }
+                flow
             }
-            // A new session: its root is written at once, so the state can
-            // never be missing beside the lock it created.
-            write_private_file(&state_path, &Self::root(policy).serialize(binding))?;
-        }
-        let mut flow = Self::load_strict(&state_path, policy, binding)?;
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if lock_initialized && strict {
+                    return Err(
+                        "hook flow state is missing beside its session lock (inconsistent state); refusing in enforce mode"
+                            .to_owned(),
+                    );
+                }
+                // A new session: its root is written at once, then the
+                // lock is marked, so the state can never be missing beside
+                // a lock its session initialized.
+                let root = Self::root(policy);
+                write_private_file(&state_path, &root.serialize(binding))?;
+                mark_lock(&mut lock_file)?;
+                root
+            }
+            // A link, a directory, an unreadable file: fail closed.
+            Err(e) => return Err(format!("cannot read persisted hook flow state: {e}")),
+        };
         let (out, should_save) = f(&mut flow)?;
         if should_save {
             write_private_file(&state_path, &flow.serialize(binding))?;
@@ -1172,7 +1399,7 @@ impl PersistedFlow {
 }
 
 /// Whether a `PostToolUse` event reports that its tool succeeded: a
-/// `tool_response` is present and does not mark failure (`isError` or
+/// `tool_response` is present, is not `null`, and does not mark failure (`isError` or
 /// `is_error` true, `success` false, or `interrupted` true; any of those
 /// keys holding a non-boolean is an unknown outcome). Anything else is a
 /// failed or unknown outcome, which completes no effect.
@@ -1181,6 +1408,10 @@ pub(crate) fn tool_response_succeeded(event: &Value) -> bool {
     let Some(response) = event.get("tool_response") else {
         return false;
     };
+    // A `null` response reports nothing: no outcome is no success.
+    if matches!(response, Value::Null) {
+        return false;
+    }
     if let Value::Object(_) = response {
         for (key, failed_when) in [
             ("isError", true),
@@ -1677,8 +1908,8 @@ mod tests {
 
     #[test]
     fn the_whole_flow_facet_survives_a_hook_call() {
-        // Audit X-15abd46b32: an internal audience with readers, completed
-        // and reserved effects used to reset on every hook invocation.
+        // An internal audience with readers, plus completed and reserved
+        // effects, must survive every hook invocation.
         let flow = PersistedFlow {
             trajectory: Trajectory {
                 label: LabelState::Known(FlowFacet {
@@ -1846,9 +2077,19 @@ mod tests {
         let mut flow = PersistedFlow::root(&ir);
         let effects = names(&["sends"]);
         flow.trajectory.reserve(&effects).unwrap();
-        flow.record_dispatch(Some("toolu_ok"), effects.clone());
-        flow.record_dispatch(Some("toolu_bad"), effects.clone());
-        flow.record_dispatch(None, effects.clone());
+        flow.record_dispatch(Some("toolu_ok"), effects.clone())
+            .unwrap();
+        flow.record_dispatch(Some("toolu_bad"), effects.clone())
+            .unwrap();
+        flow.record_dispatch(None, effects.clone()).unwrap();
+        assert_eq!(flow.pending.len(), 2);
+        // A second dispatch under a pending id is refused, the first kept.
+        let err = flow
+            .record_dispatch(Some("toolu_ok"), names(&["writes"]))
+            .unwrap_err();
+        assert_eq!(err, super::DUPLICATE_CALL_REASON);
+        assert!(flow.record_dispatch(Some("toolu_ok"), Vec::new()).is_err());
+        assert!(flow.is_pending(Some("toolu_ok")));
         assert_eq!(flow.pending.len(), 2);
         let completed = |f: &PersistedFlow| match &f.trajectory.label {
             LabelState::Known(facet) => facet.effects.clone(),
@@ -1872,7 +2113,8 @@ mod tests {
         assert_eq!(flow.pending, Vec::new());
         // The pending list is bounded, oldest first out.
         for n in 0..(super::PENDING_CALLS_MAX + 5) {
-            flow.record_dispatch(Some(&format!("t{n}")), names(&["writes"]));
+            flow.record_dispatch(Some(&format!("t{n}")), names(&["writes"]))
+                .unwrap();
         }
         assert_eq!(flow.pending.len(), super::PENDING_CALLS_MAX);
         assert!(!flow.settle_call(Some("t0"), true));
@@ -1892,6 +2134,7 @@ mod tests {
         assert!(!ok(r#"{"tool_response":{"success":false}}"#));
         assert!(!ok(r#"{"tool_response":{"interrupted":true}}"#));
         assert!(!ok(r#"{"tool_response":{"isError":"no"}}"#));
+        assert!(!ok(r#"{"tool_response":null}"#));
     }
 
     #[test]
@@ -1936,5 +2179,150 @@ mod tests {
 
         super::append_hook_audit(std::path::Path::new("/dev/null"), Some("sess"), &entry).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_required_record_that_cannot_be_written_leaves_the_session_restricted() {
+        let ir = policy();
+        let root = temp_state("reqaudit").parent().unwrap().to_path_buf();
+        let state = root.join("state");
+        // A directory as the audit path: every append fails.
+        let audit = root.join("audit-is-a-directory");
+        std::fs::create_dir_all(&audit).unwrap();
+        let entry = crate::json::Value::Object(vec![(
+            "direction".to_owned(),
+            crate::json::Value::Str("post_tool_use".to_owned()),
+        )]);
+        let sid = Some("sid-require-audit");
+        let (restricted, audited) = super::restrict_then_audit_in(
+            &state,
+            sid,
+            &ir,
+            true,
+            super::ResultRecord {
+                instructions: false,
+                secrets: true,
+                audit_path: &audit,
+                entry: &entry,
+                require_audit: true,
+                facts: None,
+            },
+        );
+        assert!(restricted.is_ok(), "{restricted:?}");
+        assert!(audited.is_err());
+        let hex = policy_hex();
+        let key = super::session_key(sid);
+        let flow = PersistedFlow::load_strict(
+            &state.join(format!("flow-{key}.json")),
+            &ir,
+            Binding {
+                key: &key,
+                policy: &hex,
+                strict: true,
+            },
+        )
+        .unwrap();
+        let LabelState::Known(facet) = &flow.trajectory.label else {
+            panic!("known label");
+        };
+        assert_eq!(
+            facet.audience,
+            Audience::Bounded {
+                base: Base::SelfOnly,
+                readers: Vec::new(),
+            }
+        );
+        assert_eq!(facet.trust, Rank(0));
+        assert!(flow.sanitize.secrets_flagged);
+        assert_eq!(flow.sanitize.confidentiality, Confidentiality::Secret);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn locked(dir: &std::path::Path, strict: bool) -> Result<PersistedFlow, String> {
+        PersistedFlow::with_locked_in(dir, KEY, &policy(), strict, |flow| {
+            Ok((flow.clone(), false))
+        })
+    }
+
+    #[test]
+    fn a_missing_state_beside_an_initialized_lock_is_refused_in_enforce() {
+        let dir = temp_state("beside").parent().unwrap().to_path_buf();
+        // A new session: its root is written and the lock marked.
+        let first = locked(&dir, true).unwrap();
+        assert_eq!(first.trajectory, Trajectory::root(&policy()));
+        let lock = dir.join(format!("flow-{KEY}.lock"));
+        assert_eq!(std::fs::read(&lock).unwrap(), super::LOCK_MARKER);
+        // Its state deleted beside the marked lock: refused in enforce,
+        // restarted from the root in watch.
+        std::fs::remove_file(dir.join(format!("flow-{KEY}.json"))).unwrap();
+        let err = locked(&dir, true).unwrap_err();
+        assert!(err.contains("missing beside its session lock"), "{err}");
+        assert!(locked(&dir, false).is_ok());
+        // A lock another process created but never initialized (empty) is
+        // no existing session: the first locker starts it, in enforce too.
+        std::fs::remove_file(dir.join(format!("flow-{KEY}.json"))).unwrap();
+        std::fs::write(&lock, b"").unwrap();
+        assert!(locked(&dir, true).is_ok());
+        assert_eq!(std::fs::read(&lock).unwrap(), super::LOCK_MARKER);
+        // A lock from before the marker, beside its state, is marked.
+        std::fs::write(&lock, b"").unwrap();
+        assert!(locked(&dir, true).is_ok());
+        assert_eq!(std::fs::read(&lock).unwrap(), super::LOCK_MARKER);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_flow_state_fails_closed_and_its_target_is_untouched() {
+        let dir = temp_state("link").parent().unwrap().to_path_buf();
+        assert!(locked(&dir, true).is_ok());
+        let state = dir.join(format!("flow-{KEY}.json"));
+        let target = dir.join("elsewhere.json");
+        std::fs::rename(&state, &target).unwrap();
+        let before = std::fs::read(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &state).unwrap();
+        for strict in [true, false] {
+            let err = locked(&dir, strict).unwrap_err();
+            assert!(
+                err.contains("cannot read persisted hook flow state"),
+                "{err}"
+            );
+        }
+        let hex = policy_hex();
+        assert!(PersistedFlow::load_strict(&state, &policy(), binding(&hex, false)).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), before);
+        assert!(
+            std::fs::symlink_metadata(&state)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // A missing state is refused under a strict binding, never read as
+        // the root.
+        let gone = dir.join("flow-gone.json");
+        assert!(PersistedFlow::load_strict(&gone, &policy(), binding(&hex, true)).is_err());
+        assert!(PersistedFlow::load_strict(&gone, &policy(), binding(&hex, false)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_first_lockers_never_refuse_a_new_session() {
+        // Forty fresh sessions, each opened by four threads at once in
+        // enforce mode: whoever locks first starts the session, nobody
+        // reads a merely created lock as a deleted state.
+        for round in 0..40 {
+            let dir = temp_state(&format!("race{round}"))
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            let results: Vec<Result<PersistedFlow, String>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..4).map(|_| scope.spawn(|| locked(&dir, true))).collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for result in &results {
+                assert!(result.is_ok(), "round {round}: {result:?}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

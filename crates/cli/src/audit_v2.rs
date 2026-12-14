@@ -204,7 +204,6 @@ pub(crate) enum FrontReason {
 
 impl FrontReason {
     /// Every front-end reason, in code order.
-    #[cfg(test)]
     pub(crate) const ALL: [FrontReason; 31] = [
         FrontReason::FrameMalformed,
         FrontReason::FrameBatch,
@@ -622,6 +621,108 @@ pub(crate) struct EventFacts {
     pub outbound_finding: Option<&'static str>,
     pub network_mask: u16,
     pub event_kind: Option<&'static str>,
+}
+
+/// Every v2 event kind.
+pub(crate) const EVENT_KINDS: [&str; 10] = [
+    "tool_call",
+    "tool_result",
+    "server_message",
+    "client_reply",
+    "bad_client_frame",
+    "bad_server_frame",
+    "pre_tool_use",
+    "post_tool_use",
+    "http_frame",
+    "other",
+];
+
+/// Every v2 verdict code.
+pub(crate) const VERDICT_CODES: [&str; 9] = [
+    "allow",
+    "ask",
+    "deny",
+    "clean",
+    "flagged",
+    "unsettled",
+    "prepass_only",
+    "unknown",
+    "refused",
+];
+
+/// Every v2 sanitizer result.
+pub(crate) const SANITIZER_RESULTS: [&str; 3] = ["clean", "refused", "not_run"];
+
+/// Whether `name` is in the closed reason register (`none`, an evaluator
+/// reason, or a front-end reason).
+pub(crate) fn reason_registered(name: &str) -> bool {
+    name == "none"
+        || VerdictReason::ALL.iter().any(|r| r.name() == name)
+        || FrontReason::ALL.iter().any(|r| r.name() == name)
+}
+
+/// Whether `name` is a registered trigger.
+pub(crate) fn trigger_registered(name: &str) -> bool {
+    TRIGGERS.iter().any(|(known, _)| *known == name)
+}
+
+/// Whether `name` is a registered outbound finding.
+pub(crate) fn finding_registered(name: &str) -> bool {
+    redeye_core::outbound::OutboundFinding::ALL
+        .iter()
+        .any(|f| f.name() == name)
+}
+
+/// Whether `text` is a 16-hex tag as [`tag`] writes it.
+pub(crate) fn is_tag(text: &str) -> bool {
+    text.len() == 16
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `text` is a tool id a v2 record may hold: `tag:<16 hex>`, an
+/// MCP method as `rpc/<method>`, or a canonical tool id
+/// (`mcp|host|agent/<server>/<tool>`, no selectors).
+pub(crate) fn tool_id_valid(text: &str) -> bool {
+    text.strip_prefix("tag:").is_some_and(is_tag)
+        || text
+            .strip_prefix("rpc/")
+            .is_some_and(|m| MCP_METHODS.contains(&m))
+        || redeye_core::appa::parse_tool_name(text).is_ok_and(|(_, selectors)| selectors.is_empty())
+}
+
+/// Validate every closed-vocabulary field present on a `redeye-audit-v2`
+/// record, matching `explain-flow` and `policy draft` identically.
+/// Absent or `null` optional fields are accepted; any non-string or value
+/// outside its closed register is refused whole.
+pub(crate) fn validate_closed_fields(v: &Value) -> Result<(), ()> {
+    let check_opt = |key: &str, valid: fn(&str) -> bool| match v.get(key) {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Str(s)) if valid(s) => Ok(()),
+        Some(_) => Err(()),
+    };
+    check_opt("session_tag", is_tag)?;
+    check_opt("event_kind", |k| EVENT_KINDS.contains(&k))?;
+    check_opt("tool_id", tool_id_valid)?;
+    check_opt("verdict_code", |c| VERDICT_CODES.contains(&c))?;
+    check_opt("reason", reason_registered)?;
+    check_opt("outbound_finding", finding_registered)?;
+    check_opt("sanitizer_result", |r| SANITIZER_RESULTS.contains(&r))?;
+    match v.get("triggers") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Array(items)) => {
+            if items
+                .iter()
+                .all(|i| matches!(i, Value::Str(s) if trigger_registered(s)))
+            {
+                Ok(())
+            } else {
+                Err(())
+            }
+        }
+        Some(_) => Err(()),
+    }
 }
 
 /// The v2 event kind of a v1 `direction`.

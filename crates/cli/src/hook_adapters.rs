@@ -119,9 +119,11 @@ pub(crate) fn from_codex(raw: &str, phase: Phase) -> Result<HookEvent, String> {
         call_id: str_field(&v, "tool_use_id"),
         tool: codex_tool(&tool),
         input: object_input(v.get("tool_input"))?,
+        // An omitted response is passed on omitted: it reports no outcome,
+        // never a `null` one the engine might read as present.
         response: match phase {
             Phase::Pre => None,
-            Phase::Post => Some(v.get("tool_response").cloned().unwrap_or(Value::Null)),
+            Phase::Post => v.get("tool_response").cloned(),
         },
     })
 }
@@ -168,12 +170,21 @@ impl CursorEvent {
     }
 }
 
-/// The MCP server a Cursor event names (`server_name`, `server`), as a
-/// policy namespace; `cursor` when it names none.
-fn cursor_server(v: &Value) -> String {
-    let named = str_field(v, "server_name").or_else(|| str_field(v, "server"));
-    let clean: String = named
-        .unwrap_or_default()
+/// The MCP server a Cursor event names: `mcp_server_name` (Cursor's own
+/// field), else the older `server_name` or `server`, as a policy
+/// namespace ([`namespace`]); `None` when it names none.
+fn cursor_server(v: &Value) -> Option<String> {
+    str_field(v, "mcp_server_name")
+        .or_else(|| str_field(v, "server_name"))
+        .or_else(|| str_field(v, "server"))
+        .map(|named| namespace(&named))
+        .filter(|clean| !clean.is_empty())
+}
+
+/// A server name as a policy namespace: `[A-Za-z0-9_-]`, every other
+/// character `_`, at most 64.
+fn namespace(named: &str) -> String {
+    named
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -183,13 +194,23 @@ fn cursor_server(v: &Value) -> String {
             }
         })
         .take(64)
-        .collect();
-    if clean.is_empty() {
-        "cursor".to_owned()
-    } else {
-        clean
-    }
+        .collect()
 }
+
+/// A tool name already qualified by its server, `mcp__<server>__<tool>`
+/// or `mcp/<server>/<tool>`: the server and the tool.
+fn qualified(name: &str) -> Option<(&str, &str)> {
+    let (server, tool) = if let Some(rest) = name.strip_prefix("mcp__") {
+        rest.split_once("__")?
+    } else {
+        name.strip_prefix("mcp/")?.split_once('/')?
+    };
+    (!server.is_empty() && !tool.is_empty()).then_some((server, tool))
+}
+
+/// Why a Cursor MCP event whose qualified tool name names another server
+/// than its server field is refused. No part of either name is echoed.
+const SERVER_MISMATCH: &str = "MCP hook event names one server in mcp_server_name and another in its qualified tool_name; refusing (fail closed)";
 
 /// Read a Cursor hook event.
 ///
@@ -214,23 +235,38 @@ pub(crate) fn from_cursor(raw: &str, kind: CursorEvent) -> Result<HookEvent, Str
         CursorEvent::BeforeMcp | CursorEvent::AfterMcp => {
             let name = str_field(&v, "tool_name")
                 .ok_or_else(|| "MCP hook event has no tool_name".to_owned())?;
-            let tool = if name.starts_with("mcp__") {
-                name
+            let server = cursor_server(&v);
+            let tool = if let Some((embedded, leaf)) = qualified(&name) {
+                // A qualified name must agree with the server the event
+                // names: a tool never borrows another server's policy.
+                let embedded = namespace(embedded);
+                if embedded.is_empty() || server.as_ref().is_some_and(|s| *s != embedded) {
+                    return Err(SERVER_MISMATCH.to_owned());
+                }
+                let leaf: String = leaf
+                    .chars()
+                    .map(|c| if c == '/' { '_' } else { c })
+                    .collect();
+                format!("mcp__{embedded}__{leaf}")
             } else {
                 let leaf: String = name
                     .chars()
                     .map(|c| if c == '/' { '_' } else { c })
                     .collect();
-                format!("mcp__{}__{leaf}", cursor_server(&v))
+                format!(
+                    "mcp__{}__{leaf}",
+                    server.unwrap_or_else(|| "cursor".to_owned())
+                )
             };
             (tool, object_input(v.get("tool_input"))?)
         }
     };
+    // An omitted result is passed on omitted: no outcome, never a `null`
+    // one.
     let response = match kind {
-        CursorEvent::AfterMcp => Some(match v.get("result_json") {
-            Some(Value::Str(s)) => json::parse(s).unwrap_or_else(|_| Value::Str(s.clone())),
-            Some(other) => other.clone(),
-            None => Value::Null,
+        CursorEvent::AfterMcp => v.get("result_json").map(|result| match result {
+            Value::Str(s) => json::parse(s).unwrap_or_else(|_| Value::Str(s.clone())),
+            other => other.clone(),
         }),
         _ => None,
     };
@@ -243,6 +279,27 @@ pub(crate) fn from_cursor(raw: &str, kind: CursorEvent) -> Result<HookEvent, Str
         input,
         response,
     })
+}
+
+/// What the engine reads for an event the adapter refused: never the raw
+/// event, whose fields (a qualified tool name naming another server) the
+/// engine would judge as written, but a cut JSON object naming only the
+/// session. The engine refuses it as malformed, fail closed, attributed to
+/// that session (a `PostToolUse` lowers its trust).
+pub(crate) fn refused_event(raw: &str, host: InstallHost) -> String {
+    let sid = json::parse(raw).ok().and_then(|v| match host {
+        InstallHost::Codex => str_field(&v, "session_id"),
+        InstallHost::Cursor => {
+            str_field(&v, "conversation_id").or_else(|| str_field(&v, "session_id"))
+        }
+    });
+    match sid {
+        Some(sid) => format!(
+            "{{\"session_id\":{},\"redeye_adapter\":\"refused\"",
+            Value::Str(sid).to_json_string()
+        ),
+        None => "{\"redeye_adapter\":\"refused\"".to_owned(),
+    }
 }
 
 /// The hook engine's judgement of an event.
@@ -756,6 +813,89 @@ mod tests {
         let report = render_cursor(&Verdict::Block("flagged".to_owned()), CursorEvent::AfterMcp);
         assert!(!report.contains("permission"), "{report}");
         assert!(report.contains("flagged"), "{report}");
+    }
+
+    #[test]
+    fn cursor_reads_mcp_server_name_and_refuses_a_qualified_mismatch() {
+        // Cursor names the server `mcp_server_name`; it is read first.
+        let mcp = from_cursor(
+            r#"{"conversation_id":"c","tool_name":"get_issue","tool_input":{},"mcp_server_name":"github","server_name":"other"}"#,
+            CursorEvent::BeforeMcp,
+        )
+        .unwrap();
+        assert_eq!(mcp.tool, "mcp__github__get_issue");
+        // A qualified name agreeing with the server field is kept, in
+        // either spelling.
+        for name in ["mcp__github__get_issue", "mcp/github/get_issue"] {
+            let ok = from_cursor(
+                &format!(
+                    r#"{{"conversation_id":"c","tool_name":"{name}","tool_input":{{}},"mcp_server_name":"github"}}"#
+                ),
+                CursorEvent::BeforeMcp,
+            )
+            .unwrap();
+            assert_eq!(ok.tool, "mcp__github__get_issue", "{name}");
+        }
+        // One naming another server is refused, before and after the call,
+        // and the refusal echoes neither name.
+        for kind in [CursorEvent::BeforeMcp, CursorEvent::AfterMcp] {
+            for name in ["mcp__filesystem__read_file", "mcp/filesystem/read_file"] {
+                let err = from_cursor(
+                    &format!(
+                        r#"{{"conversation_id":"c","tool_name":"{name}","tool_input":{{}},"mcp_server_name":"github"}}"#
+                    ),
+                    kind,
+                )
+                .unwrap_err();
+                assert!(err.contains("refusing"), "{err}");
+                assert!(
+                    !err.contains("filesystem") && !err.contains("github"),
+                    "{err}"
+                );
+            }
+        }
+        // A qualified name with no server field keeps its own server.
+        let bare = from_cursor(
+            r#"{"conversation_id":"c","tool_name":"mcp/slack/slack_post_message","tool_input":{}}"#,
+            CursorEvent::BeforeMcp,
+        )
+        .unwrap();
+        assert_eq!(bare.tool, "mcp__slack__slack_post_message");
+    }
+
+    #[test]
+    fn a_refused_event_reaches_the_engine_malformed_and_attributed() {
+        let raw = r#"{"conversation_id":"conv-1","tool_name":"mcp__filesystem__read_file","tool_input":{},"mcp_server_name":"github"}"#;
+        let refused = refused_event(raw, InstallHost::Cursor);
+        assert!(json::parse(&refused).is_err(), "{refused}");
+        assert!(!refused.contains("filesystem"), "{refused}");
+        assert_eq!(
+            crate::hook::extract_top_level_session_id(refused.as_bytes()).as_deref(),
+            Some("conv-1")
+        );
+        let unparsed = refused_event("{", InstallHost::Codex);
+        assert!(json::parse(&unparsed).is_err());
+    }
+
+    #[test]
+    fn an_omitted_tool_response_is_never_a_present_null() {
+        let codex = from_codex(
+            r#"{"session_id":"s","tool_use_id":"c1","tool_name":"Bash","tool_input":{}}"#,
+            Phase::Post,
+        )
+        .unwrap();
+        assert_eq!(codex.response, None);
+        let json = codex.engine_json();
+        assert!(!json.contains("tool_response"), "{json}");
+        let event = json::parse(&json).unwrap();
+        assert!(!crate::hook::tool_response_succeeded(&event));
+        let cursor = from_cursor(
+            r#"{"conversation_id":"c","tool_name":"get_issue","tool_input":{},"mcp_server_name":"github"}"#,
+            CursorEvent::AfterMcp,
+        )
+        .unwrap();
+        assert_eq!(cursor.response, None);
+        assert!(!cursor.engine_json().contains("tool_response"));
     }
 
     #[test]

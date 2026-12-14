@@ -52,6 +52,45 @@ use crate::render::{MappedHighlight, highlights_to_json};
 /// Maximum tracked in-flight `tools/call` request IDs.
 const MAX_PENDING: usize = 256;
 
+/// Most bytes one in-flight entry may hold: its id (as JSON) and its
+/// method or tool name. A longer one is refused in enforce mode and left
+/// untracked in watch mode.
+const PENDING_ENTRY_BYTES_MAX: usize = 512;
+
+/// Most bytes all in-flight entries together may hold (ids and method or
+/// tool names), so 256 long ids cannot pin memory a session never frees.
+const PENDING_BYTES_MAX: usize = 64 * 1024;
+
+/// Why a request past the in-flight byte budget is refused.
+const PENDING_BYTES_REASON: &str = "redeye: too many in-flight request bytes (fail closed)";
+
+/// The bytes one in-flight entry holds against [`PENDING_BYTES_MAX`].
+fn pending_cost(key: &str, label: &str) -> usize {
+    key.len().saturating_add(label.len())
+}
+
+/// Client requests and notifications that carry nothing of the session
+/// outward: lifecycle, keepalive, progress and discovery listings. Every
+/// other method (`resources/read`, `prompts/get`, `completion/complete`,
+/// `sampling/createMessage`, `elicitation/create`, `logging/setLevel`,
+/// any method a later protocol adds) carries data the server reads, so
+/// its params get the outbound screen ([`ProxySession::request_withheld`]).
+fn request_is_unscreened(method: &str) -> bool {
+    matches!(
+        method,
+        "initialize"
+            | "ping"
+            | "tools/list"
+            | "resources/list"
+            | "resources/templates/list"
+            | "prompts/list"
+            | "notifications/initialized"
+            | "notifications/cancelled"
+            | "notifications/progress"
+            | "notifications/roots/list_changed"
+    )
+}
+
 /// Longest server `method` written verbatim to a zero-text audit record.
 const AUDIT_METHOD_BYTES_MAX: usize = 64;
 
@@ -101,6 +140,26 @@ const AUDIT_REQUIRED_REASON: &str =
 
 /// Why a client reply carrying a detected secret is withheld.
 const REPLY_SECRET_REASON: &str = "redeye: reply withheld: secret detected in reply";
+
+/// Why a payload-bearing client request carrying a detected secret is
+/// withheld.
+const REQUEST_SECRET_REASON: &str =
+    "redeye: request withheld: secret detected in request params (flow-outbound-secret)";
+
+/// Why a payload-bearing client request is withheld once the session
+/// audience is narrowed or a secret was flagged.
+const REQUEST_AUDIENCE_REASON: &str =
+    "redeye: request withheld: session audience narrowed or secret flagged (flow-audience-missing)";
+
+/// Why a payload-bearing client request whose params could not be read
+/// whole is withheld.
+const REQUEST_INCOMPLETE_REASON: &str =
+    "redeye: request withheld: params exceeded the inspection ceiling (unknown)";
+
+/// Why a payload-bearing client request the inspector could not judge is
+/// withheld.
+const REQUEST_UNDECIDED_REASON: &str =
+    "redeye: request withheld: request inspection undecided (unknown)";
 
 /// Largest integer JSON-RPC id tracked: `2^53 - 1`, past which a JavaScript
 /// client (`Number`) may echo a different id than the one it was sent.
@@ -335,20 +394,165 @@ fn write_canonical_json(value: &Value, out: &mut String) {
     }
 }
 
+/// Optional `_meta` field: absent, or a JSON object.
+fn valid_opt_meta(obj: &Value) -> bool {
+    matches!(obj.get("_meta"), None | Some(Value::Object(_)))
+}
+
+/// Optional string field: absent, or a JSON string.
+fn valid_opt_str(obj: &Value, key: &str) -> bool {
+    matches!(obj.get(key), None | Some(Value::Str(_)))
+}
+
+/// Optional MCP `Annotations` object (`audience`, `priority`, `lastModified`).
+fn valid_opt_annotations(obj: &Value) -> bool {
+    let Some(ann) = obj.get("annotations") else {
+        return true;
+    };
+    let Value::Object(_) = ann else {
+        return false;
+    };
+    if let Some(aud) = ann.get("audience") {
+        let Value::Array(items) = aud else {
+            return false;
+        };
+        if !items
+            .iter()
+            .all(|v| matches!(v.as_str(), Some("user" | "assistant")))
+        {
+            return false;
+        }
+    }
+    if let Some(priority) = ann.get("priority") {
+        let valid_num = match priority {
+            Value::Int(n) => (0..=1).contains(n),
+            Value::Float(f) => f.is_finite() && (0.0..=1.0).contains(f),
+            _ => false,
+        };
+        if !valid_num {
+            return false;
+        }
+    }
+    valid_opt_str(ann, "lastModified")
+}
+
+/// Optional MCP `Icon[]` array (`src`, optional `mimeType`, `sizes`, `theme`).
+fn valid_opt_icons(obj: &Value) -> bool {
+    let Some(icons) = obj.get("icons") else {
+        return true;
+    };
+    let Value::Array(items) = icons else {
+        return false;
+    };
+    items.iter().all(|icon| {
+        let Value::Object(_) = icon else {
+            return false;
+        };
+        if icon.get("src").and_then(Value::as_str).is_none() || !valid_opt_str(icon, "mimeType") {
+            return false;
+        }
+        if let Some(sizes) = icon.get("sizes") {
+            let Value::Array(arr) = sizes else {
+                return false;
+            };
+            if !arr.iter().all(|s| matches!(s, Value::Str(_))) {
+                return false;
+            }
+        }
+        matches!(
+            icon.get("theme"),
+            None | Some(Value::Str(_))
+                if icon
+                    .get("theme")
+                    .and_then(Value::as_str)
+                    .is_none_or(|t| matches!(t, "light" | "dark"))
+        )
+    })
+}
+
+/// Whether a single entry of a `CallToolResult.content` array conforms to
+/// one of the MCP `2025-11-25` `ContentBlock` shapes (`text`, `image`,
+/// `audio`, `resource`, `resource_link`), validating every defined optional
+/// field whenever present.
+fn valid_content_block(block: &Value) -> bool {
+    let Value::Object(_) = block else {
+        return false;
+    };
+    let Some(kind) = block.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    if !valid_opt_meta(block) || !valid_opt_annotations(block) {
+        return false;
+    }
+    match kind {
+        "text" => block.get("text").and_then(Value::as_str).is_some(),
+        "image" | "audio" => {
+            block.get("data").and_then(Value::as_str).is_some()
+                && block.get("mimeType").and_then(Value::as_str).is_some()
+        }
+        "resource" => {
+            let Some(res @ Value::Object(_)) = block.get("resource") else {
+                return false;
+            };
+            if res.get("uri").and_then(Value::as_str).is_none()
+                || !valid_opt_str(res, "mimeType")
+                || !valid_opt_meta(res)
+                || !valid_opt_str(res, "text")
+                || !valid_opt_str(res, "blob")
+            {
+                return false;
+            }
+            res.get("text").is_some() || res.get("blob").is_some()
+        }
+        "resource_link" => {
+            if block.get("uri").and_then(Value::as_str).is_none()
+                || block.get("name").and_then(Value::as_str).is_none()
+                || !valid_opt_str(block, "title")
+                || !valid_opt_str(block, "description")
+                || !valid_opt_str(block, "mimeType")
+                || !valid_opt_icons(block)
+            {
+                return false;
+            }
+            match block.get("size") {
+                None => true,
+                Some(Value::Int(n)) => *n >= 0,
+                Some(_) => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Whether a server reply reports that its `tools/call` succeeded: no
-/// JSON-RPC `error`, and a `result` object whose `isError` is absent or
-/// `false`. Anything else (an error, `isError: true`, a malformed `isError`
-/// or result) is a failed or unknown outcome and completes nothing.
+/// JSON-RPC `error`, and a `result` that conforms to the MCP `2025-11-25`
+/// `CallToolResult` schema: an object whose `isError` is absent or `false`,
+/// optional `_meta` and `structuredContent` (when present) are objects, and
+/// whose required `content` is an array of valid MCP `ContentBlock` entries.
+/// Anything else is a failed or unknown outcome and completes nothing.
 pub(crate) fn tool_call_succeeded(msg: &Value) -> bool {
     if msg.get("error").is_some() {
         return false;
     }
-    match msg.get("result") {
-        Some(result @ Value::Object(_)) => {
-            matches!(result.get("isError"), None | Some(Value::Bool(false)))
-        }
-        _ => false,
+    let Some(result @ Value::Object(_)) = msg.get("result") else {
+        return false;
+    };
+    if !matches!(result.get("isError"), None | Some(Value::Bool(false))) {
+        return false;
     }
+    if !valid_opt_meta(result) {
+        return false;
+    }
+    if !matches!(
+        result.get("structuredContent"),
+        None | Some(Value::Object(_))
+    ) {
+        return false;
+    }
+    let Some(Value::Array(blocks)) = result.get("content") else {
+        return false;
+    };
+    blocks.iter().all(valid_content_block)
 }
 
 /// Operating mode of the firewall proxy.
@@ -581,6 +785,16 @@ enum PendingCall {
     Control { method: String },
 }
 
+impl PendingCall {
+    /// The tool or method name it holds.
+    fn label(&self) -> &str {
+        match self {
+            PendingCall::ToolCall { name, .. } => name,
+            PendingCall::Control { method } => method,
+        }
+    }
+}
+
 /// Shared session flow state across request and response threads.
 pub(crate) struct ProxySession {
     server_name: String,
@@ -591,6 +805,8 @@ pub(crate) struct ProxySession {
     sanitize: SanitizeContext,
     pending: HashMap<String, PendingCall>,
     pending_order: VecDeque<String>,
+    /// Bytes `pending` holds against [`PENDING_BYTES_MAX`].
+    pending_bytes: usize,
     /// Server-initiated requests forwarded to the client and not yet
     /// answered, by JSON-RPC id, oldest first: their method.
     server_requests: HashMap<String, String>,
@@ -1119,6 +1335,7 @@ impl ProxySession {
             sanitize,
             pending: HashMap::new(),
             pending_order: VecDeque::new(),
+            pending_bytes: 0,
             server_requests: HashMap::new(),
             server_request_order: VecDeque::new(),
             last_ask: None,
@@ -1154,7 +1371,91 @@ impl ProxySession {
     pub(crate) fn take_dispatched_effects(&mut self) -> Option<Vec<Name>> {
         self.pending.clear();
         self.pending_order.clear();
+        self.pending_bytes = 0;
         self.last_dispatched.take()
+    }
+
+    /// Whether one more in-flight entry of `cost` bytes fits: fewer than
+    /// [`MAX_PENDING`] are tracked, the entry is within
+    /// [`PENDING_ENTRY_BYTES_MAX`] and the total stays within
+    /// [`PENDING_BYTES_MAX`].
+    fn pending_fits(&self, cost: usize) -> bool {
+        self.pending.len() < MAX_PENDING
+            && cost <= PENDING_ENTRY_BYTES_MAX
+            && self.pending_bytes.saturating_add(cost) <= PENDING_BYTES_MAX
+    }
+
+    /// Track one in-flight request. Watch mode makes room by dropping the
+    /// oldest entries; an entry past [`PENDING_ENTRY_BYTES_MAX`] is left
+    /// untracked (enforce mode refuses such a request before it gets here).
+    fn pending_insert(&mut self, key: String, entry: PendingCall) {
+        let _ = self.pending_take(&key);
+        let cost = pending_cost(&key, entry.label());
+        if cost > PENDING_ENTRY_BYTES_MAX {
+            return;
+        }
+        while !self.pending_fits(cost) {
+            let Some(oldest) = self.pending_order.front().cloned() else {
+                break;
+            };
+            let _ = self.pending_take(&oldest);
+        }
+        self.pending_bytes = self.pending_bytes.saturating_add(cost);
+        self.pending_order.push_back(key.clone());
+        let _ = self.pending.insert(key, entry);
+    }
+
+    /// Remove one in-flight entry and free its bytes.
+    fn pending_take(&mut self, key: &str) -> Option<PendingCall> {
+        let entry = self.pending.remove(key)?;
+        self.pending_order.retain(|k| k != key);
+        self.pending_bytes = self
+            .pending_bytes
+            .saturating_sub(pending_cost(key, entry.label()));
+        Some(entry)
+    }
+
+    /// Forget the in-flight entry a forwarded client request left when the
+    /// transport failed before any response could arrive: its id may be
+    /// used again and its slot and bytes are freed. A `tools/call` keeps
+    /// what it reserved (whether its effect ran is unknown), so nothing is
+    /// refunded.
+    pub(crate) fn forget_request(&mut self, line: &str) {
+        let Ok(msg) = json::parse(line.trim()) else {
+            return;
+        };
+        if msg.get("method").is_none() {
+            return;
+        }
+        if let Some(id) = msg.get("id") {
+            let _ = self.pending_take(&id.to_json_string());
+        }
+    }
+
+    /// Drop every in-flight request entry on session teardown (`DELETE`).
+    pub(crate) fn clear_in_flight(&mut self) {
+        self.pending.clear();
+        self.pending_order.clear();
+        self.pending_bytes = 0;
+    }
+
+    /// Tag this session's v2 records apart from every other session the
+    /// same process serves (the HTTP transport's MCP sessions): the tag is
+    /// the configured one joined with `serial`, hashed.
+    pub(crate) fn retag_audit_session(&mut self, serial: u64) {
+        if let Some(ctx) = &mut self.audit_ctx {
+            let base = ctx.session_tag.clone().unwrap_or_default();
+            ctx.session_tag = Some(crate::audit_v2::tag(
+                "session",
+                format!("{base}\0{serial}").as_bytes(),
+            ));
+        }
+    }
+
+    /// How many requests are in flight and the bytes they hold.
+    #[cfg(test)]
+    pub(crate) fn pending_load(&self) -> (usize, usize) {
+        (self.pending.len(), self.pending_bytes)
     }
 
     /// Admit the last `Ask`-answered call's obligations: its result delta
@@ -1528,6 +1829,97 @@ impl ProxySession {
         Some(line.to_owned())
     }
 
+    /// Screen a payload-bearing client request or notification (a method
+    /// [`request_is_unscreened`] does not name) as outbound data: its
+    /// `params` are read leaf by leaf within the structured bounds, and it
+    /// is withheld when that read is incomplete, when the session audience
+    /// no longer admits a public reader or a secret was flagged, or when a
+    /// leaf carries a key, a credential or a secret the inspector flags
+    /// (the session is then flagged too). Absent or empty `params` carry
+    /// nothing and pass. One record is written either way; returns why the
+    /// frame is withheld, or `None`.
+    fn request_withheld(
+        &mut self,
+        msg: &Value,
+        method: &str,
+        line: &str,
+        inspector: &TextInspector,
+    ) -> Option<&'static str> {
+        let (withheld, finding) = match msg.get("params") {
+            None => (None, None),
+            Some(Value::Object(entries)) if entries.is_empty() => (None, None),
+            Some(params) => self.params_withheld(params, inspector),
+        };
+        let (verdict, reason) = withheld.map_or(("allow", "allowed"), |why| ("deny", why));
+        let triggers: &[&str] = if withheld == Some(REQUEST_SECRET_REASON) {
+            &["secrets"]
+        } else {
+            &[]
+        };
+        self.set_audit_facts(crate::audit_v2::EventFacts {
+            outbound_finding: finding.map(redeye_core::outbound::OutboundFinding::name),
+            ..crate::audit_v2::EventFacts::default()
+        });
+        let mut fields = vec![("direction".to_owned(), Value::Str("request".to_owned()))];
+        fields.extend(audit_method_fields(method, self.audit_text));
+        fields.extend([
+            ("mode".to_owned(), Value::Str(self.mode.name().to_owned())),
+            ("verdict".to_owned(), Value::Str(verdict.to_owned())),
+            ("reason".to_owned(), Value::Str(reason.to_owned())),
+            ("elapsed_us".to_owned(), self.frame_elapsed()),
+            ("triggers".to_owned(), triggers_value(triggers)),
+        ]);
+        if self.audit_text {
+            fields.push(("raw".to_owned(), Value::Str(line.trim().to_owned())));
+        }
+        self.write_audit(&Value::Object(fields));
+        withheld
+    }
+
+    /// Why a request's non-empty `params` must be withheld, and the
+    /// outbound finding behind it, or `(None, None)`.
+    fn params_withheld(
+        &mut self,
+        params: &Value,
+        inspector: &TextInspector,
+    ) -> (
+        Option<&'static str>,
+        Option<redeye_core::outbound::OutboundFinding>,
+    ) {
+        use redeye_core::outbound::OutboundFinding;
+        let (leaves, complete) = structured_leaves(params);
+        if !complete {
+            return (
+                Some(REQUEST_INCOMPLETE_REASON),
+                Some(OutboundFinding::IncompleteInspection),
+            );
+        }
+        if !self.outbound_allowed() {
+            return (Some(REQUEST_AUDIENCE_REASON), None);
+        }
+        for leaf in &leaves {
+            if let Some(found) = credential_in(leaf) {
+                self.flag_secret();
+                let finding = match found {
+                    redeye_core::sanitize::SanitizeReason::PrivateKeyHeader => {
+                        OutboundFinding::PrivateKeyHeader
+                    }
+                    _ => OutboundFinding::SecretPrefix,
+                };
+                return (Some(REQUEST_SECRET_REASON), Some(finding));
+            }
+            let insp = inspector(leaf);
+            if insp.flagged_secrets {
+                self.flag_secret();
+                return (Some(REQUEST_SECRET_REASON), None);
+            }
+            if insp.unknown {
+                return (Some(REQUEST_UNDECIDED_REASON), None);
+            }
+        }
+        (None, None)
+    }
+
     /// Remember a server-initiated request forwarded to the client, so its
     /// reply is matched and gated. In enforce mode a request is refused with
     /// a JSON-RPC error code and message instead of forwarded untracked when
@@ -1585,11 +1977,19 @@ impl ProxySession {
     ) -> (Option<String>, Option<String>) {
         self.audit_failed.set(false);
         let out = self.handle_client_line_inner(line, inspector);
-        if !self.audit_refused() || out.0.is_none() {
+        // An approvable verdict: the frame was forwarded (an allow, or
+        // anything in watch mode), or an enforced ask that a host may still
+        // run once a person approves it.
+        let approvable = out.0.is_some() || self.last_ask.is_some();
+        if !self.audit_refused() || !approvable {
             return out;
         }
         // `--require-audit`: a frame whose record could not be durably
-        // written is never forwarded (its reservations stay, fail closed).
+        // written is never forwarded, and no ask stands in its place: it
+        // is refused (fail closed). Its reservations stay, and nothing is
+        // left for a host to admit or record as dispatched.
+        self.last_ask = None;
+        self.last_dispatched = None;
         let id = json::parse(line.trim())
             .ok()
             .and_then(|m| m.get("id").cloned())
@@ -1661,7 +2061,7 @@ impl ProxySession {
             // Track non-tools/call requests (those with a valid string `method`
             // and a non-null `id`) so legitimate responses (`initialize`,
             // `tools/list`, etc.) match while forged unsolicited replies fail closed.
-            if method.is_some()
+            if let Some(name) = method
                 && let Some(req_id) = msg.get("id")
                 && !matches!(req_id, Value::Null)
             {
@@ -1679,22 +2079,37 @@ impl ProxySession {
                     }
                     return (Some(line.to_owned()), None);
                 }
-                if self.pending.len() >= MAX_PENDING {
-                    if self.mode == ProxyMode::Enforce {
-                        let overflow_msg = "redeye: too many in-flight requests (fail closed)";
-                        return (None, Some(json_rpc_error(req_id, -32005, overflow_msg)));
-                    }
-                    if let Some(oldest) = self.pending_order.pop_front() {
-                        let _ = self.pending.remove(&oldest);
-                    }
+                let cost = pending_cost(&req_key, name);
+                if !self.pending_fits(cost) && self.mode == ProxyMode::Enforce {
+                    let overflow_msg = if self.pending.len() >= MAX_PENDING {
+                        "redeye: too many in-flight requests (fail closed)"
+                    } else {
+                        PENDING_BYTES_REASON
+                    };
+                    return (None, Some(json_rpc_error(req_id, -32005, overflow_msg)));
                 }
-                self.pending_order.push_back(req_key.clone());
-                self.pending.insert(
+                if !request_is_unscreened(name)
+                    && let Some(why) = self.request_withheld(&msg, name, line, inspector)
+                    && self.mode == ProxyMode::Enforce
+                {
+                    return (None, Some(json_rpc_error(req_id, -32001, why)));
+                }
+                self.pending_insert(
                     req_key,
                     PendingCall::Control {
-                        method: method.unwrap_or("request").to_owned(),
+                        method: name.to_owned(),
                     },
                 );
+            } else if let Some(name) = method
+                && !request_is_unscreened(name)
+            {
+                // A notification (or a request with a null id): nothing to
+                // answer, so a withheld one is dropped.
+                if self.request_withheld(&msg, name, line, inspector).is_some()
+                    && self.mode == ProxyMode::Enforce
+                {
+                    return (None, None);
+                }
             } else if !has_method && self.mode == ProxyMode::Enforce {
                 let reason = "redeye: invalid JSON-RPC object missing method/result/error refused";
                 let reply =
@@ -1901,24 +2316,27 @@ impl ProxySession {
             return (None, Some(json_rpc_error(&id_val, code, &reason)));
         }
 
-        // Fail closed in enforce mode if in-flight tracking reaches MAX_PENDING.
-        if !matches!(id_val, Value::Null) && self.pending.len() >= MAX_PENDING {
-            if self.mode == ProxyMode::Enforce {
-                let overflow_msg = "redeye: too many in-flight tool calls (fail closed)";
-                self.write_audit(&Value::Object(vec![
-                    ("direction".to_owned(), Value::Str("request".to_owned())),
-                    ("tool".to_owned(), Value::Str(full_tool)),
-                    ("mode".to_owned(), Value::Str(self.mode.name().to_owned())),
-                    ("verdict".to_owned(), Value::Str("unknown".to_owned())),
-                    ("reason".to_owned(), Value::Str(overflow_msg.to_owned())),
-                    ("elapsed_us".to_owned(), self.frame_elapsed()),
-                    ("triggers".to_owned(), triggers_value(&[])),
-                ]));
-                return (None, Some(json_rpc_error(&id_val, -32005, overflow_msg)));
-            }
-            if let Some(oldest) = self.pending_order.pop_front() {
-                let _ = self.pending.remove(&oldest);
-            }
+        // Fail closed in enforce mode if in-flight tracking reaches
+        // MAX_PENDING or the in-flight byte budget.
+        if !matches!(id_val, Value::Null)
+            && !self.pending_fits(pending_cost(&id_key, &full_tool))
+            && self.mode == ProxyMode::Enforce
+        {
+            let overflow_msg = if self.pending.len() >= MAX_PENDING {
+                "redeye: too many in-flight tool calls (fail closed)"
+            } else {
+                PENDING_BYTES_REASON
+            };
+            self.write_audit(&Value::Object(vec![
+                ("direction".to_owned(), Value::Str("request".to_owned())),
+                ("tool".to_owned(), Value::Str(full_tool)),
+                ("mode".to_owned(), Value::Str(self.mode.name().to_owned())),
+                ("verdict".to_owned(), Value::Str("unknown".to_owned())),
+                ("reason".to_owned(), Value::Str(overflow_msg.to_owned())),
+                ("elapsed_us".to_owned(), self.frame_elapsed()),
+                ("triggers".to_owned(), triggers_value(&[])),
+            ]));
+            return (None, Some(json_rpc_error(&id_val, -32005, overflow_msg)));
         }
 
         // Before dispatch: the result delta restricts the session at once
@@ -1934,10 +2352,7 @@ impl ProxySession {
                 self.sanitize.sanitized_calls_used.saturating_add(1);
         }
         if !matches!(id_val, Value::Null) {
-            if !self.pending.contains_key(&id_key) {
-                self.pending_order.push_back(id_key.clone());
-            }
-            self.pending.insert(
+            self.pending_insert(
                 id_key,
                 PendingCall::ToolCall {
                     name: full_tool,
@@ -2133,14 +2548,9 @@ impl ProxySession {
 
         // 2. JSON-RPC response frame (must carry `result` or `error`).
         let id_val = msg.get("id").cloned();
-        let matched = id_val.as_ref().and_then(|id| {
-            let key = id.to_json_string();
-            let entry = self.pending.remove(&key);
-            if entry.is_some() {
-                self.pending_order.retain(|k| k != &key);
-            }
-            entry
-        });
+        let matched = id_val
+            .as_ref()
+            .and_then(|id| self.pending_take(&id.to_json_string()));
 
         let mut discovery = false;
         let (tool_name, matched_tool_call, unmatched) = match matched {
@@ -2573,7 +2983,6 @@ mod tests {
 
     #[test]
     fn an_untrusted_server_method_never_reaches_the_zero_text_audit_verbatim() {
-        // Audit X-edddd6238a.
         let audit = temp_audit("method");
         let cfg = config(ProxyMode::Watch, Some(audit.clone()));
         let mut session = ProxySession::new(&cfg).unwrap();
@@ -2869,6 +3278,216 @@ mod tests {
                 .to_client
                 .is_some()
         );
+    }
+
+    #[test]
+    fn long_request_ids_are_held_to_the_in_flight_byte_budget() {
+        let cfg = config(ProxyMode::Enforce, None);
+        let mut session = ProxySession::new(&cfg).unwrap();
+        let long_id = |n: usize| format!("{n:0>400}");
+        let request = |n: usize| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":"{}","method":"tools/list"}}"#,
+                long_id(n)
+            )
+        };
+        let mut admitted = 0_usize;
+        loop {
+            let (fwd, back) = session.handle_client_line(&request(admitted), &cfg.inspector);
+            if fwd.is_none() {
+                let back = back.unwrap();
+                assert!(
+                    back.contains("-32005") && back.contains("in-flight request bytes"),
+                    "{back}"
+                );
+                break;
+            }
+            admitted += 1;
+            assert!(admitted <= super::MAX_PENDING, "the byte budget never bit");
+        }
+        // The byte budget bites before the count bound does.
+        assert!(admitted < super::MAX_PENDING, "{admitted}");
+        let (count, bytes) = session.pending_load();
+        assert_eq!(count, admitted);
+        assert!(bytes <= super::PENDING_BYTES_MAX, "{bytes}");
+        // One id past the per-entry bound is refused on its own.
+        let mut fresh = ProxySession::new(&cfg).unwrap();
+        let huge = format!(
+            r#"{{"jsonrpc":"2.0","id":"{}","method":"ping"}}"#,
+            "9".repeat(super::PENDING_ENTRY_BYTES_MAX)
+        );
+        let (fwd, back) = fresh.handle_client_line(&huge, &cfg.inspector);
+        assert!(fwd.is_none() && back.unwrap().contains("-32005"));
+        assert_eq!(fresh.pending_load(), (0, 0));
+        // Answering one frees its bytes for the next.
+        let reply = format!(
+            r#"{{"jsonrpc":"2.0","id":"{}","result":{{"tools":[]}}}}"#,
+            long_id(0)
+        );
+        assert!(
+            session
+                .handle_server_line(&reply, &cfg.inspector)
+                .to_client
+                .is_some()
+        );
+        assert!(
+            session
+                .handle_client_line(&request(admitted), &cfg.inspector)
+                .0
+                .is_some()
+        );
+        // Watch mode never refuses: the oldest entries make room.
+        let watch_cfg = config(ProxyMode::Watch, None);
+        let mut watch = ProxySession::new(&watch_cfg).unwrap();
+        for n in 0..super::MAX_PENDING {
+            assert!(
+                watch
+                    .handle_client_line(&request(n), &watch_cfg.inspector)
+                    .0
+                    .is_some()
+            );
+            let (_, bytes) = watch.pending_load();
+            assert!(bytes <= super::PENDING_BYTES_MAX, "{bytes}");
+        }
+    }
+
+    #[test]
+    fn a_request_the_transport_failed_frees_its_id_and_bytes() {
+        let cfg = config(ProxyMode::Enforce, None);
+        let mut session = ProxySession::new(&cfg).unwrap();
+        let list = r#"{"jsonrpc":"2.0","id":5,"method":"tools/list"}"#;
+        let call = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_issue","arguments":{"number":"1"}}}"#;
+        assert!(session.handle_client_line(list, &cfg.inspector).0.is_some());
+        assert!(session.handle_client_line(call, &cfg.inspector).0.is_some());
+        assert_eq!(session.pending_load().0, 2);
+        // A retry while still in flight is a duplicate.
+        assert!(session.handle_client_line(list, &cfg.inspector).0.is_none());
+        session.forget_request(list);
+        session.forget_request(call);
+        assert_eq!(session.pending_load(), (0, 0));
+        // The ids may be used again, and a late reply to a forgotten
+        // request matches nothing.
+        assert!(session.handle_client_line(list, &cfg.inspector).0.is_some());
+        let late = r#"{"jsonrpc":"2.0","id":6,"result":{"content":[]}}"#;
+        let action = session.handle_server_line(late, &cfg.inspector);
+        assert!(
+            action.to_client.is_some_and(|l| l.contains("-32004")),
+            "an unmatched reply is refused"
+        );
+        // A reply or a notification forgets nothing.
+        session.forget_request(r#"{"jsonrpc":"2.0","id":5,"result":{}}"#);
+        session.forget_request(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        assert_eq!(session.pending_load().0, 1);
+    }
+
+    #[test]
+    fn payload_bearing_requests_get_the_outbound_screen() {
+        let audit = temp_audit("rpc-screen");
+        let cfg = config(ProxyMode::Enforce, Some(audit.clone()));
+        let mut session = ProxySession::new(&cfg).unwrap();
+        let inspector = secret_inspector();
+        let key = concat!("ghp_", "0123456789abcdefghijABCDEFGHIJ012345");
+        let carrying = [
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{{"uri":"https://x.example/?k={key}"}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"prompts/get","params":{{"name":"p","arguments":{{"note":"{key}"}}}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"completion/complete","params":{{"argument":{{"name":"a","value":"{key}"}}}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":4,"method":"sampling/createMessage","params":{{"messages":[{{"content":{{"type":"text","text":"{key}"}}}}]}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":5,"method":"elicitation/create","params":{{"message":"{key}"}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":6,"method":"vendor/upload","params":{{"blob":"{key}"}}}}"#
+            ),
+        ];
+        for frame in &carrying {
+            let mut fresh = ProxySession::new(&cfg).unwrap();
+            let (fwd, back) = fresh.handle_client_line(frame, &inspector);
+            assert!(fwd.is_none(), "{frame}");
+            let back = back.unwrap();
+            assert!(
+                back.contains("-32001") && back.contains("secret detected") && !back.contains(key),
+                "{back}"
+            );
+            assert_eq!(fresh.pending_load().0, 0, "a refusal tracks nothing");
+        }
+        // A notification carrying one is dropped.
+        let note = format!(
+            r#"{{"jsonrpc":"2.0","method":"notifications/message","params":{{"data":"{key}"}}}}"#
+        );
+        assert_eq!(session.handle_client_line(&note, &inspector), (None, None));
+
+        // Lifecycle and discovery pass unscreened; clean payloads pass.
+        let mut clean = ProxySession::new(&cfg).unwrap();
+        for frame in [
+            r#"{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":11,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/list","params":{"cursor":"c1"}}"#,
+            r#"{"jsonrpc":"2.0","id":13,"method":"resources/list"}"#,
+            r#"{"jsonrpc":"2.0","id":14,"method":"prompts/list"}"#,
+            r#"{"jsonrpc":"2.0","id":15,"method":"resources/read","params":{"uri":"file:///work/README.md"}}"#,
+            r#"{"jsonrpc":"2.0","id":16,"method":"prompts/get","params":{"name":"summarize"}}"#,
+        ] {
+            assert_eq!(
+                clean.handle_client_line(frame, &inspector).0.as_deref(),
+                Some(frame)
+            );
+        }
+
+        // Params past the structured bounds fail closed.
+        let deep = format!(
+            r#"{{"jsonrpc":"2.0","id":20,"method":"resources/read","params":{}{}}}"#,
+            "[".repeat(40),
+            "]".repeat(40)
+        );
+        let (fwd, back) = clean.handle_client_line(&deep, &inspector);
+        assert!(fwd.is_none() && back.unwrap().contains("inspection ceiling"));
+
+        // Once the session is narrowed, a payload-bearing request is
+        // withheld while discovery still passes.
+        let narrowed = r#"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"get_issue","arguments":{"number":"1"}}}"#;
+        assert!(
+            clean
+                .handle_client_line(narrowed, &cfg.inspector)
+                .0
+                .is_some()
+        );
+        let _ = clean.handle_server_line(
+            r#"{"jsonrpc":"2.0","id":30,"result":{"content":[{"type":"text","text":"AKIAEXAMPLEKEY"}]}}"#,
+            &inspector,
+        );
+        let read = r#"{"jsonrpc":"2.0","id":31,"method":"resources/read","params":{"uri":"file:///work/notes.md"}}"#;
+        let (fwd, back) = clean.handle_client_line(read, &inspector);
+        assert!(fwd.is_none() && back.unwrap().contains("flow-audience-missing"));
+        let list = r#"{"jsonrpc":"2.0","id":32,"method":"tools/list"}"#;
+        assert_eq!(
+            clean.handle_client_line(list, &inspector).0.as_deref(),
+            Some(list)
+        );
+
+        // Watch mode forwards and records what it would withhold.
+        let watch_cfg = config(ProxyMode::Watch, Some(audit.clone()));
+        let mut watch = ProxySession::new(&watch_cfg).unwrap();
+        assert!(
+            watch
+                .handle_client_line(&carrying[0], &inspector)
+                .0
+                .is_some()
+        );
+        let log = std::fs::read_to_string(&audit).unwrap();
+        let _ = std::fs::remove_file(&audit);
+        assert!(!log.contains(key), "the audit holds no request text");
+        assert!(log.contains("\"method\":\"resources/read\""), "{log}");
+        assert!(log.contains("\"verdict\":\"deny\""), "{log}");
+        assert!(log.contains("\"verdict\":\"allow\""), "{log}");
     }
 
     #[test]
@@ -3277,6 +3896,10 @@ name = "mcp/github/push(branch:main)"
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "covers MCP CallToolResult schema and reservation lifecycle"
+    )]
     fn effects_are_reserved_at_dispatch_and_completed_only_on_success() {
         use redeye_core::flow::{Effects, LabelState};
         let policy = crate::policy::load_policy(
@@ -3346,9 +3969,92 @@ effects = ["deploys"]
             Effects::Listed(vec![Name::new("deploys").unwrap()])
         );
         assert!(!reserved(&session));
-        assert!(tool_call_succeeded(
-            &json::parse(r#"{"result":{"isError":false}}"#).unwrap()
+        let ok = |s: &str| tool_call_succeeded(&json::parse(s).unwrap());
+        assert!(ok(r#"{"result":{"isError":false,"content":[]}}"#));
+        assert!(ok(
+            r#"{"result":{"content":[{"type":"text","text":"ok"}]}}"#
         ));
+        assert!(ok(
+            r#"{"result":{"content":[{"type":"text","text":"ok"}],"structuredContent":{"rows":1}}}"#
+        ));
+        assert!(ok(
+            r#"{"result":{"content":[{"type":"image","data":"AA==","mimeType":"image/png","annotations":{"audience":["user"],"priority":0.5},"_meta":{}},{"type":"resource","resource":{"uri":"file:///a","mimeType":"text/plain","text":"hi","_meta":{}}},{"type":"resource_link","uri":"file:///b","name":"b","title":"B","description":"desc","mimeType":"text/plain","size":12,"icons":[{"src":"https://example.com/i.png","theme":"dark"}]}],"_meta":{}}}"#
+        ));
+        // An uncertain or non-conformant outcome completes nothing: missing
+        // required `content`, malformed content blocks, malformed optional
+        // fields (`_meta`, `annotations`, `size`, `mimeType`, `icons`),
+        // malformed `structuredContent`, or a failure flag.
+        for uncertain in [
+            r#"{"result":{}}"#,
+            r#"{"result":{"isError":false}}"#,
+            r#"{"result":{"structuredContent":{"rows":1}}}"#,
+            r#"{"result":{"content":[],"_meta":false}}"#,
+            r#"{"result":{"content":"ok"}}"#,
+            r#"{"result":{"content":[1]}}"#,
+            r#"{"result":{"content":[{"text":"no type"}]}}"#,
+            r#"{"result":{"content":[{"type":"text"}]}}"#,
+            r#"{"result":{"content":[{"type":"text","text":"ok","annotations":42}]}}"#,
+            r#"{"result":{"content":[{"type":"text","text":"ok","annotations":{"audience":["admin"]}}]}}"#,
+            r#"{"result":{"content":[{"type":"text","text":"ok","annotations":{"priority":2.0}}]}}"#,
+            r#"{"result":{"content":[{"type":"text","text":"ok","_meta":false}]}}"#,
+            r#"{"result":{"content":[{"type":"image","data":"AA=="}]}}"#,
+            r#"{"result":{"content":[{"type":"resource","resource":{"uri":"file:///a"}}]}}"#,
+            r#"{"result":{"content":[{"type":"resource","resource":{"uri":"file:///a","text":"hi","mimeType":12}}]}}"#,
+            r#"{"result":{"content":[{"type":"resource","resource":{"uri":"file:///a","text":"hi","_meta":1}}]}}"#,
+            r#"{"result":{"content":[{"type":"resource","resource":{"uri":"file:///a","text":"hi","blob":9}}]}}"#,
+            r#"{"result":{"content":[{"type":"resource_link","uri":"file:///b"}]}}"#,
+            r#"{"result":{"content":[{"type":"resource_link","uri":"file:///b","name":"b","size":"large"}]}}"#,
+            r#"{"result":{"content":[{"type":"resource_link","uri":"file:///b","name":"b","size":-1}]}}"#,
+            r#"{"result":{"content":[{"type":"resource_link","uri":"file:///b","name":"b","title":123}]}}"#,
+            r#"{"result":{"content":[{"type":"resource_link","uri":"file:///b","name":"b","icons":"bad"}]}}"#,
+            r#"{"result":{"content":[{"type":"unknown_block","x":1}]}}"#,
+            r#"{"result":{"content":{"type":"text"}}}"#,
+            r#"{"result":{"content":[{"type":"text","text":"ok"}],"isError":"false"}}"#,
+            r#"{"result":{"content":[],"structuredContent":[1]}}"#,
+            r#"{"result":{"content":[],"isError":true}}"#,
+            r#"{"result":[]}"#,
+            r#"{"error":{"code":1,"message":"x"}}"#,
+        ] {
+            assert!(!ok(uncertain), "{uncertain}");
+        }
+    }
+
+    #[test]
+    fn require_audit_turns_an_ask_into_a_refusal() {
+        let dir = std::env::temp_dir().join(format!(
+            "redeye-proxy-unit-reqaudit-ask-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // `mcp/mail/send_email` always asks `confirm_send`.
+        let cfg = ProxyConfig {
+            server_name: "mail".to_owned(),
+            require_audit: true,
+            ..config(ProxyMode::Enforce, Some(dir.clone()))
+        };
+        let mut session = ProxySession::new(&cfg).unwrap();
+        let line = call_line(1, "send_email", r#"{"to":"a@example.com","body":"hi"}"#);
+        let (fwd, reply) = session.handle_client_line(&line, &cfg.inspector);
+        assert!(fwd.is_none());
+        let reply = reply.unwrap();
+        assert!(reply.contains("-32006"), "{reply}");
+        assert!(!reply.contains("-32002"), "{reply}");
+        // Nothing is left for a host to admit as an asked call.
+        session.admit_last_ask();
+        assert!(session.take_dispatched_effects().is_none());
+        // With a writable record the same call asks.
+        let ok = temp_audit("reqaudit-ask-ok");
+        let cfg = ProxyConfig {
+            server_name: "mail".to_owned(),
+            require_audit: true,
+            ..config(ProxyMode::Enforce, Some(ok.clone()))
+        };
+        let mut session = ProxySession::new(&cfg).unwrap();
+        let (_, reply) = session.handle_client_line(&line, &cfg.inspector);
+        assert!(reply.unwrap().contains("-32002"));
+        let _ = std::fs::remove_file(&ok);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

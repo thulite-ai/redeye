@@ -340,6 +340,47 @@ fn prove_reports_a_minimal_counterexample() {
 }
 
 #[test]
+fn prove_follows_first_match_and_never_passes_a_partial_run() {
+    let dir = temp_dir("prove-first-match");
+    let head = "[policy]\nversion = 2\ntrust_chain = [\"suspicious\", \"reviewed\", \"trusted\"]\n\n\
+                [[policy.tool]]\nname = \"mcp/fs/read\"\ndelta = { audience = [\"self\"] }\n\n";
+    // An earlier selector-specific contract judges every real send.
+    let overlap = dir.join("overlap.toml");
+    fs::write(
+        &overlap,
+        format!(
+            "{head}[[policy.tool]]\nname = \"mcp/mail/send(to:*)\"\n\n\
+             [[policy.tool]]\nname = \"mcp/mail/send\"\neffects = [\"sends\"]\nrequires.audience.contains = [\"public\"]\n"
+        ),
+    )
+    .unwrap();
+    let out = run(&["policy", "prove", "--policy", overlap.to_str().unwrap()]);
+    let report = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{report}");
+    assert!(report.contains("[FAIL] 1."), "{report}");
+    assert!(
+        report.contains("selected first by policy.tool[1]"),
+        "{report}"
+    );
+    // A contract no call can reach: nothing is proved.
+    let shadowed = dir.join("shadowed.toml");
+    fs::write(
+        &shadowed,
+        format!(
+            "{head}[[policy.tool]]\nname = \"mcp/chat/post\"\neffects = [\"sends\"]\nrequires.audience.contains = [\"public\"]\n\n\
+             [[policy.tool]]\nname = \"mcp/chat/post(channel:*)\"\n"
+        ),
+    )
+    .unwrap();
+    let out = run(&["policy", "prove", "--policy", shadowed.to_str().unwrap()]);
+    let report = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "{report}");
+    assert!(report.contains("INCONCLUSIVE"), "{report}");
+    assert!(!report.contains("OK:"), "{report}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn simulate_a_fixture_file_against_a_policy() {
     let dir = temp_dir("simulate");
     let fixtures = dir.join("deny.jsonl");

@@ -5,6 +5,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use redeye_core::bounds::tokenizer::INPUT_BYTES;
 use redeye_core::hash::sha256::sha256;
@@ -1342,10 +1343,6 @@ impl LoadedKit {
     ///
     /// Refuses over-limit inputs, tokenizer/framing refusals, non-finite
     /// logits, and span extraction or mapping refusals.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one pass: pre-pass, span tokenization, scoring, stitching and OffsetMap projection"
-    )]
     pub(crate) fn analyze(
         &self,
         task: Option<&str>,
@@ -1353,6 +1350,29 @@ impl LoadedKit {
         profile: OperatingProfile,
         attribution: Attribution,
         spans: SpanRequest,
+    ) -> Result<Analysis, String> {
+        self.analyze_until(task, content, profile, attribution, spans, None)
+    }
+
+    /// [`Self::analyze`], every partitioned loop of the pass refused once
+    /// `deadline` has passed (the daemon's inference budget, enforced while
+    /// it runs rather than only after).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::analyze`], and a refusal past `deadline`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one pass: pre-pass, span tokenization, scoring, stitching and OffsetMap projection"
+    )]
+    pub(crate) fn analyze_until(
+        &self,
+        task: Option<&str>,
+        content: &str,
+        profile: OperatingProfile,
+        attribution: Attribution,
+        spans: SpanRequest,
+        deadline: Option<Instant>,
     ) -> Result<Analysis, String> {
         let pre = prepass(self.prepass_kind, content)
             .map_err(|e| format!("pre-pass refused: {}", e.name()))?;
@@ -1368,7 +1388,7 @@ impl LoadedKit {
             Attribution::None => None,
             Attribution::OnAlarm | Attribution::Always => self.xray.as_ref(),
         };
-        let exec = ScopedExecutor::new(self.threads);
+        let exec = ScopedExecutor::new(self.threads).until(deadline);
         let scored = score_ids(
             &self.bound,
             &self.tokenizer,

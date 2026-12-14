@@ -618,8 +618,88 @@ fn str_list(v: Option<&Value>) -> Vec<String> {
     }
 }
 
+/// What a fixture file's name says its cases expect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileKind {
+    /// `allow*`, `deny*`, `unknown*`: every case is of that kind, and one
+    /// that states no `expect` expects the kind's own verdict.
+    Of(FixtureKind),
+    /// `ask*`: every case expects `ask`.
+    Ask,
+    /// Any other name: every case must state its own `expect` (`allow`,
+    /// `ask`, `deny` or `unknown`), which gives its kind.
+    PerCase,
+}
+
+impl FileKind {
+    /// A fixture file's kind from its file stem: `allow`, `deny`, `ask` or
+    /// `unknown` as its first word (case ignored), else [`Self::PerCase`].
+    pub(crate) fn of_stem(stem: &str) -> FileKind {
+        let lower = stem.to_ascii_lowercase();
+        let named = |word: &str| {
+            lower
+                .strip_prefix(word)
+                .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_ascii_alphabetic()))
+        };
+        if named("allow") {
+            FileKind::Of(FixtureKind::Allow)
+        } else if named("deny") {
+            FileKind::Of(FixtureKind::Deny)
+        } else if named("ask") {
+            FileKind::Ask
+        } else if named("unknown") {
+            FileKind::Of(FixtureKind::Unknown)
+        } else {
+            FileKind::PerCase
+        }
+    }
+
+    /// A case's kind and verdict from its `expect` (`None`: not stated).
+    fn decide(self, expect: Option<&str>, what: &str) -> Result<(FixtureKind, String), String> {
+        let (kind, expect) = match (self, expect) {
+            (FileKind::Of(kind), Some(e)) => (kind, e),
+            (FileKind::Of(FixtureKind::Allow), None) => (FixtureKind::Allow, "allow"),
+            (FileKind::Of(FixtureKind::Deny), None) => (FixtureKind::Deny, "deny"),
+            (FileKind::Of(FixtureKind::Unknown), None) => (FixtureKind::Unknown, "unknown"),
+            (FileKind::Ask, e) => (FixtureKind::Deny, e.unwrap_or("ask")),
+            (FileKind::PerCase, Some(e)) => match e {
+                "allow" => (FixtureKind::Allow, e),
+                "deny" | "ask" => (FixtureKind::Deny, e),
+                "unknown" => (FixtureKind::Unknown, e),
+                _ => {
+                    return Err(format!(
+                        "{what}: `expect` must be allow, ask, deny or unknown"
+                    ));
+                }
+            },
+            (FileKind::PerCase, None) => {
+                return Err(format!(
+                    "{what}: missing expect (a file not named allow*, deny*, ask* or unknown* must state every case's expected verdict)"
+                ));
+            }
+        };
+        let allowed = match (self, kind) {
+            (FileKind::Ask, _) => expect == "ask",
+            (_, FixtureKind::Allow) => expect == "allow",
+            (_, FixtureKind::Deny) => matches!(expect, "deny" | "ask"),
+            (_, FixtureKind::Unknown) => expect == "unknown",
+        };
+        if !allowed {
+            let named = match self {
+                FileKind::Of(kind) => kind.name(),
+                FileKind::Ask => "ask",
+                FileKind::PerCase => "per-case",
+            };
+            return Err(format!(
+                "{what}: a `{named}` fixture cannot expect `{expect}`"
+            ));
+        }
+        Ok((kind, expect.to_owned()))
+    }
+}
+
 /// Read a fixture file's cases (one JSON object a line; blank lines and
-/// `#` comments skipped).
+/// `#` comments skipped), each of `kind`.
 ///
 /// # Errors
 ///
@@ -629,13 +709,27 @@ pub(crate) fn parse_fixtures(
     kind: FixtureKind,
     src: &str,
 ) -> Result<Vec<FixtureCase>, String> {
+    parse_fixture_file(pack, kind.name(), FileKind::Of(kind), src)
+}
+
+/// Read a fixture file's cases, their kinds as `file` says.
+///
+/// # Errors
+///
+/// The line and what is wrong with it.
+pub(crate) fn parse_fixture_file(
+    pack: &str,
+    label: &str,
+    file: FileKind,
+    src: &str,
+) -> Result<Vec<FixtureCase>, String> {
     let mut cases = Vec::new();
     for (index, line) in src.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let what = format!("{pack}/{}.jsonl:{}", kind.name(), index.saturating_add(1));
+        let what = format!("{pack}/{label}.jsonl:{}", index.saturating_add(1));
         let v = json::parse(line).map_err(|e| format!("{what}: {}", e.name()))?;
         let name = v
             .get("name")
@@ -655,22 +749,14 @@ pub(crate) fn parse_fixtures(
                 .ok_or_else(|| format!("{what}: missing call"))?,
             &what,
         )?;
-        let expect = v
-            .get("expect")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("{what}: missing expect"))?
-            .to_owned();
-        let allowed = match kind {
-            FixtureKind::Allow => expect == "allow",
-            FixtureKind::Deny => matches!(expect.as_str(), "deny" | "ask"),
-            FixtureKind::Unknown => expect == "unknown",
+        let expect = match v.get("expect") {
+            None => None,
+            Some(e) => Some(
+                e.as_str()
+                    .ok_or_else(|| format!("{what}: expect is not a string"))?,
+            ),
         };
-        if !allowed {
-            return Err(format!(
-                "{what}: a `{}` fixture cannot expect `{expect}`",
-                kind.name()
-            ));
-        }
+        let (kind, expect) = file.decide(expect, &what)?;
         cases.push(FixtureCase {
             pack: pack.to_owned(),
             kind,

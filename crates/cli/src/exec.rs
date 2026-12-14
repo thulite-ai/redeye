@@ -8,6 +8,12 @@
 //! pass's own operations ([`redeye_model::exec`]), so the output is the same,
 //! bit for bit, for every `N`. A worker that cannot be started, or that does
 //! not return, is a `Resource` refusal, never a partial result.
+//!
+//! An executor may carry a deadline ([`ScopedExecutor::until`]): a pass
+//! past it stops at the next run it hands out (`Resource`), so a long
+//! input cannot run on past its caller's budget.
+
+use std::time::Instant;
 
 use redeye_model::encoder::EncoderError;
 use redeye_model::exec::Executor;
@@ -31,6 +37,7 @@ pub(crate) fn parse_threads(value: &str) -> Result<usize, String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ScopedExecutor {
     threads: usize,
+    deadline: Option<Instant>,
 }
 
 impl ScopedExecutor {
@@ -39,7 +46,19 @@ impl ScopedExecutor {
     pub(crate) fn new(threads: usize) -> Self {
         Self {
             threads: threads.clamp(1, THREADS_MAX),
+            deadline: None,
         }
+    }
+
+    /// The same executor, refusing every run that would start at or past
+    /// `deadline` (`None`: no deadline).
+    #[must_use]
+    pub(crate) fn until(self, deadline: Option<Instant>) -> Self {
+        Self { deadline, ..self }
+    }
+
+    fn past_deadline(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 }
 
@@ -63,6 +82,13 @@ impl Executor for ScopedExecutor {
         if output.is_empty() {
             return Ok(());
         }
+        // Each run checks the deadline before it computes.
+        let work = |first: usize, run: &mut [T]| {
+            if self.past_deadline() {
+                return Err(EncoderError::Resource);
+            }
+            work(first, run)
+        };
         let chunks = output.len().div_ceil(chunk_len);
         let workers = self.threads.min(chunks).max(1);
         if workers == 1 {
@@ -184,6 +210,22 @@ mod tests {
         );
         let mut empty: Vec<u8> = Vec::new();
         assert_eq!(exec.for_chunks(&mut empty, 3, |_, _| Ok(())), Ok(()));
+    }
+
+    #[test]
+    fn a_run_past_the_deadline_is_refused_before_it_computes() {
+        let ran = std::sync::atomic::AtomicUsize::new(0);
+        let past = ScopedExecutor::new(4).until(Some(std::time::Instant::now()));
+        let mut out = vec![0_u8; 40];
+        let refused = past.for_chunks(&mut out, 10, |_, _| {
+            ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(refused, Err(EncoderError::Resource));
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let ok = ScopedExecutor::new(4).until(Some(later));
+        assert_eq!(fill(&ok, 1000, 3), fill(&Serial, 1000, 3));
     }
 
     #[test]

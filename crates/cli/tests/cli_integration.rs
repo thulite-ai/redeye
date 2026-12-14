@@ -1131,8 +1131,19 @@ fn hook_claude_code_install_task_persistence_and_enforce() {
                 .as_bytes(),
             )
             .unwrap();
-        assert_eq!(p_read.wait().unwrap().code(), Some(0));
-        assert_eq!(p_web.wait().unwrap().code(), Some(0));
+        let read_out = p_read.wait_with_output().unwrap();
+        let web_out = p_web.wait_with_output().unwrap();
+        assert_eq!(read_out.status.code(), Some(0));
+        assert_eq!(web_out.status.code(), Some(0));
+        // Whoever locks first starts the session: neither is refused as a
+        // session whose state went missing beside its lock.
+        for out in [&read_out.stdout, &web_out.stdout] {
+            let text = String::from_utf8_lossy(out);
+            assert!(
+                !text.contains("missing beside") && !text.contains("\"deny\""),
+                "race round {round} refused a fresh session: {text}"
+            );
+        }
 
         let state_txt =
             fs::read_to_string(dir.join(format!("state/flow-{}.json", skey(&sid)))).unwrap();
@@ -1595,8 +1606,8 @@ fn pre(home: &std::path::Path, extra: &[&str], sid: &str, tool: &str, input: &st
 
 #[test]
 fn hook_persists_the_whole_flow_facet_across_invocations() {
-    // Audit X-15abd46b32: an internal audience and completed effects must
-    // survive between hook calls exactly as they do inside mcp-proxy.
+    // An internal audience and completed effects must survive between hook
+    // calls exactly as they do inside mcp-proxy.
     let dir = temp_dir("facet");
     let policy = dir.join("facet.toml");
     fs::write(
@@ -1789,8 +1800,8 @@ fn enforce_without_a_model_kit_fails_closed_unless_no_model_is_explicit() {
 
 #[test]
 fn an_unattributed_uninspected_output_lowers_every_session() {
-    // Audit X-8b22cb5500: when no session_id can be found, the real session
-    // must not keep its earlier trust.
+    // When no session_id can be found, existing sessions must not keep
+    // their earlier trust.
     let dir = temp_dir("taint");
     assert_eq!(
         pre(&dir, &[], "victim", "Read", r#"{"file_path":"a"}"#).trim(),

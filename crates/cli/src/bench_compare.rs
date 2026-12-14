@@ -1376,7 +1376,7 @@ mod tests {
 
     #[test]
     fn an_unwitnessed_suppressed_cell_suppresses_the_whole_table() {
-        // Audit X-506d489897: a cell the solver left without a witness.
+        // Regression: a cell the solver left without a witness must fail closed.
         let vals = vec![[3, 0, 0, 0, 0, 0, 0, 3]];
         let mut masked: Vec<GridMask> = vec![[false; 8]];
         masked[0][0] = true;

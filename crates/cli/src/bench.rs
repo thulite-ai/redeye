@@ -303,6 +303,7 @@ pub(crate) fn run_bench(
     // 2. Optional model benchmark + cross-backend, cross-thread 0-ULP verification.
     let mut verify_rows: Vec<(String, [u32; 3], [u32; 3])> = Vec::new();
     let mut matrix: Vec<VerifyRow> = Vec::new();
+    let mut skipped: Vec<SkippedCell> = Vec::new();
     let mut all_zero_ulp = true;
     let mut model_timings: Vec<(&'static str, usize, f64)> = Vec::new();
     let mut kit_label = String::from("none");
@@ -338,6 +339,7 @@ pub(crate) fn run_bench(
             all_zero_ulp = report.all_exact;
             verify_rows = report.backend_rows;
             matrix = report.rows;
+            skipped = report.skipped;
             if !all_zero_ulp {
                 return Err(format!(
                     "0-ULP verification FAILED: differing binary32 bits detected ({})",
@@ -443,6 +445,24 @@ pub(crate) fn run_bench(
                                 ),
                                 ("exact".to_owned(), Value::Bool(row.exact)),
                                 ("ms".to_owned(), Value::Float(row.ms)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ));
+            fields.push((
+                "verify_skipped".to_owned(),
+                Value::Array(
+                    skipped
+                        .iter()
+                        .map(|cell| {
+                            Value::Object(vec![
+                                ("backend".to_owned(), Value::Str(cell.backend.to_owned())),
+                                (
+                                    "threads".to_owned(),
+                                    Value::Int(i64::try_from(cell.threads).unwrap_or(i64::MAX)),
+                                ),
+                                ("case".to_owned(), Value::Str(cell.case.to_owned())),
                             ])
                         })
                         .collect(),
@@ -556,11 +576,19 @@ pub(crate) fn run_bench(
         let counts: Vec<usize> = verify_thread_counts(threads);
         let _ = writeln!(
             out,
-            "  result: PASS (0-ULP bit-identical across {} backends x threads {:?}; {} cells)",
+            "  result: PASS (0-ULP bit-identical across {} backends x threads {:?}; {} cells run, {} not run)",
             verify_rows.len(),
             counts,
-            matrix.len()
+            matrix.len(),
+            skipped.len()
         );
+        for cell in &skipped {
+            let _ = writeln!(
+                out,
+                "  not run: {:<12} {:>2}T  {} (the scalar oracle runs it at 1 and the highest thread count only, for time)",
+                cell.backend, cell.threads, cell.case
+            );
+        }
         if verify_rows.len() < 2 {
             let _ = writeln!(
                 out,
@@ -605,6 +633,8 @@ pub(crate) struct VerifyReport {
     pub rows: Vec<VerifyRow>,
     /// The first mismatching cell, named.
     pub first_mismatch: Option<String>,
+    /// Every cell left out ([`scalar_cell_skipped`]).
+    pub skipped: Vec<SkippedCell>,
 }
 
 /// The thread counts `--verify` runs: 1, 2, 3, 4, 8 and the requested one.
@@ -696,7 +726,9 @@ fn verify_cases(window_tokens: u32) -> Vec<(&'static str, Option<&'static str>, 
 /// cell, bit for bit, to the case's reference (the fastest backend at one
 /// thread). The portable scalar oracle runs the overlapping-window case at
 /// one thread and at the highest count only, for time (it is tens of times
-/// slower than any SIMD backend); every other cell runs everywhere.
+/// slower than any SIMD backend; see [`scalar_cell_skipped`]); every other
+/// cell runs everywhere. Each skipped cell is listed in the report, so a
+/// pass never claims a cell it did not run.
 ///
 /// # Errors
 ///
@@ -712,6 +744,7 @@ pub(crate) fn verify_matrix(
     let mut rows = Vec::new();
     let mut backend_rows = Vec::new();
     let mut first_mismatch = None;
+    let mut skipped = Vec::new();
     // Fastest first, so the references come from it.
     for backend in backends.iter().rev() {
         let base = LoadedKit::load(dir, *backend)?;
@@ -724,7 +757,12 @@ pub(crate) fn verify_matrix(
             kit = kit.with_threads(threads);
             for (idx, (case, task, doc)) in cases.iter().enumerate() {
                 let scalar = matches!(backend, BestQ8::Scalar(_));
-                if scalar && *case == "overlapping-windows" && threads != 1 && threads != top {
+                if scalar_cell_skipped(scalar, case, threads, top) {
+                    skipped.push(SkippedCell {
+                        backend: backend.backend_name(),
+                        threads,
+                        case,
+                    });
                     continue;
                 }
                 let t0 = Instant::now();
@@ -779,7 +817,31 @@ pub(crate) fn verify_matrix(
         backend_rows,
         rows,
         first_mismatch,
+        skipped,
     })
+}
+
+/// The one case the scalar oracle does not run at every thread count.
+const SCALAR_SPARSE_CASE: &str = "overlapping-windows";
+
+/// Whether `--verify` leaves a cell out: only the scalar oracle's
+/// overlapping-window case, and only at a count other than one thread and
+/// the highest (`top`). The split by output ownership is the same code on
+/// every backend, and every SIMD backend runs that case at every count, so
+/// these cells are left out for time, never for a known difference.
+fn scalar_cell_skipped(scalar: bool, case: &str, threads: usize, top: usize) -> bool {
+    scalar && case == SCALAR_SPARSE_CASE && threads != 1 && threads != top
+}
+
+/// A `--verify` cell that did not run ([`scalar_cell_skipped`]).
+#[derive(Clone, Debug)]
+pub(crate) struct SkippedCell {
+    /// Backend name.
+    pub backend: &'static str,
+    /// Worker threads.
+    pub threads: usize,
+    /// Case label.
+    pub case: &'static str,
 }
 
 /// Configuration for `redeye bench shrink`.
@@ -1117,7 +1179,44 @@ fn format_compare_error(err: &CompareError) -> String {
     reason = "a test reports by panicking"
 )]
 mod tests {
-    use super::{BACKEND_SPELLINGS, bench_outbound_dlp, select_backend};
+    use super::{
+        BACKEND_SPELLINGS, SCALAR_SPARSE_CASE, bench_outbound_dlp, scalar_cell_skipped,
+        select_backend, verify_cases, verify_thread_counts,
+    };
+
+    #[test]
+    fn only_the_scalar_oracle_skips_overlapping_windows_between_one_and_the_top_count() {
+        let counts = verify_thread_counts(16);
+        let top = counts.last().copied().unwrap_or(1);
+        let cases: Vec<&str> = verify_cases(512).iter().map(|c| c.0).collect();
+        assert!(cases.contains(&SCALAR_SPARSE_CASE));
+        let mut skipped = Vec::new();
+        for &threads in &counts {
+            for case in &cases {
+                // Every SIMD backend runs every cell.
+                assert!(!scalar_cell_skipped(false, case, threads, top));
+                if scalar_cell_skipped(true, case, threads, top) {
+                    skipped.push((*case, threads));
+                }
+            }
+        }
+        assert_eq!(
+            skipped,
+            vec![
+                (SCALAR_SPARSE_CASE, 2),
+                (SCALAR_SPARSE_CASE, 3),
+                (SCALAR_SPARSE_CASE, 4),
+                (SCALAR_SPARSE_CASE, 8),
+            ]
+        );
+        // With one thread requested, the top count is 8 and it runs.
+        let counts = verify_thread_counts(1);
+        let top = counts.last().copied().unwrap_or(1);
+        assert_eq!(top, 8);
+        assert!(!scalar_cell_skipped(true, SCALAR_SPARSE_CASE, 1, top));
+        assert!(!scalar_cell_skipped(true, SCALAR_SPARSE_CASE, 8, top));
+        assert!(scalar_cell_skipped(true, SCALAR_SPARSE_CASE, 4, top));
+    }
 
     #[test]
     fn every_backend_spelling_in_help_is_understood() {

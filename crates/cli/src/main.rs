@@ -606,10 +606,13 @@ fn cmd_scan(args: &[String]) -> Exit {
                     );
                 }
                 Some(deep_dir) => {
+                    if let Some(why) = deep_escalation_refusal(daemon_mode) {
+                        return refuse_err(why);
+                    }
                     let t_load2 = Instant::now();
-                    let deep_kit = match LoadedKit::load(&deep_dir, backend) {
-                        Ok(k) => k.with_threads(threads),
-                        Err(e) => return refuse_err(&format!("cascade deep kit refused: {e}")),
+                    let deep_kit = match admit_deep_kit(&deep_dir, backend, threads) {
+                        Ok(k) => k,
+                        Err(e) => return refuse_err(&e),
                     };
                     load_dur = load_dur.saturating_add(t_load2.elapsed());
                     let t_infer2 = Instant::now();
@@ -1667,11 +1670,13 @@ fn cmd_hook_adapter(host: hook_adapters::InstallHost, args: &[String]) -> Exit {
         None => hook_adapters::from_codex(&raw, phase),
         Some(kind) => hook_adapters::from_cursor(&raw, kind),
     };
-    // A malformed event goes to the engine as it came, to fail closed and
-    // be audited there.
-    let engine_input = event
-        .as_ref()
-        .map_or_else(|_| raw.clone(), hook_adapters::HookEvent::engine_json);
+    // A malformed or refused event reaches the engine as a malformed one
+    // naming only its session, to fail closed and be audited there; never
+    // as it came, whose fields the engine would judge.
+    let engine_input = event.as_ref().map_or_else(
+        |_| hook_adapters::refused_event(&raw, host),
+        hook_adapters::HookEvent::engine_json,
+    );
     let engine_action = match phase {
         Phase::Pre => "pre-tool-use",
         Phase::Post => "post-tool-use",
@@ -2074,6 +2079,11 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         seq_start: hook_seq_start.saturating_add(2),
                     }),
                 };
+                // A second call under an id still pending is refused before
+                // it is judged: one PostToolUse must settle one call.
+                if flow.is_pending(tool_use_id) {
+                    return Err(hook::DUPLICATE_CALL_REASON.to_owned());
+                }
                 let mut session =
                     ProxySession::with_flow_state(&cfg, flow.trajectory.clone(), flow.sanitize)?;
                 session.set_audit_call_id(tool_use_id);
@@ -2082,17 +2092,21 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     // An asked call may still run once the person approves:
                     // its result delta is admitted and its effects reserved
                     // now (fail closed), awaiting a correlated PostToolUse
-                    // success. A denied call admits nothing. The state is
+                    // success. A host that cannot ask (Codex) denies it
+                    // instead, so nothing runs and nothing is reserved or
+                    // awaited. A denied call admits nothing. The state is
                     // persisted either way, so every session that ever ran a
                     // tool has a state file an unattributed taint
                     // (`lower_all_sessions`) can reach.
-                    session.admit_last_ask();
+                    if hook::host_can_ask() {
+                        session.admit_last_ask();
+                    }
                     let dispatched = session.take_dispatched_effects();
                     let (trajectory, sanitize) = session.flow_state();
                     flow.trajectory = trajectory;
                     flow.sanitize = sanitize;
                     if let Some(effects) = dispatched {
-                        flow.record_dispatch(tool_use_id, effects);
+                        flow.record_dispatch(tool_use_id, effects)?;
                     }
                     return Ok((reply, true));
                 }
@@ -2103,7 +2117,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 flow.trajectory = trajectory;
                 flow.sanitize = sanitize;
                 if let Some(effects) = dispatched {
-                    flow.record_dispatch(tool_use_id, effects);
+                    flow.record_dispatch(tool_use_id, effects)?;
                 }
                 Ok((None, true))
             });
@@ -2512,17 +2526,28 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     ..audit_v2::EventFacts::default()
                 }
             });
-            if let Err(e) = hook::append_hook_audit_facts(
-                &effective_audit,
+            // Every restriction the result earned is persisted first, under
+            // the session lock and in one write, before the audit record is
+            // attempted: a record that cannot be written (`--require-audit`)
+            // never leaves the session wider than its result made it, while
+            // the host still holds that result.
+            let (lock_res, audit_res) = hook::restrict_then_audit(
                 session_id,
-                &audit_entry,
-                require_audit,
-                facts,
-            ) {
+                &policy_ir,
+                strict,
+                hook::ResultRecord {
+                    instructions: flagged_inst,
+                    secrets: flagged_sec,
+                    audit_path: &effective_audit,
+                    entry: &audit_entry,
+                    require_audit,
+                    facts,
+                },
+            );
+            if let Err(e) = audit_res {
                 if require_audit {
-                    // The session is still narrowed below; the result is
-                    // reported blocked because its record is missing.
-                    lower_hook_trust(session_id, &policy_ir, strict);
+                    // The result's record is missing: it is reported
+                    // blocked (the session was restricted above).
                     let _ = writeln!(
                         hook::out(),
                         "{}",
@@ -2536,39 +2561,11 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     let _ = writeln!(io::stderr().lock(), "redeye: {e}");
                 }
             }
-            if flagged_inst || flagged_sec {
-                let lock_res =
-                    hook::PersistedFlow::with_locked(session_id, &policy_ir, strict, |flow| {
-                        if flagged_inst
-                            && let redeye_core::flow::LabelState::Known(facet) =
-                                &mut flow.trajectory.label
-                        {
-                            facet.trust = redeye_core::flow::Rank(0);
-                        }
-                        if flagged_sec {
-                            if let redeye_core::flow::LabelState::Known(facet) =
-                                &mut flow.trajectory.label
-                            {
-                                // Restrict-only: meet, never replace (a narrower
-                                // audience such as `nobody` must stay narrower).
-                                facet.audience =
-                                    facet.audience.meet(&redeye_core::flow::Audience::Bounded {
-                                        base: redeye_core::flow::Base::SelfOnly,
-                                        readers: Vec::new(),
-                                    });
-                            }
-                            flow.sanitize.secrets_flagged = true;
-                            flow.sanitize.confidentiality =
-                                redeye_core::label::Confidentiality::Secret;
-                        }
-                        Ok(((), true))
-                    });
-                if let Err(e) = lock_res
-                    && mode == ProxyMode::Enforce
-                {
-                    let _ = writeln!(hook::out(), "{}", hook::post_tool_block_response(&e));
-                    return Exit::Clean;
-                }
+            if let Err(e) = lock_res
+                && mode == ProxyMode::Enforce
+            {
+                let _ = writeln!(hook::out(), "{}", hook::post_tool_block_response(&e));
+                return Exit::Clean;
             }
             if (flagged_inst || flagged_sec) && mode == ProxyMode::Enforce {
                 // Claude Code honors hook JSON on stdout only on exit status 0.
@@ -2681,7 +2678,8 @@ fn cmd_bench_perf(args: &[String]) -> Exit {
                      \x20 --verify         Refuse unless every available backend and thread count (1, 2, 3, 4,\n\
                      \x20                  8 and --threads) agrees bit for bit (0-ULP) on all 11 head logits\n\
                      \x20                  and every X-Ray token logit, span and peak, over irregular lengths\n\
-                     \x20                  and overlapping windows\n\
+                     \x20                  and overlapping windows (the scalar oracle runs overlapping windows\n\
+                     \x20                  at 1 and the highest count only; the report lists each cell not run)\n\
                      \x20 --backend NAME   auto|scalar|avx2|avx512|avx512vnni|neon (default auto)\n\
                      \x20 --threads N      Encoder worker threads 1..=16 for the latency rows (default 1)\n\
                      \x20 --json           Machine-readable output"
@@ -3398,7 +3396,7 @@ const POLICY_USAGE: &str = concat!(
     "                  Run fixture cases (exit 1 if any fails)\n",
     "  prove --policy POLICY\n",
     "                  Bounded trajectory proof of the flow invariants, with a shrunk\n",
-    "                  counterexample per failure (exit 1 if any fails)\n",
+    "                  counterexample per failure (exit 1 on failure, exit 2 if inconclusive)\n",
     "  draft --audit FILE [--packs a,b] [--output FILE]\n",
     "                  Draft a policy from an audit log's observed tools; unknown tools\n",
     "                  are never authorized, only reported (exit 1 if any is unresolved)\n\n",
@@ -3548,10 +3546,11 @@ fn cmd_policy_more(action: &str, args: &[String]) -> Exit {
                 "{}",
                 policy_prove::format_proof(&label, &ir, &proof)
             );
-            if proof.passed() {
-                Exit::Clean
-            } else {
-                Exit::Flagged
+            match proof.verdict() {
+                policy_prove::Verdict::Proved => Exit::Clean,
+                policy_prove::Verdict::Failed => Exit::Flagged,
+                // Nothing is proved: unknown, never a pass.
+                policy_prove::Verdict::Inconclusive => Exit::Refused,
             }
         }
         _ => {
@@ -3808,13 +3807,88 @@ fn main() -> ExitCode {
     dispatch(std::env::args_os().skip(1)).into()
 }
 
+/// The encoder tier a cascade escalates to.
+const CASCADE_DEEP_TIER: redeye_model::tier::EncoderTier = redeye_model::tier::EncoderTier::E380M;
+
+/// Why a due cascade escalation cannot run under `daemon_mode`, if it
+/// cannot: under `--daemon require` nothing may run local inference, and
+/// a daemon serves one kit (the first tier's), so it cannot serve the deep
+/// tier: the escalation fails closed rather than load the deep kit here.
+fn deep_escalation_refusal(daemon_mode: DaemonMode) -> Option<&'static str> {
+    (daemon_mode == DaemonMode::Require).then_some(
+        "--cascade escalation is due but --daemon require cannot serve the 380M deep tier (a daemon serves one kit, and local inference is not allowed); fail closed",
+    )
+}
+
+/// Whether an admitted card's tier is the cascade's deep tier.
+///
+/// # Errors
+///
+/// Any other tier, named.
+fn check_deep_tier(tier: redeye_model::tier::EncoderTier) -> Result<(), String> {
+    if tier == CASCADE_DEEP_TIER {
+        Ok(())
+    } else {
+        Err(format!(
+            "cascade deep kit refused: its admitted model card is the {} tier, not the {} deep tier (fail closed)",
+            tier.name(),
+            CASCADE_DEEP_TIER.name()
+        ))
+    }
+}
+
+/// Admit the cascade's deep kit at `deep_dir` (card, pins and golden
+/// self-test, as any kit) and check, from its own admitted card, that it is
+/// the deep tier: a kit of another size at the deep kit's place never
+/// decides an escalated verdict.
+///
+/// # Errors
+///
+/// An admission refusal, or a card of another tier.
+fn admit_deep_kit(
+    deep_dir: &std::path::Path,
+    backend: BestQ8,
+    threads: usize,
+) -> Result<LoadedKit, String> {
+    let kit = LoadedKit::load(deep_dir, backend)
+        .map_err(|e| format!("cascade deep kit refused: {e}"))?
+        .with_threads(threads);
+    check_deep_tier(kit.tier)?;
+    Ok(kit)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_POLICY_TOML, Exit, dispatch, policy, run, utf8_args};
+    use super::{
+        CASCADE_DEEP_TIER, DEFAULT_POLICY_TOML, Exit, check_deep_tier, deep_escalation_refusal,
+        dispatch, policy, run, utf8_args,
+    };
+    use crate::daemon::DaemonMode;
     use std::ffi::OsString;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn only_the_deep_tier_decides_an_escalation_and_require_never_runs_it_locally() {
+        use redeye_model::tier::EncoderTier;
+        assert_eq!(check_deep_tier(CASCADE_DEEP_TIER), Ok(()));
+        for other in [EncoderTier::E140M, EncoderTier::E150M, EncoderTier::E308M] {
+            let refused = check_deep_tier(other);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|err| err.contains("not the") && err.contains(other.name())),
+                "{refused:?}"
+            );
+        }
+        assert!(
+            deep_escalation_refusal(DaemonMode::Require)
+                .is_some_and(|why| why.contains("fail closed"))
+        );
+        assert_eq!(deep_escalation_refusal(DaemonMode::Auto), None);
+        assert_eq!(deep_escalation_refusal(DaemonMode::Off), None);
     }
 
     #[test]
