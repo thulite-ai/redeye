@@ -2,7 +2,8 @@
 #
 # Reads narrow the audience to `self`. Every write (INSERT, UPDATE, DELETE,
 # CREATE TABLE) needs `reviewed` trust and always asks `confirm_change`;
-# the insight memo is a local write too.
+# the insight memo is a local write too. A local database file is not an
+# outbound sink.
 
 [[policy.tool]]
 name = "mcp/sqlite/read_query"

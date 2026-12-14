@@ -5,6 +5,7 @@
 # later public send is refused unless a sanitizer clears it. Workspace text
 # keeps trust (the result inspector reads it); a write needs `reviewed`
 # trust or a `confirm_change` approval; a move or delete always asks.
+# Every tool here stays on this machine: none is an outbound sink.
 
 [[policy.tool]]
 name = "mcp/filesystem/read_file"

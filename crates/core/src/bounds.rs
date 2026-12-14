@@ -54,6 +54,19 @@ pub const ARGUMENT_BYTES_MAX: usize = 2 * 1024;
 pub const ARGUMENT_VALUES_MAX: usize = 32;
 /// Evaluation: the attention approvals one decision is offered.
 pub const APPROVALS_MAX: usize = 16;
+/// Evaluation: how deep a structured argument (an object or an array) is
+/// read for its string leaves; the argument itself is at depth 1. Deeper,
+/// it is incompletely inspected, and an outbound sink refuses the call.
+pub const STRUCTURED_DEPTH_MAX: usize = 16;
+/// Evaluation: the nodes (objects, arrays, keys and scalars) of one
+/// structured argument read for its string leaves.
+pub const STRUCTURED_NODES_MAX: usize = 1_024;
+/// Evaluation: the string leaves (object keys and string values) of one
+/// structured argument.
+pub const STRUCTURED_LEAVES_MAX: usize = 512;
+/// Evaluation: the bytes of one structured argument's string leaves
+/// together.
+pub const STRUCTURED_BYTES_MAX: usize = 64 * 1024;
 /// Evaluation: one encoded approval subject, the occurrence an approval
 /// binds.
 pub const APPROVAL_SUBJECT_BYTES_MAX: usize = 4 * 1024;
@@ -82,6 +95,7 @@ pub const NORMALIZATION_TOLERANCE: u32 = 1_000;
 pub const CONTENT_PART_BYTES_MAX: usize = 57_344;
 
 const _: () = assert!(LIST_ENTRIES_MAX <= READERS_MAX);
+const _: () = assert!(STRUCTURED_LEAVES_MAX <= STRUCTURED_NODES_MAX);
 const _: () = assert!(NAME_BYTES_MAX <= POLICY_STRING_BYTES_MAX);
 const _: () = assert!(TOOL_ID_BYTES_MAX <= POLICY_STRING_BYTES_MAX);
 const _: () = assert!(PATTERN_BYTES_MAX <= POLICY_STRING_BYTES_MAX);

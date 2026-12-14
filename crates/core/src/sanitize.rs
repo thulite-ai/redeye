@@ -394,7 +394,7 @@ fn call_arguments(
     // count or a string.
     if call.arguments.iter().any(|argument| {
         !(checked_args.contains(&argument.name) || query_args.contains(&argument.name))
-            || matches!(argument.value, ArgValue::Other(_))
+            || matches!(argument.value, ArgValue::Other(_) | ArgValue::Structured(_))
     }) {
         return Err(SanitizeReason::UncheckedArgument);
     }
@@ -423,7 +423,9 @@ fn call_arguments(
                     add(item.len());
                 }
             }
-            ArgValue::Other(_) => return Err(SanitizeReason::UncheckedArgument),
+            ArgValue::Other(_) | ArgValue::Structured(_) => {
+                return Err(SanitizeReason::UncheckedArgument);
+            }
         }
     }
     if total > target.bytes_max() || query_total > OutboundTarget::SearchQuery.bytes_max() {
@@ -445,7 +447,9 @@ fn call_arguments(
                     outbound_dlp_v1(rules, item)?;
                 }
             }
-            ArgValue::Other(_) => return Err(SanitizeReason::UncheckedArgument),
+            ArgValue::Other(_) | ArgValue::Structured(_) => {
+                return Err(SanitizeReason::UncheckedArgument);
+            }
         }
     }
     Ok(())

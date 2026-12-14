@@ -1,6 +1,8 @@
 # slack starter pack v1 (registered as `slack`).
 #
-# Workspace directory reads lower trust; channel history and thread
+# Workspace directory reads lower trust and send their arguments to Slack
+# (external sinks, `sink = "external"`, read by the mandatory outbound
+# checks); channel history and thread
 # replies (private conversations) also narrow the audience to `self`, so
 # nothing read there is posted back out unreviewed. Posting, replying and
 # reacting are sends: `public` audience, `reviewed` trust, and a
@@ -9,26 +11,31 @@
 [[policy.tool]]
 name = "mcp/slack/slack_list_channels"
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/slack/slack_get_users"
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/slack/slack_get_user_profile"
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/slack/slack_get_channel_history"
 tags = ["outside", "own"]
+sink = "external"
 delta = { audience = ["self"], trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/slack/slack_get_thread_replies"
 tags = ["outside", "own"]
+sink = "external"
 delta = { audience = ["self"], trust = "suspicious" }
 
 [[policy.tool]]

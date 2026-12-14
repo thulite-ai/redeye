@@ -19,9 +19,12 @@
 //! [`Serial`] runs the whole output as one run on the calling thread, which
 //! is exactly what the encoder did before executors existed. A threaded
 //! executor lives outside this `no_std` crate (the `redeye` binary's
-//! `ScopedExecutor`, on `std::thread::scope`); every worker enters the
-//! backend's floating-point check ([`crate::quant_i8::Q8Kernels::enter`])
-//! before it computes anything.
+//! `ScopedExecutor`, on `std::thread::scope`). Every run an executor is
+//! handed through [`Spread`] enters the backend's floating-point check
+//! ([`crate::quant_i8::Q8Kernels::enter`]) first, on whichever thread runs
+//! it, before it computes anything: the check is made here, once for every
+//! partitioned loop (norms, `RoPE` tables and rotations, Q8 layers,
+//! attention, X-Ray), not left to each loop's work function.
 
 use crate::encoder::EncoderError;
 use crate::quant_i8::Q8Kernels;
@@ -131,7 +134,9 @@ impl<K: ?Sized> Lanes<K> for Inline {
     }
 }
 
-/// Runs through an [`Executor`], the backend shared by every worker.
+/// Runs through an [`Executor`], the backend shared by every worker; each
+/// run enters the backend's floating-point check first, so a worker whose
+/// environment is not the profile's refuses (`Kernel`) before it computes.
 #[derive(Debug)]
 pub(crate) struct Spread<'e, E: ?Sized>(pub(crate) &'e E);
 
@@ -150,7 +155,111 @@ impl<K: Q8Kernels + Sync + ?Sized, E: Executor + ?Sized> Lanes<K> for Spread<'_,
     where
         F: Fn(&K, usize, &mut [T]) -> Result<(), EncoderError> + Sync,
     {
-        self.0
-            .for_chunks(output, chunk_len, |first, run| work(k, first, run))
+        self.0.for_chunks(output, chunk_len, |first, run| {
+            k.enter()?;
+            work(k, first, run)
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "a test reports by panicking"
+)]
+mod tests {
+    use super::{Executor, Lanes, Spread};
+    use crate::encoder::EncoderError;
+    use crate::quant_i8::Q8Kernels;
+    use crate::refusal::{KernelFault, Refusal};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const REFUSED: EncoderError =
+        EncoderError::Kernel(Refusal::KernelUnavailable(KernelFault::Mxcsr {
+            found: 0x9fc0,
+        }));
+
+    /// A backend that counts its entries and refuses once told to.
+    #[derive(Debug, Default)]
+    struct Counting {
+        entered: AtomicUsize,
+        refuse: AtomicBool,
+    }
+
+    impl Q8Kernels for Counting {
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+
+        fn enter(&self) -> Result<(), EncoderError> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            if self.refuse.load(Ordering::SeqCst) {
+                Err(REFUSED)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn q8_dot_i32(&self, a: &[i8], b: &[i8]) -> Result<i32, EncoderError> {
+            crate::quant_i8::q8_dot_i32(a, b)
+        }
+    }
+
+    /// One run per chunk, as a worker pool would hand them out.
+    struct PerChunk;
+
+    impl Executor for PerChunk {
+        fn threads(&self) -> usize {
+            4
+        }
+
+        fn for_chunks<T: Send, F>(
+            &self,
+            output: &mut [T],
+            chunk_len: usize,
+            work: F,
+        ) -> Result<(), EncoderError>
+        where
+            F: Fn(usize, &mut [T]) -> Result<(), EncoderError> + Sync,
+        {
+            for (first, run) in output.chunks_mut(chunk_len).enumerate() {
+                work(first, run)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn every_run_enters_the_backend_check_before_its_work() {
+        let k = Counting::default();
+        let ran = AtomicUsize::new(0);
+        let mut out = [0_u32; 10];
+        // A work function that never enters itself (as a norm or a `RoPE`
+        // loop): the executor's lanes enter for it, once per run.
+        Spread(&PerChunk)
+            .run(&k, &mut out, 3, |_, first, run| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                for slot in run.iter_mut() {
+                    *slot = u32::try_from(first).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), 4);
+        assert_eq!(k.entered.load(Ordering::SeqCst), 4);
+        assert_eq!(out, [0, 0, 0, 1, 1, 1, 2, 2, 2, 3]);
+
+        // A worker whose environment is refused computes nothing.
+        k.refuse.store(true, Ordering::SeqCst);
+        let before = ran.load(Ordering::SeqCst);
+        let refused = Spread(&PerChunk).run(&k, &mut out, 3, |_, _, _| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(refused, Err(REFUSED));
+        assert_eq!(ran.load(Ordering::SeqCst), before, "no work ran");
     }
 }

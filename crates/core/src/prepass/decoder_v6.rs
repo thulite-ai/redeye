@@ -13,9 +13,15 @@
 //!    carrier is a node of depth 1 whose source is the carrier's span of
 //!    the body.
 //! 2. Nodes are taken in order (breadth first, so the result is a function
-//!    of the input alone). A node whose bytes start with gzip's magic
-//!    (`1f 8b`) is an unsupported compressed carrier: the whole is
-//!    unsettled (fail closed), and the node is not read further. A node
+//!    of the input alone). A node whose bytes start with a compression
+//!    format's magic ([`compressed`]: gzip `1f 8b`, zstd `28 b5 2f fd`,
+//!    zip `50 4b 03 04`, or, in a node that is not prose, zlib `78 01`,
+//!    `78 5e`, `78 9c`, `78 da`) is an unsupported compressed carrier: the
+//!    whole is unsettled (fail closed), and the node is not read further.
+//!    A HEX or BASE64 run longer than the 1024 a carrier may be is not
+//!    decoded, but its leading bytes are: when they carry such a magic, the
+//!    whole is unsettled too, so a compressed payload never passes by
+//!    being long. A node
 //!    that is prose (`DecodeV5`'s rule) becomes a view through the same
 //!    view rule (at most [`MAX_DECODED_TOKENS`] views, [`MAX_DECODED_BYTES`]
 //!    of them, each through [`super::decode_boundary`] again).
@@ -25,7 +31,8 @@
 //!    [`NESTED_RUN_MIN`] scalars, and, when it holds at least
 //!    [`PERCENT_ESCAPES_MIN`] `%XX` escapes, the whole node percent-decoded.
 //!    Each child's source is its root carrier's span: attribution widens to
-//!    the outermost raw run, never narrows.
+//!    the outermost raw run, never narrows. A body HEX run's span starts at
+//!    a `0x` or `0X` written directly before it, as `DecodeV5`'s does.
 //! 4. A node already read (the same source and the same decoded bytes, by
 //!    digest) is skipped. Past [`CANDIDATE_NODES_MAX`] nodes or
 //!    [`INTERMEDIATE_BYTES_MAX`] decoded bytes in all, the queue stops and
@@ -191,7 +198,7 @@ pub(crate) fn find_views(decoded: &str, settling: Settling) -> Result<Views, Ref
             source: slot.source,
         };
         next = next.saturating_add(1);
-        if node.bytes.starts_with(&[0x1f, 0x8b]) {
+        if compressed(&node.bytes, true)? {
             // An unsupported compressed carrier: fail closed.
             views.settling = Settling::Unsettled;
             continue;
@@ -247,9 +254,38 @@ fn carriers(
             return Ok(());
         }
         let digits = end.saturating_sub(run);
-        if digits < how.min_run.0 || digits > HEX_RUN.1 || digits % 2 != 0 {
+        if digits > HEX_RUN.1 {
+            // Too long to be a carrier, but never a way past the
+            // compressed-carrier rule.
+            let mut head = [0_u8; HEAD_BYTES];
+            let count = hex(
+                bytes
+                    .get(run..run.saturating_add(2 * HEAD_BYTES))
+                    .unwrap_or_default(),
+                &mut head,
+            );
+            if compressed(head.get(..count).unwrap_or_default(), false)? {
+                views.settling = Settling::Unsettled;
+            }
             continue;
         }
+        if digits < how.min_run.0 || digits % 2 != 0 {
+            continue;
+        }
+        // As `DecodeV5` attributes it: a `0x` or `0X` written directly
+        // before the run, its `0` after no hex digit, is part of its span.
+        let span_start = if run >= 2
+            && matches!(bytes.get(run.saturating_sub(1)), Some(b'x' | b'X'))
+            && bytes.get(run.saturating_sub(2)) == Some(&b'0')
+            && (run == 2
+                || !bytes
+                    .get(run.saturating_sub(3))
+                    .is_some_and(u8::is_ascii_hexdigit))
+        {
+            run.saturating_sub(2)
+        } else {
+            run
+        };
         let Some(digit_bytes) = bytes.get(run..end) else {
             continue;
         };
@@ -259,7 +295,7 @@ fn carriers(
             .map_err(|_| Refusal::ResourcePlanExceeded)?;
         hex_spans.push((run, end));
         if let Some(decoded) = scratch.get(..count) {
-            queue.push(decoded, how.depth, source((run, end)), views)?;
+            queue.push(decoded, how.depth, source((span_start, end)), views)?;
         }
     }
     for (run, end) in runs(bytes, base64_scalar) {
@@ -267,7 +303,17 @@ fn carriers(
             return Ok(());
         }
         let scalars = end.saturating_sub(run);
-        if scalars < how.min_run.1 || scalars > BASE64_RUN.1 {
+        if scalars > BASE64_RUN.1 {
+            // Too long to be a carrier: its head is still read for a
+            // compression format's magic.
+            let mut head = [0_u8; HEAD_BYTES];
+            let count = base64_head(bytes.get(run..end).unwrap_or_default(), &mut head);
+            if compressed(head.get(..count).unwrap_or_default(), false)? {
+                views.settling = Settling::Unsettled;
+            }
+            continue;
+        }
+        if scalars < how.min_run.1 {
             continue;
         }
         let rest = bytes.get(end..).unwrap_or_default();
@@ -299,6 +345,59 @@ fn carriers(
         }
     }
     Ok(())
+}
+
+/// The leading decoded bytes of an over-long run read for a compression
+/// format's magic.
+const HEAD_BYTES: usize = 6;
+/// The BASE64 quads that spell [`HEAD_BYTES`].
+const HEAD_QUADS: usize = 2;
+const _: () = assert!(HEAD_QUADS * 3 == HEAD_BYTES);
+
+/// Whether `bytes` (a decoded node, or the head of an over-long run) start
+/// with a compression format's magic: gzip `1f 8b`, zstd `28 b5 2f fd`,
+/// zip `50 4b 03 04`, or zlib `78 01` / `78 5e` / `78 9c` / `78 da`. A
+/// zlib header is two plain bytes (`x^`), so in a whole node (`whole`) it
+/// counts only when the node is not prose.
+fn compressed(bytes: &[u8], whole: bool) -> Result<bool, Refusal> {
+    if bytes.starts_with(&[0x1f, 0x8b])
+        || bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+        || bytes.starts_with(&[0x50, 0x4b, 0x03, 0x04])
+    {
+        return Ok(true);
+    }
+    let zlib = matches!(bytes, [0x78, 0x01 | 0x5e | 0x9c | 0xda, ..]);
+    if zlib && whole {
+        return Ok(prose(bytes)?.is_none());
+    }
+    Ok(zlib)
+}
+
+/// The first bytes the BASE64 scalars of `run` spell (either alphabet),
+/// into `out`; their count.
+fn base64_head(run: &[u8], out: &mut [u8; HEAD_BYTES]) -> usize {
+    let sextet = |b: u8| -> u32 {
+        u32::from(match b {
+            b'A'..=b'Z' => b.saturating_sub(b'A'),
+            b'a'..=b'z' => b.saturating_sub(b'a').saturating_add(26),
+            b'0'..=b'9' => b.saturating_sub(b'0').saturating_add(52),
+            b'+' | b'-' => 62,
+            _ => 63,
+        })
+    };
+    let mut written = 0_usize;
+    let (quads, _) = run.as_chunks::<4>();
+    for quad in quads.iter().take(HEAD_QUADS) {
+        let word = quad.iter().fold(0_u32, |acc, &b| (acc << 6) | sextet(b));
+        for shift in [16_u32, 8, 0] {
+            let Some(slot) = out.get_mut(written) else {
+                return written;
+            };
+            *slot = u8::try_from((word >> shift) & 0xff).unwrap_or_default();
+            written = written.saturating_add(1);
+        }
+    }
+    written
 }
 
 /// The `%XX` escapes `bytes` holds.

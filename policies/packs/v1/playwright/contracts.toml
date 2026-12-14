@@ -6,9 +6,13 @@
 # private read a navigation's URL must pass `OutboundDlpV1`. Typing and form
 # filling put text on a page an outside host reads: they need a `public`
 # audience (refused after a private read; the mandatory outbound check
-# reads the text in every session). Script execution, PDF saves and browser
-# installs are changes that always ask `confirm_change`; a file upload
-# sends local files out and always asks `confirm_send`.
+# reads the text in every session, nested form fields included). Key
+# presses and page scripts reach the page's host too: they are declared
+# external sinks (`sink = "external"`), so the same checks read them.
+# Script execution, PDF saves and browser installs are changes that always
+# ask `confirm_change`; a file upload sends local files out and always asks
+# `confirm_send`. Clicks, hovers, waits, tabs and screenshots name page
+# elements to the local browser server and are not sinks.
 
 [[policy.tool]]
 name = "mcp/playwright/browser_navigate"
@@ -65,6 +69,7 @@ delta = { trust = "suspicious" }
 [[policy.tool]]
 name = "mcp/playwright/browser_press_key"
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
@@ -86,6 +91,7 @@ delta = { trust = "suspicious" }
 [[policy.tool]]
 name = "mcp/playwright/browser_evaluate"
 tags = ["change"]
+sink = "external"
 requires.trust = "reviewed"
 requires.trust_remedy = "confirm_change"
 requires.attention = ["confirm_change"]

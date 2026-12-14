@@ -552,6 +552,7 @@ fn one_contract(requires: Requires, annotated: bool) -> PolicyIr {
             effects: Vec::new(),
             annotator: annotated.then_some(0),
             sanitizer: None,
+            external: false,
         }],
         wildcard: None,
     }
@@ -1683,9 +1684,10 @@ fn a_blocked_or_unjudged_call_is_refused_never_asked() {
         ("not a string", search("host/provider/web_search", &other)),
     ];
     for (label, call) in &cases {
-        // A credential is the mandatory outbound check's refusal, before
-        // the crossing is judged; the rest are the sanitizer's.
-        let want = if *label == "secret" {
+        // A credential, and an opaque argument the checks cannot read, are
+        // the mandatory outbound check's refusals, before the crossing is
+        // judged; the rest are the sanitizer's.
+        let want = if *label == "secret" || *label == "not a string" {
             Outcome::Deny(DenyReason::OutboundSecret)
         } else {
             DENY_AUDIENCE

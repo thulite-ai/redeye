@@ -6,7 +6,7 @@
 # needs `reviewed` trust and always asks `confirm_change`. Extension
 # installs, vacuum and other admin tools are deliberately unlisted: the
 # wildcard refuses them in `--mode enforce` until a reviewed contract names
-# them.
+# them. The database is the deployment's own store, not an outbound sink.
 
 [[policy.tool]]
 name = "mcp/postgres/query"

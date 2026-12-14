@@ -410,13 +410,17 @@ mod row {
             let mut out = vec![f32::NAN; 9];
             q8_linear_with(&k, &m, &x, None, &mut out).unwrap();
             assert_eq!(bits(&out), bits(&want_out), "{name}");
-            // `enter` is the held backend's: the scalar oracle never refuses,
-            // a SIMD backend refuses a changed MXCSR.
+            // Every chosen backend checks the host's FP environment on
+            // entry: a SIMD backend through its own `enter`, and the scalar
+            // oracle, once chosen as `BestQ8`, through the same host check
+            // (its bare `ScalarQ8::enter` stays the unchecked oracle).
             let refused = Err(EncoderError::Kernel(Refusal::KernelUnavailable(
                 KernelFault::Mxcsr { found: bad },
             )));
-            let want_enter = if name == "scalar-q8" { Ok(()) } else { refused };
-            assert_eq!(under(bad, || k.enter()), want_enter, "{name}");
+            assert_eq!(under(bad, || k.enter()), refused, "{name}");
+            if name == "scalar-q8" {
+                assert_eq!(under(bad, || ScalarQ8.enter()), Ok(()), "{name}");
+            }
         }
     }
 }

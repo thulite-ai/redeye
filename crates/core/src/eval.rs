@@ -69,7 +69,7 @@ use alloc::vec::Vec;
 
 use crate::bounds::{
     APPROVALS_MAX, ARGUMENT_BYTES_MAX, ARGUMENT_VALUES_MAX, CALL_ARGUMENTS_MAX, EFFECTS_MAX,
-    LIST_ENTRIES_MAX, READERS_MAX,
+    LIST_ENTRIES_MAX, READERS_MAX, STRUCTURED_BYTES_MAX, STRUCTURED_LEAVES_MAX,
 };
 use crate::hash::DigestBytes;
 use crate::label::{Confidentiality, ValueOrigin};
@@ -88,8 +88,51 @@ pub enum ArgValue<'a> {
     Str(&'a str),
     /// An array of strings.
     Strs(&'a [&'a str]),
-    /// Anything else, by the owner's commitment to its canonical bytes.
+    /// Anything else, by the owner's commitment to its canonical bytes,
+    /// with no text the mandatory outbound checks can read: on an outbound
+    /// sink it is an incomplete inspection and refuses the call
+    /// ([`OutboundFinding::IncompleteInspection`]). An owner holding the
+    /// value's text passes [`ArgValue::Structured`] instead.
     Other(DigestBytes),
+    /// A structured value (an object, an array that is not all strings, a
+    /// number, a boolean or `null`): its commitment, which the action
+    /// digest reads exactly as it reads [`ArgValue::Other`], and the string
+    /// leaves the mandatory outbound checks read.
+    Structured(Structured<'a>),
+}
+
+/// A structured argument as its owner read it, within
+/// [`crate::bounds::STRUCTURED_DEPTH_MAX`],
+/// [`crate::bounds::STRUCTURED_NODES_MAX`], [`STRUCTURED_LEAVES_MAX`] and
+/// [`STRUCTURED_BYTES_MAX`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Structured<'a> {
+    /// The owner's commitment to the value's canonical bytes (its
+    /// structural identity): the action digest reads this alone.
+    pub commitment: DigestBytes,
+    /// Every string leaf the owner read, in document order: each object
+    /// key and each string value, at any depth.
+    pub leaves: &'a [&'a str],
+    /// Whether the owner read the whole value within the bounds. `false`
+    /// (a bound stopped the walk) is an incomplete inspection: an outbound
+    /// sink refuses the call rather than judge part of it.
+    pub complete: bool,
+}
+
+impl Structured<'_> {
+    /// Whether every leaf was read and the leaves are within
+    /// [`STRUCTURED_LEAVES_MAX`] and [`STRUCTURED_BYTES_MAX`]: only then
+    /// do the outbound checks judge the value by its leaves.
+    #[must_use]
+    pub fn inspected(&self) -> bool {
+        self.complete
+            && self.leaves.len() <= STRUCTURED_LEAVES_MAX
+            && self
+                .leaves
+                .iter()
+                .try_fold(0_usize, |total, leaf| total.checked_add(leaf.len()))
+                .is_some_and(|total| total <= STRUCTURED_BYTES_MAX)
+    }
 }
 
 /// One top-level argument.
@@ -153,7 +196,8 @@ impl Call<'_> {
                         out.bytes(item.as_bytes());
                     }
                 }
-                ArgValue::Other(commitment) => {
+                ArgValue::Other(commitment)
+                | ArgValue::Structured(Structured { commitment, .. }) => {
                     out.u8(3).digest(&commitment);
                 }
             }
@@ -449,22 +493,25 @@ impl Default for OutboundReport {
 }
 
 /// How `contract` transmits, as the mandatory outbound checks read it: an
-/// external sink names `public` in `requires.audience`, emits `sends` or
-/// carries a sanitizer; a shell emits `runs`. An external sink that also
-/// runs is external (the stricter reading for its arguments), and its
-/// command is still classified.
+/// external sink is declared one (`sink = "external"`,
+/// [`Contract::external`]), names `public` in `requires.audience`, emits
+/// `sends` or carries a sanitizer; a shell emits `runs`. An external sink
+/// that also runs is external (the stricter reading for its arguments),
+/// and its command is still classified.
 #[must_use]
 pub fn sink_of(contract: &Contract) -> SinkKind {
     sink_kind(
+        contract.external,
         &contract.requires,
         &contract.effects,
         contract.sanitizer.is_some(),
     )
 }
 
-fn sink_kind(requires: &Requires, effects: &[Name], sanitizer: bool) -> SinkKind {
+fn sink_kind(external: bool, requires: &Requires, effects: &[Name], sanitizer: bool) -> SinkKind {
     let names = |name: &str| effects.iter().any(|effect| effect.as_str() == name);
-    if sanitizer || names("sends") || requires.audience.contains(&AudienceEntry::Public) {
+    if external || sanitizer || names("sends") || requires.audience.contains(&AudienceEntry::Public)
+    {
         SinkKind::External
     } else if names("runs") {
         SinkKind::Shell
@@ -473,11 +520,29 @@ fn sink_kind(requires: &Requires, effects: &[Name], sanitizer: bool) -> SinkKind
     }
 }
 
-/// The mandatory outbound checks on `call` for a contract of `sink`: every
-/// string argument of an external sink is read for a credential, a key or
-/// a remote image; every string of a shell call is classified, and a
-/// network-capable one is refused when it carries a credential or the
-/// session flagged one.
+/// A credential [`credential_in`] found, as an outbound finding.
+fn credential_finding(text: &str) -> Option<OutboundFinding> {
+    credential_in(text).map(|found| match found {
+        crate::sanitize::SanitizeReason::PrivateKeyHeader => OutboundFinding::PrivateKeyHeader,
+        _ => OutboundFinding::SecretPrefix,
+    })
+}
+
+/// The mandatory outbound checks on `call` for a contract of `sink`.
+///
+/// Every string the call carries is read: each string argument, each item
+/// of a string array, and each string leaf (key or value, at any depth) of
+/// a structured argument ([`Structured`]). A structured argument its owner
+/// could not read whole, or an opaque [`ArgValue::Other`], is an
+/// incomplete inspection, which refuses the call on any sink.
+///
+/// * An external sink refuses a call any of whose strings carries a
+///   credential, a key or a remote image.
+/// * A shell call is judged as a whole: the network-capable tools of every
+///   string are joined, and so are the credentials, so a tool named in one
+///   argument and a secret in another (an environment entry, a second
+///   argument) refuse it together, as does a network-capable call in a
+///   session that flagged a secret.
 fn outbound_checks(
     sink: SinkKind,
     effects: &[Name],
@@ -489,49 +554,66 @@ fn outbound_checks(
         ..OutboundReport::default()
     };
     let runs = effects.iter().any(|effect| effect.as_str() == "runs");
+    if sink == SinkKind::None && !runs {
+        return report;
+    }
+    let classify = runs || sink == SinkKind::Shell;
+    let mut network = NetworkTools::default();
+    let mut external: Option<OutboundFinding> = None;
+    let mut credential: Option<OutboundFinding> = None;
+    let mut incomplete = false;
     let mut each = |text: &str| {
-        if report.finding.is_some() {
-            return;
-        }
-        let mut network = NetworkTools::default();
-        if runs || sink == SinkKind::Shell {
-            network = network_tools(text);
-            report.network = report.network.union(network);
+        if classify {
+            network = network.union(network_tools(text));
         }
         match sink {
             SinkKind::None => {}
-            SinkKind::External => report.finding = outbound_finding(text),
+            SinkKind::External => {
+                if external.is_none() {
+                    external = outbound_finding(text);
+                }
+            }
             SinkKind::Shell => {
-                if !network.is_empty() {
-                    if let Some(found) = credential_in(text) {
-                        report.finding = Some(match found {
-                            crate::sanitize::SanitizeReason::PrivateKeyHeader => {
-                                OutboundFinding::PrivateKeyHeader
-                            }
-                            _ => OutboundFinding::SecretPrefix,
-                        });
-                    } else if secrets_flagged {
-                        report.finding = Some(OutboundFinding::TaintedNetworkShell);
-                    }
+                if credential.is_none() {
+                    credential = credential_finding(text);
                 }
             }
         }
     };
-    if sink == SinkKind::None && !runs {
-        return report;
-    }
     for argument in call.arguments {
         match argument.value {
             ArgValue::Str(text) => each(text),
             ArgValue::Strs(items) => items.iter().for_each(|item| each(item)),
-            ArgValue::Other(_) => {}
+            ArgValue::Structured(value) if value.inspected() => {
+                value.leaves.iter().for_each(|leaf| each(leaf));
+            }
+            ArgValue::Structured(_) | ArgValue::Other(_) => incomplete = true,
         }
     }
+    report.network = network;
+    report.finding = match sink {
+        SinkKind::None => None,
+        SinkKind::External => {
+            external.or(incomplete.then_some(OutboundFinding::IncompleteInspection))
+        }
+        SinkKind::Shell => {
+            if !network.is_empty() && credential.is_some() {
+                credential
+            } else if incomplete {
+                Some(OutboundFinding::IncompleteInspection)
+            } else if !network.is_empty() && secrets_flagged {
+                Some(OutboundFinding::TaintedNetworkShell)
+            } else {
+                None
+            }
+        }
+    };
     report
 }
 
 fn outbound_for(effective: &Effective, call: &Call<'_>, evidence: &Evidence<'_>) -> OutboundReport {
     let sink = sink_kind(
+        effective.external,
         &effective.requires,
         &effective.effects,
         effective.sanitizer.is_some(),
@@ -587,7 +669,7 @@ fn matches(contract: &Contract, call: &Call<'_>) -> Match {
                         .iter()
                         .all(|item| selector.pattern.matches(item.as_bytes()))
             }
-            ArgValue::Other(_) => return Match::Schema,
+            ArgValue::Other(_) | ArgValue::Structured(_) => return Match::Schema,
         };
         if !hit {
             return Match::No;
@@ -710,6 +792,9 @@ struct Effective {
     /// The `appa-v2` sanitizer: only a static contract's, only under
     /// [`PROFILE_APPA_V2`].
     sanitizer: Option<SanitizerClause>,
+    /// The contract is a declared external sink ([`Contract::external`]):
+    /// restrict-only, so it is read on every contract that carries it.
+    external: bool,
 }
 
 fn annotated(
@@ -954,6 +1039,7 @@ fn effective_for(ir: &PolicyIr, selected: Selected) -> Option<(Effective, Option
                     requires,
                     effects: contract.effects.clone(),
                     sanitizer: contract.sanitizer.clone().filter(|_| v2),
+                    external: contract.external,
                 },
                 contract.annotator,
             ))
@@ -965,6 +1051,7 @@ fn effective_for(ir: &PolicyIr, selected: Selected) -> Option<(Effective, Option
                 requires: Requires::default(),
                 effects: Vec::new(),
                 sanitizer: None,
+                external: false,
             },
             ir.wildcard,
         )),

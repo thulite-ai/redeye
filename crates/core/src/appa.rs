@@ -79,6 +79,14 @@
 //!   (`rules-with-annotator`), and on a contract whose
 //!   `requires.audience.contains` does not name its `to_audience`
 //!   (`missing-field`, there).
+//! * `sink = "external"`: the contract is declared an external sink: its
+//!   arguments reach a host outside the session, so the mandatory outbound
+//!   checks ([`crate::outbound`]) read every string it carries, in every
+//!   session, whatever else it requires. It only adds checks, so it may
+//!   stand on any contract, an annotated one included. Any other value is
+//!   `unsupported-extension`; a value that is not a string, `wrong-type`.
+//!   A contract without it is classified as before (a `public` audience
+//!   requirement, a `sends` effect or a sanitizer makes it external).
 //!
 //! `policy.sanitizer`, the external sanitizer tables, stays refused in both
 //! profiles (`unsupported-extension`).
@@ -893,6 +901,7 @@ fn read_tool(cx: &mut Cx, table: &Table, path: &str, wildcard: &mut Wildcard) ->
         effects: Vec::new(),
         annotator: None,
         sanitizer: None,
+        external: false,
     };
     let annotated = table.get("annotator").is_some();
     for (key, value) in &table.entries {
@@ -926,6 +935,11 @@ fn read_tool(cx: &mut Cx, table: &Table, path: &str, wildcard: &mut Wildcard) ->
             "requires" => contract.requires = cx.requires(value, &here),
             "effects" => contract.effects = cx.names(value, &here).unwrap_or_default(),
             "sanitizer" if cx.v2 => contract.sanitizer = cx.sanitizer(value, &here),
+            "sink" if cx.v2 => match cx.string(value, &here) {
+                Some("external") => contract.external = true,
+                Some(_) => cx.refuse(RefusalKind::UnsupportedExtension, &here),
+                None => {}
+            },
             _ => cx.refuse(RefusalKind::UnknownField, &here),
         }
     }

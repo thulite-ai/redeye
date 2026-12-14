@@ -7,8 +7,9 @@
 # credential parameter, a local path or a private host refuses), every
 # argument must be one the clause names (`max_length`, `start_index` and
 # `raw` are not: a crossing that carries them is refused), and a suspicious
-# session asks `confirm_send`. The mandatory outbound check reads the URL
-# in every session.
+# session asks `confirm_send`. The fetch is an external sink by its
+# `public` audience, so the mandatory outbound check reads the URL in every
+# session.
 
 [[policy.tool]]
 name = "mcp/fetch/fetch"

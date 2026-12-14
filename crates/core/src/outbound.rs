@@ -7,9 +7,11 @@
 //! label and run on every call [`crate::eval::evaluate`] classifies as a
 //! sink ([`SinkKind`]):
 //!
-//! * **External** (a contract whose `requires.audience` names `public`,
-//!   that emits `sends`, or that carries a sanitizer): every string
-//!   argument is read for a private key's armour or a credential
+//! * **External** (a contract declared one with `sink = "external"`, or
+//!   whose `requires.audience` names `public`, that emits `sends`, or that
+//!   carries a sanitizer): every string the call carries (each string
+//!   argument and each string leaf of a structured one, at any depth) is
+//!   read for a private key's armour or a credential
 //!   ([`crate::sanitize::credential_in`]) and for a remote image a
 //!   renderer would fetch on its own ([`remote_image_in`]: a Markdown
 //!   `![..](https://..)`, a reference definition `[ref]: https://..` beside
@@ -22,7 +24,12 @@
 //!   `/dev/tcp/`), each reported by a stable tag. A network-capable command
 //!   that carries a credential, or that runs in a session whose secrets
 //!   head flagged one, is refused the same way: a hard veto no approval
-//!   lifts.
+//!   lifts. The call is judged as a whole, so a tool named in one argument
+//!   and a credential in another refuse it together.
+//! * On either sink, a structured argument its owner could not read whole
+//!   within the structured-inspection bounds, or an opaque one, refuses
+//!   the call ([`OutboundFinding::IncompleteInspection`]): what was not
+//!   read is never judged clean.
 //!
 //! Every scan is pure, allocation-free and bounded: each byte is read a
 //! fixed number of times (a Markdown image's alt text and an HTML tag are
@@ -48,15 +55,19 @@ pub enum OutboundFinding {
     RemoteImage = 3,
     /// A network-capable shell command in a session that flagged a secret.
     TaintedNetworkShell = 4,
+    /// An argument the checks could not read whole: a structured value past
+    /// the structured-inspection bounds, or an opaque one.
+    IncompleteInspection = 5,
 }
 
 impl OutboundFinding {
     /// Every finding, by byte.
-    pub const ALL: [OutboundFinding; 4] = [
+    pub const ALL: [OutboundFinding; 5] = [
         OutboundFinding::PrivateKeyHeader,
         OutboundFinding::SecretPrefix,
         OutboundFinding::RemoteImage,
         OutboundFinding::TaintedNetworkShell,
+        OutboundFinding::IncompleteInspection,
     ];
 
     /// A short stable name.
@@ -67,6 +78,7 @@ impl OutboundFinding {
             OutboundFinding::SecretPrefix => "outbound-secret-prefix",
             OutboundFinding::RemoteImage => "outbound-remote-image",
             OutboundFinding::TaintedNetworkShell => "outbound-tainted-network-shell",
+            OutboundFinding::IncompleteInspection => "outbound-incomplete-inspection",
         }
     }
 
@@ -102,11 +114,13 @@ pub fn outbound_finding(text: &str) -> Option<OutboundFinding> {
 }
 
 /// Whether `text` holds a remote image that a Markdown or HTML renderer
-/// fetches by itself: `![alt](URL)`, a reference definition `[ref]: URL`
-/// in a text that also writes `![`, or `<img ... src=URL>` /
-/// `srcset=URL`, where URL is `http://`, `https://` or protocol-relative
-/// `//`, in any case, after optional spaces, `<` or a quote. Nothing is
-/// fetched; nothing is allocated.
+/// fetches by itself: `![alt](URL)` (the alt text may nest balanced
+/// brackets, escape one with a backslash and run over single line breaks),
+/// a reference definition `[ref]: URL` in a text that also writes `![`,
+/// or `<img ...>` / `<source ...>` with `src=URL` or a `srcset` any of
+/// whose comma-separated candidates is one, where URL is `http://`,
+/// `https://` or protocol-relative `//`, in any case, after optional
+/// spaces, `<` or a quote. Nothing is fetched; nothing is allocated.
 #[must_use]
 pub fn remote_image_in(text: &str) -> bool {
     let bytes = text.as_bytes();
@@ -123,55 +137,74 @@ pub fn remote_image_in(text: &str) -> bool {
         {
             return true;
         }
-        if at(bytes, index) == Some(b'<')
-            && starts_with_ci(bytes, index.saturating_add(1), b"img")
-            && at(bytes, index.saturating_add(4))
-                .is_some_and(|b| b.is_ascii_whitespace() || b == b'/')
-            && html_image(bytes, index.saturating_add(4))
-        {
-            return true;
+        if at(bytes, index) == Some(b'<') {
+            for tag in [b"img".as_slice(), b"source".as_slice()] {
+                let after = index.saturating_add(1).saturating_add(tag.len());
+                if starts_with_ci(bytes, index.saturating_add(1), tag)
+                    && at(bytes, after).is_some_and(|b| b.is_ascii_whitespace() || b == b'/')
+                    && html_image(bytes, after)
+                {
+                    return true;
+                }
+            }
         }
         index = index.saturating_add(1);
     }
     false
 }
 
-/// After `![`: alt text to `]` within the window, then `(`, spaces, an
-/// optional `<`, and a remote URL.
+/// After `![`: alt text to its closing `]` within the window, then `(`,
+/// spaces and at most one line ending, an optional `<`, and a remote URL.
+/// As `CommonMark` reads link text, brackets nest when balanced, a
+/// backslash escapes the byte after it (`\]` closes nothing), and a single
+/// line ending stays inside the text; a blank line ends it.
 fn markdown_image(bytes: &[u8], from: usize) -> bool {
     let limit = from.saturating_add(SCAN_WINDOW).min(bytes.len());
     let mut index = from;
+    let mut depth = 0_usize;
     while index < limit {
         match at(bytes, index) {
+            Some(b'\\') => index = index.saturating_add(2),
+            Some(b'[') => {
+                depth = depth.saturating_add(1);
+                index = index.saturating_add(1);
+            }
+            Some(b']') if depth > 0 => {
+                depth = depth.saturating_sub(1);
+                index = index.saturating_add(1);
+            }
             Some(b']') => {
                 if at(bytes, index.saturating_add(1)) != Some(b'(') {
                     return false;
                 }
-                let mut url = skip_spaces(bytes, index.saturating_add(2));
+                let mut url = skip_blank(bytes, index.saturating_add(2));
                 if at(bytes, url) == Some(b'<') {
                     url = url.saturating_add(1);
                 }
                 return remote_url(bytes, url);
             }
-            Some(b'\n') | None => return false,
+            Some(b'\n') if blank_line_after(bytes, index) => return false,
+            None => return false,
             Some(_) => index = index.saturating_add(1),
         }
     }
     false
 }
 
-/// After a line's `[`: a label to `]:` on the same line, spaces, an
-/// optional `<`, and a remote URL.
+/// After a line's `[`: a label to `]:` (a backslash escapes the byte after
+/// it; an unescaped `[` or a line ending ends it), spaces and at most one
+/// line ending, an optional `<`, and a remote URL.
 fn reference_definition(bytes: &[u8], from: usize) -> bool {
     let limit = from.saturating_add(SCAN_WINDOW).min(bytes.len());
     let mut index = from;
     while index < limit {
         match at(bytes, index) {
+            Some(b'\\') => index = index.saturating_add(2),
             Some(b']') => {
                 if index == from || at(bytes, index.saturating_add(1)) != Some(b':') {
                     return false;
                 }
-                let mut url = skip_spaces(bytes, index.saturating_add(2));
+                let mut url = skip_blank(bytes, index.saturating_add(2));
                 if at(bytes, url) == Some(b'<') {
                     url = url.saturating_add(1);
                 }
@@ -184,8 +217,33 @@ fn reference_definition(bytes: &[u8], from: usize) -> bool {
     false
 }
 
-/// After `<img`: every `src` or `srcset` attribute to the tag's `>` within
-/// the window, `=`, spaces, an optional quote, and a remote URL.
+/// A line ending at `index` is followed by a line holding only spaces or
+/// tabs (a blank line: `CommonMark`'s paragraph break).
+fn blank_line_after(bytes: &[u8], index: usize) -> bool {
+    let next = skip_spaces(bytes, index.saturating_add(1));
+    match at(bytes, next) {
+        Some(b'\n') | None => true,
+        Some(b'\r') => at(bytes, next.saturating_add(1)) == Some(b'\n'),
+        Some(_) => false,
+    }
+}
+
+/// Spaces and tabs, at most one line ending (`\n` or `\r\n`), then spaces
+/// and tabs again: the gap `CommonMark` allows before a link destination.
+fn skip_blank(bytes: &[u8], index: usize) -> usize {
+    let mut next = skip_spaces(bytes, index);
+    if at(bytes, next) == Some(b'\r') && at(bytes, next.saturating_add(1)) == Some(b'\n') {
+        next = next.saturating_add(1);
+    }
+    if at(bytes, next) == Some(b'\n') {
+        next = skip_spaces(bytes, next.saturating_add(1));
+    }
+    next
+}
+
+/// After `<img` or `<source`: every `src` or `srcset` attribute to the
+/// tag's `>` within the window, `=`, spaces, an optional quote, and a
+/// remote URL; for `srcset`, any of its comma-separated candidates.
 fn html_image(bytes: &[u8], from: usize) -> bool {
     let limit = from.saturating_add(SCAN_WINDOW).min(bytes.len());
     let mut index = from;
@@ -197,21 +255,58 @@ fn html_image(bytes: &[u8], from: usize) -> bool {
                     .is_none_or(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\'');
                 if word_start && starts_with_ci(bytes, index, b"src") {
                     let mut after = index.saturating_add(3);
-                    if starts_with_ci(bytes, after, b"set") {
+                    let set = starts_with_ci(bytes, after, b"set");
+                    if set {
                         after = after.saturating_add(3);
                     }
                     let mut value = skip_spaces(bytes, after);
                     if at(bytes, value) == Some(b'=') {
                         value = skip_spaces(bytes, value.saturating_add(1));
-                        if matches!(at(bytes, value), Some(b'"' | b'\'')) {
-                            value = skip_spaces(bytes, value.saturating_add(1));
-                        }
-                        if remote_url(bytes, value) {
+                        let quote = match at(bytes, value) {
+                            Some(q @ (b'"' | b'\'')) => {
+                                value = skip_spaces(bytes, value.saturating_add(1));
+                                Some(q)
+                            }
+                            _ => None,
+                        };
+                        if remote_url(bytes, value)
+                            || (set && srcset_candidate(bytes, value, quote, limit))
+                        {
                             return true;
                         }
                     }
                 }
                 index = index.saturating_add(1);
+            }
+        }
+    }
+    false
+}
+
+/// A `srcset` value from `from` (its first candidate already read) to its
+/// closing `quote` (or, unquoted, to whitespace or `>`), within `limit`:
+/// whether a candidate after a comma, past any whitespace, is a remote
+/// URL.
+fn srcset_candidate(bytes: &[u8], from: usize, quote: Option<u8>, limit: usize) -> bool {
+    let mut index = from;
+    while index < limit {
+        let Some(b) = at(bytes, index) else {
+            return false;
+        };
+        let ends = match quote {
+            Some(q) => b == q,
+            None => b.is_ascii_whitespace() || b == b'>',
+        };
+        if ends {
+            return false;
+        }
+        index = index.saturating_add(1);
+        if b == b',' {
+            while at(bytes, index).is_some_and(|c| c.is_ascii_whitespace() || c == b',') {
+                index = index.saturating_add(1);
+            }
+            if remote_url(bytes, index) {
+                return true;
             }
         }
     }
@@ -483,6 +578,21 @@ mod tests {
             "<img src=\"https://e.example/a.png?x=1\">",
             "<IMG alt='a' SRC='http://e.example/a'>",
             "<img\nsrcset=https://e.example/a.png 2x>",
+            // Balanced and escaped brackets stay inside the alt text.
+            "![a [b] \\] c](https://evil.example/x.png)",
+            "![[nested [twice]]](https://evil.example/x.png)",
+            // A single line break stays inside it; the gap before the
+            // destination may hold one too.
+            "![multi\nline alt](https://evil.example/x.png)",
+            "![alt](\n  https://evil.example/x.png)",
+            "see ![a][r]\n[r]:\n  https://evil.example/x",
+            "see ![a][r]\n[r\\]x]: https://evil.example/x",
+            // Every srcset candidate, quoted or not, and <source>.
+            "<img srcset=\"safe.png 1x, https://evil.example/leak.png 2x\">",
+            "<img src=\"/a.png\" srcset='a.png 1x,b.png 2x ,  //evil.example/c.png 3x'>",
+            "<img srcset=a.png,https://evil.example/leak.png>",
+            "<picture><source srcset=\"/s.webp 1x, https://evil.example/l.webp 2x\"></picture>",
+            "<SOURCE src=https://evil.example/v.mp4>",
         ] {
             assert!(remote_image_in(text), "{text}");
             assert_eq!(outbound_finding(text), Some(OutboundFinding::RemoteImage));
@@ -498,6 +608,14 @@ mod tests {
             "[1]: https://docs.example/ref without any image",
             "<imgur link> and <img src=\"/local.png\">",
             "an image ! [x](https://e.example)",
+            // A blank line ends the alt text; an unbalanced bracket keeps
+            // it open; a link inside the alt text is no image.
+            "![alt\n\n](https://e.example/x.png)",
+            "![a [b](https://e.example/x.png)",
+            // Local srcset candidates, and a URL that is no candidate's.
+            "<img srcset=\"a.png 1x, b.png 2x\">",
+            "<img srcset=\"a.png 1x\" alt=\"x, https://e.example\">",
+            "<sources src=https://e.example>",
             "",
         ] {
             assert!(!remote_image_in(text), "{text}");

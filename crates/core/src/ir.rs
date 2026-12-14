@@ -16,7 +16,10 @@
 //! [`SanitizerClause`], each a flag byte and the value. A sanitizer clause
 //! with `query_arguments` is written with flag byte 2 and that list after
 //! every other field; one without is written with flag byte 1, exactly the
-//! bytes (and digest) it always had. A version byte read
+//! bytes (and digest) it always had. A contract declared an external sink
+//! ([`Contract::external`]) sets [`SINK_EXTERNAL_FLAG`] in that same byte;
+//! one that is not writes the byte as it always did, so its bytes and
+//! digest are unchanged. A version byte read
 //! with the other profile is refused, and a version 2 object is read only if
 //! it writes back to the same bytes, so each v2 policy has one spelling and
 //! one digest.
@@ -54,6 +57,10 @@ pub const PROFILE_APPA_V2: u16 = 2;
 /// The `FlowPolicyIR` encoding's version for [`PROFILE_APPA_V2`], and only
 /// for it: [`IR_VERSION`] stays [`PROFILE_APPA_STATIC_V1`]'s one spelling.
 pub const IR_VERSION_V2: u8 = 2;
+/// The bit of a version 2 contract's sanitizer flag byte that declares the
+/// contract an external sink ([`Contract::external`]). The low bits keep
+/// the sanitizer's own flag (0, 1 or 2).
+pub const SINK_EXTERNAL_FLAG: u8 = 0x04;
 
 /// One token of a selector pattern.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -432,6 +439,12 @@ pub struct Contract {
     /// in every `appa-static-v1` contract and on every annotated one: a
     /// model's answer never has or grants a sanitizer.
     pub sanitizer: Option<SanitizerClause>,
+    /// [`PROFILE_APPA_V2`] only: the contract is declared an external sink
+    /// (`sink = "external"`): its arguments reach a host outside the
+    /// session, so the mandatory outbound checks read every string it
+    /// carries whatever else it requires ([`crate::outbound`]). It only
+    /// adds checks, never relaxes one, so it may stand beside any rule.
+    pub external: bool,
 }
 
 impl Contract {
@@ -455,7 +468,7 @@ impl Contract {
     /// Whether this contract carries anything only [`PROFILE_APPA_V2`] has.
     #[must_use]
     pub fn has_v2_rules(&self) -> bool {
-        self.requires.trust_remedy.is_some() || self.sanitizer.is_some()
+        self.requires.trust_remedy.is_some() || self.sanitizer.is_some() || self.external
     }
 
     /// The `appa-v2` rules on one contract: a `trust_remedy` stands beside
@@ -648,7 +661,8 @@ const fn target_from_byte(byte: u8) -> Option<OutboundTarget> {
 /// byte, then its kind, target, arguments, `from_audience`, `to_audience`
 /// as a one-entry list, and `max_calls_per_turn` as u16le). The sanitizer
 /// flag byte is 1 without `query_arguments` and 2 with them, which then
-/// follow as one more name list.
+/// follow as one more name list; [`SINK_EXTERNAL_FLAG`] is set in it for a
+/// declared external sink.
 fn encode_v2_rules(contract: &Contract, out: &mut Out) {
     match &contract.requires.trust_remedy {
         Some(mark) => {
@@ -659,10 +673,15 @@ fn encode_v2_rules(contract: &Contract, out: &mut Out) {
             out.u8(0);
         }
     }
+    let sink = if contract.external {
+        SINK_EXTERNAL_FLAG
+    } else {
+        0
+    };
     match &contract.sanitizer {
         Some(clause) => {
             let with_query = !clause.query_arguments.is_empty();
-            out.u8(if with_query { 2 } else { 1 })
+            out.u8(if with_query { 2 } else { 1 } | sink)
                 .u8(clause.kind.byte())
                 .u8(target_byte(clause.target));
             encode_names(&clause.arguments, out);
@@ -674,20 +693,24 @@ fn encode_v2_rules(contract: &Contract, out: &mut Out) {
             }
         }
         None => {
-            out.u8(0);
+            out.u8(sink);
         }
     }
 }
 
-fn decode_v2_rules(
-    input: &mut In<'_>,
-) -> Result<(Option<Name>, Option<SanitizerClause>), WireError> {
+/// A version 2 contract's trust remedy, sanitizer and declared external
+/// sink.
+type V2Rules = (Option<Name>, Option<SanitizerClause>, bool);
+
+fn decode_v2_rules(input: &mut In<'_>) -> Result<V2Rules, WireError> {
     let trust_remedy = if input.bool()? {
         Some(Name::decode(input, NAME_BYTES_MAX)?)
     } else {
         None
     };
-    let flag = input.u8()?;
+    let byte = input.u8()?;
+    let external = byte & SINK_EXTERNAL_FLAG != 0;
+    let flag = byte & !SINK_EXTERNAL_FLAG;
     if flag > 2 {
         return Err(WireError::Reserved);
     }
@@ -722,7 +745,7 @@ fn decode_v2_rules(
     } else {
         None
     };
-    Ok((trust_remedy, sanitizer))
+    Ok((trust_remedy, sanitizer, external))
 }
 
 fn decode_annotator(input: &mut In<'_>, ranks: usize) -> Result<Annotator, WireError> {
@@ -795,8 +818,9 @@ fn decode_contract(
     let effects = decode_names(input, LIST_ENTRIES_MAX)?;
     let annotator = annotator_index(decode_option_u16(input)?, annotators)?;
     let mut sanitizer = None;
+    let mut external = false;
     if v2 {
-        (requires.trust_remedy, sanitizer) = decode_v2_rules(input)?;
+        (requires.trust_remedy, sanitizer, external) = decode_v2_rules(input)?;
     }
     let contract = Contract {
         tool,
@@ -807,6 +831,7 @@ fn decode_contract(
         effects,
         annotator,
         sanitizer,
+        external,
     };
     if !contract.one_rule_source() {
         return Err(WireError::Reserved);

@@ -1,63 +1,77 @@
 # github starter pack v1 (github/github-mcp-server, registered as `github`).
 #
 # Reads return outside-authored text (issues, comments, diffs, files): they
-# lower trust to `suspicious`. Every write is a send to a public reader:
+# lower trust to `suspicious`, and their arguments (owners, queries, paths)
+# go to GitHub, so each is an external sink (`sink = "external"`) whose
+# every argument the mandatory outbound checks read. Every write is a send
+# to a public reader (an external sink by its `public` audience):
 # it needs `public` audience and `reviewed` trust, asks `confirm_send` for
 # this exact action, and records its effect only on success.
 
 [[policy.tool]]
 name = "mcp/github/get_issue"
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/github/list_issues"
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/github/search_issues"
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/github/get_issue_comments"
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/github/get_pull_request"
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/github/list_pull_requests"
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/github/get_pull_request_files"
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/github/get_pull_request_diff"
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/github/get_file_contents"
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/github/search_code"
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/github/list_commits"
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]

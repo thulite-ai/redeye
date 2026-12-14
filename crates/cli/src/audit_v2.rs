@@ -157,7 +157,7 @@ impl ArgShape {
             shape.types |= match argument.value {
                 ArgValue::Str(_) => 1,
                 ArgValue::Strs(_) => 2,
-                ArgValue::Other(_) => 4,
+                ArgValue::Other(_) | ArgValue::Structured(_) => 4,
             };
         }
         shape

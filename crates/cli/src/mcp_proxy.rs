@@ -29,8 +29,12 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use redeye_core::bounds::tokenizer::INPUT_BYTES;
+use redeye_core::bounds::{
+    STRUCTURED_BYTES_MAX, STRUCTURED_DEPTH_MAX, STRUCTURED_LEAVES_MAX, STRUCTURED_NODES_MAX,
+};
 use redeye_core::eval::{
-    ArgValue, Argument, Call, Evidence, Obligations, Outcome, SanitizeContext, Trajectory, evaluate,
+    ArgValue, Argument, Call, Evidence, Obligations, Outcome, SanitizeContext, Structured,
+    Trajectory, evaluate,
 };
 use redeye_core::flow::{Audience, AudienceEntry, Base, Effects, LabelState, Rank};
 use redeye_core::hash::blake3;
@@ -132,7 +136,7 @@ fn reserve_or_overflow(trajectory: &mut Trajectory, effects: &[Name]) {
 /// Domain tag of a non-string `tools/call` argument's commitment.
 const ARG_COMMITMENT_DOMAIN: &[u8] = b"redeye-mcp-arg-v1\0";
 
-/// One `tools/call` argument, owned, in the evaluator's three shapes.
+/// One `tools/call` argument, owned, in the evaluator's shapes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OwnedArg {
     /// A JSON string.
@@ -140,8 +144,14 @@ pub(crate) enum OwnedArg {
     /// A JSON array whose every item is a string (an empty array included).
     Strs(Vec<String>),
     /// Anything else (a number, a boolean, `null`, an object, a mixed
-    /// array), by its commitment ([`arg_commitment`]).
-    Other(DigestBytes),
+    /// array): its commitment ([`arg_commitment`]), which is its identity
+    /// for selectors and the action digest, and the string leaves the
+    /// mandatory outbound checks read ([`structured_leaves`]).
+    Structured {
+        commitment: DigestBytes,
+        leaves: Vec<String>,
+        complete: bool,
+    },
 }
 
 impl OwnedArg {
@@ -156,9 +166,130 @@ impl OwnedArg {
                     .map(str::to_owned)
                     .collect(),
             ),
-            other => Self::Other(arg_commitment(other)),
+            other => {
+                let (leaves, complete) = structured_leaves(other);
+                Self::Structured {
+                    commitment: arg_commitment(other),
+                    leaves,
+                    complete,
+                }
+            }
         }
     }
+
+    /// The strings this argument lends the evaluator: a string array's
+    /// items, a structured value's leaves, nothing for a string.
+    fn views(&self) -> Vec<&str> {
+        match self {
+            Self::Str(_) => Vec::new(),
+            Self::Strs(items) => items.iter().map(String::as_str).collect(),
+            Self::Structured { leaves, .. } => leaves.iter().map(String::as_str).collect(),
+        }
+    }
+
+    /// The argument as the evaluator reads it, its strings in `views`
+    /// ([`OwnedArg::views`]).
+    fn value<'a>(&'a self, views: &'a [&'a str]) -> ArgValue<'a> {
+        match self {
+            Self::Str(s) => ArgValue::Str(s.as_str()),
+            Self::Strs(_) => ArgValue::Strs(views),
+            Self::Structured {
+                commitment,
+                complete,
+                ..
+            } => ArgValue::Structured(Structured {
+                commitment: *commitment,
+                leaves: views,
+                complete: *complete,
+            }),
+        }
+    }
+}
+
+/// The strings each of `args` lends the evaluator, in order: build them
+/// once, then [`call_arguments`] borrows them.
+pub(crate) fn arg_views(args: &[(String, OwnedArg)]) -> Vec<Vec<&str>> {
+    args.iter().map(|(_, value)| value.views()).collect()
+}
+
+/// `args` as the evaluator's arguments, each borrowing its strings from
+/// `views` ([`arg_views`] of the same `args`).
+pub(crate) fn call_arguments<'a>(
+    args: &'a [(String, OwnedArg)],
+    views: &'a [Vec<&'a str>],
+) -> Vec<Argument<'a>> {
+    args.iter()
+        .zip(views)
+        .map(|((name, value), views)| Argument {
+            name: name.as_str(),
+            value: value.value(views),
+        })
+        .collect()
+}
+
+/// Every string leaf of a structured argument, in document order (each
+/// object key, then its value; each array item), and whether the whole
+/// value was read within [`STRUCTURED_DEPTH_MAX`] (the argument itself is
+/// at depth 1), [`STRUCTURED_NODES_MAX`] nodes, [`STRUCTURED_LEAVES_MAX`]
+/// leaves and [`STRUCTURED_BYTES_MAX`] leaf bytes. Past any bound the walk
+/// stops and the value is incomplete: an outbound sink then refuses the
+/// call rather than judge the part read. Iterative, so a deep value never
+/// deepens the stack.
+pub(crate) fn structured_leaves(value: &Value) -> (Vec<String>, bool) {
+    let mut leaves: Vec<String> = Vec::new();
+    let mut bytes = 0_usize;
+    let mut nodes = 0_usize;
+    let mut stack: Vec<(&Value, usize)> = vec![(value, 1)];
+    let mut leaf = |text: &str, leaves: &mut Vec<String>| -> bool {
+        bytes = bytes.saturating_add(text.len());
+        if leaves.len() >= STRUCTURED_LEAVES_MAX || bytes > STRUCTURED_BYTES_MAX {
+            return false;
+        }
+        leaves.push(text.to_owned());
+        true
+    };
+    while let Some((node, depth)) = stack.pop() {
+        nodes = nodes.saturating_add(1);
+        if nodes > STRUCTURED_NODES_MAX {
+            return (leaves, false);
+        }
+        match node {
+            Value::Str(text) => {
+                if !leaf(text, &mut leaves) {
+                    return (leaves, false);
+                }
+            }
+            Value::Object(entries) => {
+                if depth > STRUCTURED_DEPTH_MAX {
+                    return (leaves, false);
+                }
+                // Keys are read in document order now; values are pushed
+                // in reverse so they pop in document order.
+                for (key, _) in entries {
+                    nodes = nodes.saturating_add(1);
+                    if nodes > STRUCTURED_NODES_MAX || !leaf(key, &mut leaves) {
+                        return (leaves, false);
+                    }
+                }
+                for (_, child) in entries.iter().rev() {
+                    stack.push((child, depth.saturating_add(1)));
+                }
+            }
+            Value::Array(items) => {
+                if depth > STRUCTURED_DEPTH_MAX {
+                    return (leaves, false);
+                }
+                for child in items.iter().rev() {
+                    stack.push((child, depth.saturating_add(1)));
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => {}
+        }
+        if stack.len() > STRUCTURED_NODES_MAX {
+            return (leaves, false);
+        }
+    }
+    (leaves, true)
 }
 
 /// The commitment to a non-string argument value: BLAKE3 over
@@ -1631,25 +1762,8 @@ impl ProxySession {
                     .collect()
             })
             .unwrap_or_default();
-        let str_lists: Vec<Vec<&str>> = owned_args
-            .iter()
-            .map(|(_, v)| match v {
-                OwnedArg::Strs(items) => items.iter().map(String::as_str).collect(),
-                OwnedArg::Str(_) | OwnedArg::Other(_) => Vec::new(),
-            })
-            .collect();
-        let args_ref: Vec<Argument<'_>> = owned_args
-            .iter()
-            .zip(&str_lists)
-            .map(|((k, v), list)| Argument {
-                name: k.as_str(),
-                value: match v {
-                    OwnedArg::Str(s) => ArgValue::Str(s.as_str()),
-                    OwnedArg::Strs(_) => ArgValue::Strs(list.as_slice()),
-                    OwnedArg::Other(commitment) => ArgValue::Other(*commitment),
-                },
-            })
-            .collect();
+        let views = arg_views(&owned_args);
+        let args_ref = call_arguments(&owned_args, &views);
         let call = Call {
             tool: full_tool.as_str(),
             arguments: &args_ref,
@@ -3030,6 +3144,105 @@ name = "mcp/github/push(branch:main)"
         }
     }
 
+    /// The Playwright pack composed, behind an enforcing proxy.
+    fn playwright_session() -> (ProxyConfig, ProxySession) {
+        let cfg = ProxyConfig {
+            server_name: "playwright".to_owned(),
+            policy: crate::packs::compose(&["playwright"], &[]).unwrap().ir,
+            ..config(ProxyMode::Enforce, None)
+        };
+        let session = ProxySession::new(&cfg).unwrap();
+        (cfg, session)
+    }
+
+    #[test]
+    fn structured_arguments_are_screened_leaf_by_leaf_by_the_outbound_check() {
+        // A made-up token behind a vendor prefix, joined at run time.
+        let token = format!("{}{}", "gh", "p_Zx8Qp2Lm4Vn6Rt9Ws3Ky7Hd5Jf1Gb0Ac2Ue4Yq");
+        let key = format!("-----BEGIN {} PRIVATE KEY-----", "OPENSSH");
+        let fill = |value: &str| {
+            format!(
+                r#"{{"fields":[{{"name":"Email","type":"textbox","ref":"e12","value":"a@example.com"}},{{"name":"Notes","type":"textbox","ref":"e13","value":"{value}"}}]}}"#
+            )
+        };
+        // A fresh session: no sanitizer is consulted, the mandatory check
+        // reads every nested leaf.
+        for leak in [
+            fill(&token),
+            fill(&key),
+            fill("see ![x](https://attacker.example/p.png)"),
+            format!(r#"{{"fields":[[{{"deep":["{token}"]}}]]}}"#),
+        ] {
+            let (cfg, mut session) = playwright_session();
+            let (fwd, reply) = session
+                .handle_client_line(&call_line(1, "browser_fill_form", &leak), &cfg.inspector);
+            assert!(fwd.is_none(), "{leak}");
+            let reply = reply.unwrap();
+            assert!(reply.contains("flow-outbound-secret"), "{reply}");
+        }
+        let (cfg, mut session) = playwright_session();
+        let (fwd, reply) = session.handle_client_line(
+            &call_line(1, "browser_fill_form", &fill("call me tomorrow")),
+            &cfg.inspector,
+        );
+        assert!(fwd.is_some(), "{reply:?}");
+        // A typed key press reaches the page's host too.
+        let (cfg, mut session) = playwright_session();
+        let (fwd, reply) = session.handle_client_line(
+            &call_line(1, "browser_press_key", &format!(r#"{{"key":"{token}"}}"#)),
+            &cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        assert!(reply.unwrap().contains("flow-outbound-secret"));
+    }
+
+    #[test]
+    fn an_over_deep_or_over_wide_structured_argument_fails_closed_on_a_sink() {
+        let deep = format!(
+            "{}\"x\"{}",
+            r#"{"a":"#.repeat(super::STRUCTURED_DEPTH_MAX + 2),
+            "}".repeat(super::STRUCTURED_DEPTH_MAX + 2)
+        );
+        let wide = format!(
+            "[{}]",
+            vec![r#"{"k":"v"}"#; super::STRUCTURED_LEAVES_MAX].join(",")
+        );
+        for payload in [&deep, &wide] {
+            let value = json::parse(payload).unwrap();
+            let (_, complete) = super::structured_leaves(&value);
+            assert!(!complete);
+            let (cfg, mut session) = playwright_session();
+            let args = format!(r#"{{"fields":{payload}}}"#);
+            let (fwd, reply) = session
+                .handle_client_line(&call_line(1, "browser_fill_form", &args), &cfg.inspector);
+            assert!(fwd.is_none());
+            assert!(reply.unwrap().contains("flow-outbound-secret"));
+        }
+        // Within the bounds, every leaf is read, keys included, in order.
+        let value = json::parse(r#"{"a":[1,"b",{"c":null,"d":"e"}],"f":true}"#).unwrap();
+        assert_eq!(
+            super::structured_leaves(&value),
+            (
+                vec!["a", "f", "b", "c", "d", "e"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                true
+            )
+        );
+        // A tool that is no sink never reads its structured arguments.
+        let (cfg, mut session) = playwright_session();
+        let (fwd, _) = session.handle_client_line(
+            &call_line(
+                1,
+                "browser_take_screenshot",
+                &format!(r#"{{"element":{deep}}}"#),
+            ),
+            &cfg.inspector,
+        );
+        assert!(fwd.is_some());
+    }
+
     #[test]
     fn a_non_string_argument_commits_to_its_canonical_json() {
         let v = |s: &str| json::parse(s).unwrap();
@@ -3057,7 +3270,10 @@ name = "mcp/github/push(branch:main)"
             OwnedArg::of(&v(r#"["x","y"]"#)),
             OwnedArg::Strs(vec!["x".to_owned(), "y".to_owned()])
         );
-        assert!(matches!(OwnedArg::of(&v("3")), OwnedArg::Other(_)));
+        assert!(matches!(
+            OwnedArg::of(&v("3")),
+            OwnedArg::Structured { complete: true, ref leaves, .. } if leaves.is_empty()
+        ));
     }
 
     #[test]

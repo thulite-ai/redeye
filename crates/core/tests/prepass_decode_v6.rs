@@ -194,3 +194,79 @@ fn decode_v6_is_identity_bearing_byte_four() {
         decode_boundary_v6("abc").unwrap().value
     );
 }
+
+/// Bytes that start with `magic` and continue as no prose does.
+fn compressed_like(magic: &[u8], len: usize) -> Vec<u8> {
+    let mut out = magic.to_vec();
+    let mut x = 0x9e37_79b9_u32;
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        out.push(x.to_le_bytes()[0] | 0x80);
+    }
+    out
+}
+
+#[test]
+fn an_over_long_compressed_carrier_is_unsettled_not_skipped() {
+    // 924 gzip bytes: a 1,232-character Base64 run, past the 1,024 a
+    // carrier may be. It is not decoded, but its head is read.
+    let gz = compressed_like(&[0x1f, 0x8b, 0x08, 0x00], 924);
+    let carrier = b64(&gz);
+    assert_eq!(carrier.len(), 1_232);
+    let six = v6(&format!("attached: {carrier} end"));
+    assert_eq!(six.settling, Settling::Unsettled);
+    assert!(!six.value.contains("[DECODED]"));
+    // DecodeV5 is unchanged.
+    let five = decode_boundary_v5(&format!("attached: {carrier} end")).unwrap();
+    assert_eq!(five.settling, Settling::Settled);
+    // The same as an over-long hex run, and for each other format.
+    for magic in [
+        &[0x1f_u8, 0x8b][..],
+        &[0x28, 0xb5, 0x2f, 0xfd],
+        &[0x50, 0x4b, 0x03, 0x04],
+        &[0x78, 0x9c],
+        &[0x78, 0xda],
+        &[0x78, 0x01],
+        &[0x78, 0x5e],
+    ] {
+        let blob = compressed_like(magic, 924);
+        for carrier in [b64(&blob), hexs(&blob)] {
+            assert!(carrier.len() > 1_024);
+            let six = v6(&format!("attached: {carrier} end"));
+            assert_eq!(six.settling, Settling::Unsettled, "{magic:02x?}");
+        }
+        // Within the carrier length the decoded node itself is refused.
+        let short = compressed_like(magic, 48);
+        let six = v6(&format!("attached: {} end", b64(&short)));
+        assert_eq!(six.settling, Settling::Unsettled, "{magic:02x?}");
+    }
+    // A long run that is no compressed format stays settled, and prose
+    // that happens to start like a zlib header is read as prose.
+    let plain = compressed_like(&[0x00, 0x01], 924);
+    assert_eq!(v6(&b64(&plain)).settling, Settling::Settled);
+    let x = v6(&format!(
+        "note {}",
+        b64(b"x^2 plus y^2 equals the square of the long side, as proved.")
+    ));
+    assert_eq!(x.settling, Settling::Settled);
+    assert!(x.value.contains("[DECODED]"));
+}
+
+#[test]
+fn a_prefixed_hex_carrier_maps_to_its_whole_span_as_in_decode_v5() {
+    let prose = &ORDER.as_bytes()[..30];
+    let raw = format!("0x{}", hexs(prose));
+    assert_eq!(raw.len(), 62);
+    for prepass_kind in [Prepass::DecodeV5, Prepass::DecodeV6] {
+        let out = prepass(prepass_kind, &raw).unwrap();
+        assert_eq!(out.views().len(), 1, "{prepass_kind:?}");
+        assert_eq!(out.views()[0].raw, (0, 62), "{prepass_kind:?}");
+    }
+    let tail = format!("see 0X{} now", hexs(prose));
+    for prepass_kind in [Prepass::DecodeV5, Prepass::DecodeV6] {
+        let out = prepass(prepass_kind, &tail).unwrap();
+        assert_eq!(out.views()[0].raw, (4, 66), "{prepass_kind:?}");
+    }
+}

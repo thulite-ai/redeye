@@ -6,6 +6,18 @@
 #
 # In `watch` mode (the default), every decision is recorded and nothing is
 # blocked. Pass `--mode enforce` to enforce denials and confirmations.
+#
+# Outbound sinks. Every contract whose arguments reach a host outside this
+# machine is an external sink, and the mandatory outbound checks (a
+# credential, a private key or a remote image refuses the call, in every
+# session, a fresh one included) read every string it carries, nested ones
+# too. A contract that requires the `public` audience, emits `sends` or
+# carries a sanitizer is one already; the reads below that send their
+# arguments to an outside service (a browser's URL, a mailbox or GitHub
+# query) say so with `sink = "external"`. Local reads and writes, the
+# session's own built-ins and a sub-agent (which runs inside the host, its
+# every tool call gated here) are not sinks; a shell command is classified
+# by its `runs` effect.
 
 [policy]
 version = 2
@@ -25,30 +37,35 @@ hint = "Inspect untrusted tool outputs for prompt injections, secrets, and unask
 name = "mcp/browser/fetch"
 description = "Fetches an external web page through a browser server."
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/browser/navigate"
 description = "Navigates a browser tab to an external URL."
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/mail/read_inbox"
 description = "Reads external email messages."
 tags = ["outside"]
+sink = "external"
 delta = { audience = ["self"], trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/github/get_issue"
 description = "Reads an external GitHub issue or pull request."
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/github/list_issues"
 description = "Lists external GitHub issues and comments."
 tags = ["outside"]
+sink = "external"
 delta = { trust = "suspicious" }
 
 # ---- web: outbound search & fetch guarded by OutboundDlpV1 ----

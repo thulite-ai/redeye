@@ -11,9 +11,7 @@
 
 use std::fmt::Write as _;
 
-use redeye_core::eval::{
-    Approval, ArgValue, Argument, Call, Evidence, Outcome, SanitizeContext, Trajectory, evaluate,
-};
+use redeye_core::eval::{Approval, Call, Evidence, Outcome, SanitizeContext, Trajectory, evaluate};
 use redeye_core::flow::{Audience, AudienceEntry, Base};
 use redeye_core::ir::{Contract, Delta, PolicyIr};
 use redeye_core::label::{Confidentiality, ValueOrigin};
@@ -470,6 +468,9 @@ fn emit_contract(ir: &PolicyIr, contract: &Contract, out: &mut String) -> Result
         let _ = write!(name, "({})", selectors.join(", "));
     }
     let _ = write!(out, "\n[[policy.tool]]\nname = {}\n", quote(&name));
+    if contract.external {
+        let _ = writeln!(out, "sink = \"external\"");
+    }
     if let Some(index) = contract.annotator {
         let annotator = ir
             .annotators
@@ -726,27 +727,8 @@ pub(crate) fn decide_call(
     let digest = ir
         .digest()
         .map_err(|e| format!("policy digest refused: {e:?}"))?;
-    let lists: Vec<Vec<&str>> = call
-        .args
-        .iter()
-        .map(|(_, v)| match v {
-            OwnedArg::Strs(items) => items.iter().map(String::as_str).collect(),
-            OwnedArg::Str(_) | OwnedArg::Other(_) => Vec::new(),
-        })
-        .collect();
-    let arguments: Vec<Argument<'_>> = call
-        .args
-        .iter()
-        .zip(&lists)
-        .map(|((name, value), list)| Argument {
-            name: name.as_str(),
-            value: match value {
-                OwnedArg::Str(s) => ArgValue::Str(s.as_str()),
-                OwnedArg::Strs(_) => ArgValue::Strs(list.as_slice()),
-                OwnedArg::Other(c) => ArgValue::Other(*c),
-            },
-        })
-        .collect();
+    let views = crate::mcp_proxy::arg_views(&call.args);
+    let arguments = crate::mcp_proxy::call_arguments(&call.args, &views);
     let probe = Call {
         tool: call.tool.as_str(),
         arguments: &arguments,
