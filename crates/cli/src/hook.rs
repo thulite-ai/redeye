@@ -254,17 +254,37 @@ pub(crate) fn default_hook_audit_path() -> PathBuf {
     base.join("audit").join("claude-code.jsonl")
 }
 
+/// When this hook invocation started, for `elapsed_us` on its audit records.
+static HOOK_T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Mark the start of this hook invocation (first call wins).
+pub(crate) fn mark_hook_start() {
+    let _ = HOOK_T0.get_or_init(std::time::Instant::now);
+}
+
+/// Microseconds since [`mark_hook_start`] (`0` if it was never called).
+#[must_use]
+pub(crate) fn hook_elapsed_us() -> Value {
+    HOOK_T0
+        .get()
+        .map_or(Value::Int(0), |t0| crate::mcp_proxy::micros_since(*t0))
+}
+
 /// Append one zero-text JSONL audit record for a Claude Code hook event with
-/// owner-only file permissions (`0o600` on Unix). If the parent directory does
-/// not exist yet, it is created with `0o700` permissions; existing parent
-/// directories are never re-moded.
+/// owner-only file permissions (`0o600` on Unix; an existing file with a
+/// wider mode is tightened, or refused when it cannot be). If the parent
+/// directory does not exist yet, it is created with `0o700` permissions;
+/// existing parent directories are never re-moded.
 ///
 /// Every record is stamped first with `ts_unix_ms` (UTC epoch milliseconds)
-/// and the sanitized `session_id` ([`safe_session_id`]).
+/// and the sanitized `session_id` ([`safe_session_id`]), and always carries
+/// `elapsed_us` (from [`mark_hook_start`] when the entry has none),
+/// `triggers` and `reason`.
 ///
 /// # Errors
 ///
-/// Returns an error string on directory creation, open, or write failure.
+/// Returns an error string on directory creation, open, permission
+/// tightening, or write failure.
 pub(crate) fn append_hook_audit(
     path: &Path,
     session_id: Option<&str>,
@@ -283,6 +303,7 @@ pub(crate) fn append_hook_audit(
     if let Value::Object(rest) = entry {
         fields.extend(rest.iter().cloned());
     }
+    crate::mcp_proxy::complete_audit_fields(&mut fields, hook_elapsed_us());
     let entry = &Value::Object(fields);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -290,16 +311,7 @@ pub(crate) fn append_hook_audit(
     {
         ensure_private_dir(parent)?;
     }
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(path)
-        .map_err(|e| format!("cannot open hook audit log `{}`: {e}", path.display()))?;
+    let mut f = crate::mcp_proxy::open_audit_append(path, "hook audit log")?;
     writeln!(f, "{}", entry.to_json_string())
         .map_err(|e| format!("cannot write hook audit log `{}`: {e}", path.display()))
 }

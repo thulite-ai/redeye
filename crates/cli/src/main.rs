@@ -1157,6 +1157,7 @@ fn cmd_hook(args: &[String]) -> Exit {
     reason = "Claude Code hook event handlers share mode/kit/policy/audit flag parsing"
 )]
 fn cmd_hook_claude_code(args: &[String]) -> Exit {
+    hook::mark_hook_start();
     let Some(action) = args.first().map(String::as_str) else {
         return usage_err(
             "missing claude-code hook action (expected install|user-prompt-submit|pre-tool-use|post-tool-use)",
@@ -1365,9 +1366,10 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 Ok(v) => v,
                 Err(e) => {
                     let msg = format!("invalid hook JSON: {e}");
+                    let sid = hook::extract_top_level_session_id(raw.as_bytes());
                     audit_hook_rejection(
                         &effective_audit,
-                        None,
+                        sid.as_deref(),
                         "pre_tool_use",
                         "unknown",
                         mode,
@@ -1565,6 +1567,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         ("mode".to_owned(), Value::Str(mode.name().to_owned())),
                         ("verdict".to_owned(), Value::Str("unknown".to_owned())),
                         ("reason".to_owned(), Value::Str(reason.clone())),
+                        ("elapsed_us".to_owned(), hook::hook_elapsed_us()),
                         ("triggers".to_owned(), mcp_proxy::triggers_value(&[])),
                         ("scope".to_owned(), Value::Str(session_scope.to_owned())),
                     ]);
@@ -1605,6 +1608,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         ("mode".to_owned(), Value::Str(mode.name().to_owned())),
                         ("verdict".to_owned(), Value::Str("unknown".to_owned())),
                         ("reason".to_owned(), Value::Str(msg.clone())),
+                        ("elapsed_us".to_owned(), hook::hook_elapsed_us()),
                         ("triggers".to_owned(), mcp_proxy::triggers_value(&[])),
                     ]);
                     let _ = hook::append_hook_audit(&effective_audit, sid.as_deref(), &audit_entry);
@@ -1646,6 +1650,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         "reason".to_owned(),
                         Value::Str("tool output exceeded 256 KiB ceiling".to_owned()),
                     ),
+                    ("elapsed_us".to_owned(), hook::hook_elapsed_us()),
                     ("triggers".to_owned(), mcp_proxy::triggers_value(&[])),
                 ]);
                 let _ = hook::append_hook_audit(&effective_audit, session_id, &audit_entry);
@@ -1895,6 +1900,7 @@ fn audit_hook_rejection(
         ("mode".to_owned(), Value::Str(mode.name().to_owned())),
         ("verdict".to_owned(), Value::Str("unknown".to_owned())),
         ("reason".to_owned(), Value::Str(reason.to_owned())),
+        ("elapsed_us".to_owned(), hook::hook_elapsed_us()),
         ("triggers".to_owned(), mcp_proxy::triggers_value(&[])),
     ]);
     let _ = hook::append_hook_audit(audit_path, session_id, &entry);
@@ -1944,6 +1950,7 @@ fn cmd_bench_perf(args: &[String]) -> Exit {
     let mut iters = 5_usize;
     let mut verify = false;
     let mut json_out = false;
+    let mut backend_arg = "auto";
 
     let mut i = 0_usize;
     while let Some(arg) = args.get(i).map(String::as_str) {
@@ -1952,10 +1959,17 @@ fn cmd_bench_perf(args: &[String]) -> Exit {
                 let _ = writeln!(
                     io::stdout(),
                     "usage:\n\
-                     \x20 redeye bench [--kit DIR] [--deep] [--iters N] [--verify] [--json]\n\
+                     \x20 redeye bench [--kit DIR] [--deep] [--iters N] [--verify] [--backend NAME] [--json]\n\
                      \x20 redeye bench shrink <FILE|-> [options]\n\
                      \x20 redeye bench replay <TAPE.json> [options]\n\
-                     \x20 redeye bench compare --baseline FILE --candidate FILE [options]"
+                     \x20 redeye bench compare --baseline FILE --candidate FILE [options]\n\n\
+                     options (redeye bench):\n\
+                     \x20 --kit DIR        Model kit to load (default: discovered kit, if any)\n\
+                     \x20 --deep           Prefer the installed 380M deep kit\n\
+                     \x20 --iters N        Iterations per measurement (default 5)\n\
+                     \x20 --verify         Refuse unless every available backend agrees bit for bit (0-ULP)\n\
+                     \x20 --backend NAME   auto|scalar|avx2|avx512|avx512vnni|neon (default auto)\n\
+                     \x20 --json           Machine-readable output"
                 );
                 return Exit::Clean;
             }
@@ -1972,6 +1986,10 @@ fn cmd_bench_perf(args: &[String]) -> Exit {
                 Err(e) => return usage_err(&e),
             },
             "--verify" => verify = true,
+            "--backend" => match next_arg(args, &mut i, arg) {
+                Ok(v) => backend_arg = v,
+                Err(e) => return usage_err(&e),
+            },
             "--json" => json_out = true,
             other => return usage_err(&format!("unknown bench flag `{other}`")),
         }
@@ -1982,7 +2000,11 @@ fn cmd_bench_perf(args: &[String]) -> Exit {
     if (kit_arg.is_some() || deep) && kit_dir.is_none() {
         return refuse_err("requested kit not found; pass `--kit <DIR>`");
     }
-    match run_bench(kit_dir.as_deref(), iters, verify, json_out) {
+    let backend = match select_backend(backend_arg) {
+        Ok(b) => b,
+        Err(e) => return refuse_err(&e),
+    };
+    match run_bench(kit_dir.as_deref(), backend, iters, verify, json_out) {
         Ok(out) => {
             let _ = write!(io::stdout(), "{out}");
             Exit::Clean

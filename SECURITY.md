@@ -39,8 +39,8 @@ refuses and watch mode flags.
 
 What it does not do:
 
-- **A Claude Code `PostToolUse` hook cannot hide a result.** It runs after
-  the tool; a `block` reaches Claude as feedback beside the original
+- **Redeye's current `PostToolUse` hook does not replace tool output.** It
+  runs after the tool; a `block` reaches Claude as feedback beside the original
   result, and the hook restricts the session's later calls. Withholding a
   result before the model reads it needs `redeye mcp-proxy --mode enforce`.
 - **The models flag; they do not decide alone.** Their cards say they are

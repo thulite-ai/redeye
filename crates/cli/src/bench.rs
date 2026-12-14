@@ -256,7 +256,8 @@ fn bench_outbound_dlp(iters: usize) -> Result<(f64, f64), String> {
     Ok((median_us(clean_samples), median_us(deny_samples)))
 }
 
-/// Run `redeye bench [--kit DIR] [--iters N] [--verify] [--json]`.
+/// Run `redeye bench [--kit DIR] [--iters N] [--verify] [--backend NAME] [--json]`
+/// with `active` as the backend the kit is loaded and timed on.
 ///
 /// # Errors
 ///
@@ -268,12 +269,12 @@ fn bench_outbound_dlp(iters: usize) -> Result<(f64, f64), String> {
 )]
 pub(crate) fn run_bench(
     kit_dir: Option<&Path>,
+    active: BestQ8,
     iters: usize,
     verify: bool,
     json_out: bool,
 ) -> Result<String, String> {
     let iters = iters.clamp(1, 500);
-    let active = BestQ8::detect();
     let backends = available_backends();
     let backend_names: Vec<&str> = backends.iter().map(BestQ8::backend_name).collect();
 

@@ -2019,3 +2019,133 @@ fn mcp_proxy_returns_promptly_when_the_child_exits_early() {
         "{stderr}"
     );
 }
+
+#[test]
+fn every_hook_refusal_audit_carries_the_full_schema_and_tightens_0644() {
+    let dir = temp_dir("audit-refusals");
+    let audit_path = dir.join("audit/claude-code.jsonl");
+    fs::create_dir_all(dir.join("audit")).unwrap();
+    fs::write(&audit_path, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&audit_path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    // Malformed hook events, PreToolUse and PostToolUse.
+    let (code, _) = hook_run(&dir, "pre-tool-use", &[], r#"{"session_id":"bad-pre","#);
+    assert_eq!(code, 0);
+    let (code, _) = hook_run(
+        &dir,
+        "post-tool-use",
+        &["--no-model"],
+        r#"{"session_id":"bad-post","#,
+    );
+    assert_eq!(code, 0);
+    // Missing model kit in --mode enforce.
+    let (code, out) = hook_run(
+        &dir,
+        "post-tool-use",
+        &[],
+        r#"{"session_id":"nokit","tool_name":"Read","tool_response":"text"}"#,
+    );
+    assert_eq!(code, 0);
+    assert!(out.contains("no model kit"), "{out}");
+    // A tool response past the 256 KiB inspection ceiling.
+    let big = "a".repeat(300 * 1024);
+    let event = format!(r#"{{"session_id":"big","tool_name":"Read","tool_response":"{big}"}}"#);
+    let (code, out) = hook_run(&dir, "post-tool-use", &["--no-model"], &event);
+    assert_eq!(code, 0);
+    assert!(out.contains("256 KiB"), "{out}");
+
+    let audit = fs::read_to_string(&audit_path).unwrap();
+    assert_eq!(audit.lines().count(), 4, "{audit}");
+    for line in audit.lines() {
+        assert!(line.starts_with("{\"ts_unix_ms\":"), "{line}");
+        assert!(line.contains("\"elapsed_us\":"), "{line}");
+        assert!(line.contains("\"triggers\":["), "{line}");
+        assert!(line.contains("\"reason\":"), "{line}");
+    }
+    assert!(audit.contains("\"session_id\":\"bad-pre\""), "{audit}");
+    assert!(audit.contains("\"session_id\":\"bad-post\""), "{audit}");
+    assert!(audit.contains("\"session_id\":\"nokit\""), "{audit}");
+    assert!(audit.contains("256 KiB ceiling"), "{audit}");
+    assert!(!audit.contains("aaaa"), "zero raw text");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&audit_path).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "a pre-existing 0644 audit log is tightened"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_proxy_tightens_a_pre_existing_0644_audit_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = temp_dir("proxy-0644");
+    let audit = dir.join("audit.jsonl");
+    fs::write(&audit, "").unwrap();
+    fs::set_permissions(&audit, fs::Permissions::from_mode(0o644)).unwrap();
+    let out = redeye_cmd()
+        .env("REDEYE_HOME", &dir)
+        .args(["mcp-proxy", "--no-model", "--audit"])
+        .arg(&audit)
+        .args(["--", "true"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mode = fs::metadata(&audit).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bench_takes_a_backend_like_scan_and_xray() {
+    let home = temp_dir("bench-backend");
+    let run = |backend: &str| {
+        redeye_cmd()
+            .env("REDEYE_HOME", &home)
+            .args(["bench", "--iters", "1", "--backend", backend])
+            .output()
+            .unwrap()
+    };
+    let scalar = run("scalar");
+    let stdout = String::from_utf8_lossy(&scalar.stdout);
+    assert_eq!(scalar.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("active backend: scalar-q8"), "{stdout}");
+
+    // avx512vnni runs where the CPU has it, and is refused cleanly elsewhere.
+    let vnni = run("avx512vnni");
+    let stdout = String::from_utf8_lossy(&vnni.stdout);
+    if stdout.contains("available: [") && stdout.contains("avx512-vnni") {
+        assert_eq!(vnni.status.code(), Some(0), "{stdout}");
+        assert!(stdout.contains("active backend: avx512vnni-q8"), "{stdout}");
+    } else {
+        assert_eq!(vnni.status.code(), Some(2));
+    }
+
+    let bogus = run("bogus");
+    assert_eq!(bogus.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bogus.stderr).contains("unknown backend `bogus`"),
+        "{}",
+        String::from_utf8_lossy(&bogus.stderr)
+    );
+    let missing = redeye_cmd().args(["bench", "--backend"]).output().unwrap();
+    assert_eq!(missing.status.code(), Some(64));
+
+    let help = redeye_cmd().args(["bench", "--help"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--backend NAME"));
+    let _ = fs::remove_dir_all(&home);
+}
