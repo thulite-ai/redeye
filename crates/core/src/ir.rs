@@ -13,7 +13,10 @@
 //! [`PROFILE_APPA_V2`] is written
 //! with [`IR_VERSION_V2`] first and the same fields, and each contract then
 //! carries two more: its [`Requires::trust_remedy`] and its
-//! [`SanitizerClause`], each a flag byte and the value. A version byte read
+//! [`SanitizerClause`], each a flag byte and the value. A sanitizer clause
+//! with `query_arguments` is written with flag byte 2 and that list after
+//! every other field; one without is written with flag byte 1, exactly the
+//! bytes (and digest) it always had. A version byte read
 //! with the other profile is refused, and a version 2 object is read only if
 //! it writes back to the same bytes, so each v2 policy has one spelling and
 //! one digest.
@@ -345,9 +348,15 @@ pub struct SanitizerClause {
     pub kind: SanitizerKind,
     /// What the checked strings are: a search query or a fetch URL.
     pub target: OutboundTarget,
-    /// The argument names the sanitizer checks, strictly ascending, 1 to
-    /// [`CHECKED_ARGUMENTS_MAX`]. A call argument not named here refuses.
+    /// The argument names the sanitizer checks as `target`, strictly
+    /// ascending, 1 to [`CHECKED_ARGUMENTS_MAX`]. A call argument named
+    /// neither here nor in `query_arguments` refuses.
     pub arguments: Vec<Name>,
+    /// More argument names, each checked under the `search_query` rules
+    /// whatever `target` is (a web fetch's `prompt` beside its `url`),
+    /// strictly ascending, 0 to [`CHECKED_ARGUMENTS_MAX`], none also in
+    /// `arguments`.
+    pub query_arguments: Vec<Name>,
     /// The trajectory audience entries eligible to cross, strictly
     /// ascending, 1 to [`SANITIZER_FROM_AUDIENCE_MAX`], never `public`.
     /// Every part of the trajectory's own audience (its base and each
@@ -374,6 +383,7 @@ impl SanitizerClause {
     /// `public` in `from_audience`, or a `to_audience` that is not `public`.
     pub fn validate(&self) -> Result<(), WireError> {
         if self.arguments.len() > CHECKED_ARGUMENTS_MAX
+            || self.query_arguments.len() > CHECKED_ARGUMENTS_MAX
             || self.from_audience.len() > SANITIZER_FROM_AUDIENCE_MAX
             || self.max_calls_per_turn == 0
             || self.max_calls_per_turn > SANITIZER_CALLS_PER_TURN_MAX
@@ -385,6 +395,11 @@ impl SanitizerClause {
             |pair: &[AudienceEntry]| matches!(pair, [left, right] if left < right);
         if self.arguments.is_empty()
             || !self.arguments.windows(2).all(ascending)
+            || !self.query_arguments.windows(2).all(ascending)
+            || self
+                .query_arguments
+                .iter()
+                .any(|name| self.arguments.contains(name))
             || self.from_audience.is_empty()
             || !self.from_audience.windows(2).all(entries_ascending)
             || self.from_audience.contains(&AudienceEntry::Public)
@@ -631,7 +646,9 @@ const fn target_from_byte(byte: u8) -> Option<OutboundTarget> {
 /// A version 2 contract's two more fields, after every version 1 field:
 /// the trust remedy (a flag byte, then the mark) and the sanitizer (a flag
 /// byte, then its kind, target, arguments, `from_audience`, `to_audience`
-/// as a one-entry list, and `max_calls_per_turn` as u16le).
+/// as a one-entry list, and `max_calls_per_turn` as u16le). The sanitizer
+/// flag byte is 1 without `query_arguments` and 2 with them, which then
+/// follow as one more name list.
 fn encode_v2_rules(contract: &Contract, out: &mut Out) {
     match &contract.requires.trust_remedy {
         Some(mark) => {
@@ -644,13 +661,17 @@ fn encode_v2_rules(contract: &Contract, out: &mut Out) {
     }
     match &contract.sanitizer {
         Some(clause) => {
-            out.u8(1)
+            let with_query = !clause.query_arguments.is_empty();
+            out.u8(if with_query { 2 } else { 1 })
                 .u8(clause.kind.byte())
                 .u8(target_byte(clause.target));
             encode_names(&clause.arguments, out);
             encode_entries(&clause.from_audience, out);
             encode_entry(&clause.to_audience, out);
             out.u16(clause.max_calls_per_turn);
+            if with_query {
+                encode_names(&clause.query_arguments, out);
+            }
         }
         None => {
             out.u8(0);
@@ -666,7 +687,11 @@ fn decode_v2_rules(
     } else {
         None
     };
-    let sanitizer = if input.bool()? {
+    let flag = input.u8()?;
+    if flag > 2 {
+        return Err(WireError::Reserved);
+    }
+    let sanitizer = if flag != 0 {
         let kind = SanitizerKind::from_byte(input.u8()?).ok_or(WireError::Reserved)?;
         let target = target_from_byte(input.u8()?).ok_or(WireError::Reserved)?;
         let arguments = decode_names(input, CHECKED_ARGUMENTS_MAX)?;
@@ -674,10 +699,22 @@ fn decode_v2_rules(
         let from_audience = decode_entries_counted(input, count)?;
         let to_audience = decode_entry(input)?;
         let max_calls_per_turn = input.u16()?;
+        let query_arguments = if flag == 2 {
+            let names = decode_names(input, CHECKED_ARGUMENTS_MAX)?;
+            // Flag 2 always carries a list: an empty one has one spelling,
+            // flag 1.
+            if names.is_empty() {
+                return Err(WireError::Reserved);
+            }
+            names
+        } else {
+            Vec::new()
+        };
         Some(SanitizerClause {
             kind,
             target,
             arguments,
+            query_arguments,
             from_audience,
             to_audience,
             max_calls_per_turn,

@@ -19,6 +19,24 @@ No model weights are committed to this source repository. Pre-built Apache-2.0 Q
 - `model_card_v3.bin` + `model_card_v3.json` — canonical binary card (`measured_on = redeye-q8`, `prepass = decode-v5`) and readable twin
 - `TRAINING.md`, `admit.json`, `SHA256SUMS`, `LICENSE`, `NOTICE`
 
+## Two Checks: Runtime Admission vs Full Manifest Verification
+
+- **Runtime admission (`LoadedKit::load`, every `scan`, `xray`, `hook`, `mcp-proxy`, `bench`):** verifies exactly the files the runtime reads — the card (canonical bytes), the encoder and head shards against the card's content digests and SHA-256s, `encoder/config.json` and `encoder/tokenizer.natbpe02` against the card's digests, and, when present, `xray.safetensors` and `xray.json` against their `SHA256SUMS` lines — then runs the golden probe. It does not hash every other file in the directory (`README.md`, `TRAINING.md`, `LICENSE`, ...).
+- **Full manifest verification (`redeye kit verify DIR`):** checks every line of `SHA256SUMS` (refusing path traversal, duplicates, and any mismatch), requires the manifest to pin every runtime file (`model_card_v3.bin`, `encoder/model.q8.safetensors`, `head.safetensors`, `encoder/config.json`, `encoder/tokenizer.natbpe02`, plus `xray.safetensors` and `xray.json` when present — a truncated manifest is refused), then performs runtime admission.
+
+Pin the manifest itself out of band before you trust a download:
+
+| Kit | SHA-256 of `SHA256SUMS` |
+|---|---|
+| `redeye-e-150m-0.1` | `227f22a9f57c3f1bcc771b7b4ad7d27b39628fdb00f03ea86ff478280b26fd2f` |
+| `redeye-e-380m-0.1` | pending: the published `SHA256SUMS` changes once a `README.md` typo fix lands in the kit; the digest will be listed here when it is final |
+
+```sh
+sha256sum ~/.local/share/redeye/kits/redeye-e-150m-0.1/SHA256SUMS
+```
+
+X-Ray spans use each kit's pinned `xray.json` `calibrated_logit_thresholds` per question (`150M`: `0.5 / 4.75 / 0.5`, `380M`: `0.5 / 6.75 / 0.5`); a kit with `xray.safetensors` but no `xray.json` falls back to `0.5` for every question, and an unreadable `xray.json` refuses the kit.
+
 ## Cryptographic Admission (`admit_card`)
 
 Before a single user token is scored, Redeye refuses the kit unless all checks pass:

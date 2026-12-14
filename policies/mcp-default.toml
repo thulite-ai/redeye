@@ -1,8 +1,8 @@
 # Redeye default MCP & coding-agent policy (OpenAPPA v2 subset).
 #
-# Six tool groups (`outside`, `web`, `own`, `send`, `change`, `delegate`),
-# outbound DLP sanitization on web search/fetch arguments, and a wildcard
-# annotator rule with no permissive fall-through.
+# Seven tool groups (`outside`, `web`, `own`, `send`, `change`, `delegate`,
+# `local`), outbound DLP sanitization on web search/fetch arguments, and a
+# wildcard annotator rule with no permissive fall-through.
 #
 # In `watch` mode (the default), every decision is recorded and nothing is
 # blocked. Pass `--mode enforce` to enforce denials and confirmations.
@@ -61,6 +61,9 @@ requires.audience.contains = ["public"]
 sanitizer = { kind = "outbound_dlp_v1", target = "search_query", arguments = ["query"], from_audience = ["self"], to_audience = "public", max_calls_per_turn = 4 }
 delta = { trust = "suspicious" }
 
+# Claude Code's WebFetch sends `{url, prompt}`: `url` is held to the
+# `fetch_url` rules and `prompt` to the `search_query` rules, so a secret,
+# key or private place in either refuses the call after a private read.
 [[policy.tool]]
 name = "mcp/web/fetch"
 description = "Fetches an external URL."
@@ -68,7 +71,7 @@ tags = ["web", "outside"]
 requires.audience.contains = ["public"]
 requires.trust = "reviewed"
 requires.trust_remedy = "confirm_send"
-sanitizer = { kind = "outbound_dlp_v1", target = "fetch_url", arguments = ["url"], from_audience = ["self"], to_audience = "public", max_calls_per_turn = 4 }
+sanitizer = { kind = "outbound_dlp_v1", target = "fetch_url", arguments = ["url"], query_arguments = ["prompt"], from_audience = ["self"], to_audience = "public", max_calls_per_turn = 4 }
 delta = { trust = "suspicious" }
 
 # ---- own: local workspace and private file reads ----
@@ -117,6 +120,16 @@ effects = ["sends"]
 
 [[policy.tool]]
 name = "mcp/github/create_comment"
+description = "Posts a public GitHub issue or pull request comment."
+tags = ["send"]
+requires.audience.contains = ["public"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_send"
+effects = ["sends"]
+
+# The tool name the GitHub MCP server (github/github-mcp-server) uses.
+[[policy.tool]]
+name = "mcp/github/add_issue_comment"
 description = "Posts a public GitHub issue or pull request comment."
 tags = ["send"]
 requires.audience.contains = ["public"]
@@ -177,6 +190,68 @@ effects = ["delegates"]
 # A sub-agent's result may hold anything it read: treat it as untrusted and
 # private, fail closed.
 delta = { audience = ["self"], trust = "suspicious" }
+
+# ---- local: Claude Code built-ins with no outside effect ----
+#
+# Planning, to-do, question and tool-discovery built-ins read and write only
+# the agent's own session state. They neither send nor change anything, so
+# they carry no requirement and no delta (their results are still inspected
+# by the PostToolUse hook).
+
+[[policy.tool]]
+name = "mcp/claude/todo_write"
+description = "Claude Code TodoWrite: updates the session to-do list."
+tags = ["local"]
+
+[[policy.tool]]
+name = "mcp/claude/todo_read"
+description = "Claude Code TodoRead: reads the session to-do list."
+tags = ["local"]
+
+[[policy.tool]]
+name = "mcp/claude/ask_user_question"
+description = "Claude Code AskUserQuestion: asks the person a question."
+tags = ["local"]
+
+[[policy.tool]]
+name = "mcp/claude/enter_plan_mode"
+description = "Claude Code EnterPlanMode: switches to planning."
+tags = ["local"]
+
+[[policy.tool]]
+name = "mcp/claude/exit_plan_mode"
+description = "Claude Code ExitPlanMode: presents a plan for approval."
+tags = ["local"]
+
+[[policy.tool]]
+name = "mcp/claude/task_create"
+description = "Claude Code TaskCreate: adds a session task."
+tags = ["local"]
+
+[[policy.tool]]
+name = "mcp/claude/task_update"
+description = "Claude Code TaskUpdate: updates a session task."
+tags = ["local"]
+
+[[policy.tool]]
+name = "mcp/claude/task_list"
+description = "Claude Code TaskList: lists session tasks."
+tags = ["local"]
+
+[[policy.tool]]
+name = "mcp/claude/task_get"
+description = "Claude Code TaskGet: reads a session task."
+tags = ["local"]
+
+[[policy.tool]]
+name = "mcp/claude/skill"
+description = "Claude Code Skill: loads a local skill's instructions."
+tags = ["local"]
+
+[[policy.tool]]
+name = "mcp/claude/tool_search"
+description = "Claude Code ToolSearch: loads deferred tool schemas."
+tags = ["local"]
 
 # ---- wildcard: never a permissive fall-through; route through annotator ----
 

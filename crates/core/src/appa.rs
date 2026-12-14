@@ -62,7 +62,11 @@
 //! * `sanitizer = { kind = "outbound_dlp_v1", target = "search_query" |
 //!   "fetch_url", arguments = [...], from_audience = [...], to_audience =
 //!   "public", max_calls_per_turn = N }`: one of Redeye's built-in, pure
-//!   sanitizers ([`crate::sanitize`]). Every key is required. Any other
+//!   sanitizers ([`crate::sanitize`]). Every key is required but
+//!   `query_arguments`: 1 to `CHECKED_ARGUMENTS_MAX` more names, each
+//!   checked under the `search_query` rules whatever the `target` (a web
+//!   fetch's `prompt` beside its `url`), none also in `arguments`
+//!   (`bad-selector`). Any other
 //!   `kind` is `external-adapter`: a command, a URL or another name never
 //!   becomes a sanitizer. `arguments` is 1 to `CHECKED_ARGUMENTS_MAX` names
 //!   (`import-bound` outside it), kept as a sorted set; `from_audience` is 1
@@ -503,12 +507,27 @@ impl Cx {
         self.name(text, path)
     }
 
+    /// A sanitizer's argument-name list: 1 to `CHECKED_ARGUMENTS_MAX` names
+    /// (`import-bound` outside it), kept as a sorted set.
+    fn checked_names(&mut self, value: &Value, path: &str) -> Option<Vec<Name>> {
+        self.names(value, path).and_then(|names| {
+            if names.is_empty() || names.len() > CHECKED_ARGUMENTS_MAX {
+                self.refuse(RefusalKind::Bound, path);
+                None
+            } else {
+                Some(names)
+            }
+        })
+    }
+
     /// A `sanitizer` clause: every key required, each refused by name.
     fn sanitizer(&mut self, value: &Value, path: &str) -> Option<SanitizerClause> {
         let table = self.table(value, path)?;
         let mut kind = None;
         let mut target = None;
         let mut arguments = None;
+        let mut query_arguments: Option<Vec<Name>> = None;
+        let mut query_refused = false;
         let mut from_audience = None;
         let mut to_audience = None;
         let mut max_calls_per_turn = None;
@@ -539,15 +558,10 @@ impl Cx {
                         found
                     });
                 }
-                "arguments" => {
-                    arguments = self.names(value, &here).and_then(|names| {
-                        if names.is_empty() || names.len() > CHECKED_ARGUMENTS_MAX {
-                            self.refuse(RefusalKind::Bound, &here);
-                            None
-                        } else {
-                            Some(names)
-                        }
-                    });
+                "arguments" => arguments = self.checked_names(value, &here),
+                "query_arguments" => {
+                    query_arguments = self.checked_names(value, &here);
+                    query_refused = query_arguments.is_none();
                 }
                 "from_audience" => from_audience = self.crossing_entries(value, &here),
                 "to_audience" => {
@@ -589,10 +603,20 @@ impl Cx {
                 self.refuse(RefusalKind::MissingField, &format!("{path}.{key}"));
             }
         }
+        let arguments = arguments?;
+        if query_refused {
+            return None;
+        }
+        let query_arguments = query_arguments.unwrap_or_default();
+        if query_arguments.iter().any(|name| arguments.contains(name)) {
+            self.refuse(RefusalKind::BadSelector, &format!("{path}.query_arguments"));
+            return None;
+        }
         Some(SanitizerClause {
             kind: kind?,
             target: target?,
-            arguments: arguments?,
+            arguments,
+            query_arguments,
             from_audience: from_audience?,
             to_audience: to_audience?,
             max_calls_per_turn: max_calls_per_turn?,

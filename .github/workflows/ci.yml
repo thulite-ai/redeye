@@ -38,6 +38,19 @@ jobs:
       - name: Workspace tests (offline)
         run: cargo test --workspace --offline
 
+      # Hosted x86-64 runners always have AVX2 but not always AVX-512: run
+      # the AVX2 rows (and the VNNI row, which skips itself without VNNI)
+      # everywhere, and every AVX-512 row only when the CPU reports it.
+      - name: x86-64 SIMD parity rows (AVX2; AVX-512 when present)
+        run: |
+          grep -m1 -o -w -E 'avx2|avx512bw|avx512_vnni' /proc/cpuinfo | sort -u || true
+          cargo test -p redeye-simd --offline -- --ignored avx2 auto::row auto::avx512_vnni
+          if grep -q -w avx512bw /proc/cpuinfo; then
+            cargo test -p redeye-simd --offline -- --ignored
+          else
+            echo "runner has no AVX-512BW: AVX-512 rows skipped"
+          fi
+
       - name: Bare-metal no_std cross-target clippy
         run: |
           for tgt in x86_64-unknown-none aarch64-unknown-uefi aarch64-unknown-none-softfloat; do
@@ -60,5 +73,9 @@ jobs:
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets --offline -- -D warnings
 
-      - name: Workspace tests (offline, including NEON SIMD)
+      - name: Workspace tests (offline)
         run: cargo test --workspace --offline
+
+      - name: NEON SIMD parity rows (Apple Silicon)
+        # On arm64 only the NEON rows are compiled: every ignored test runs.
+        run: cargo test -p redeye-simd --offline -- --ignored

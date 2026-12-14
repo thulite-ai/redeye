@@ -160,9 +160,19 @@ pub(crate) fn format_explain(path: &str, ir: &PolicyIr) -> String {
                 .iter()
                 .map(redeye_core::name::Name::as_str)
                 .collect();
+            let queries: Vec<&str> = san
+                .query_arguments
+                .iter()
+                .map(redeye_core::name::Name::as_str)
+                .collect();
+            let query_note = if queries.is_empty() {
+                String::new()
+            } else {
+                format!(" + [{}] (search_query)", queries.join(", "))
+            };
             let _ = writeln!(
                 out,
-                "     sanitizer: {} ({}) on [{}], max {} calls/turn",
+                "     sanitizer: {} ({}) on [{}]{query_note}, max {} calls/turn",
                 san.kind.name(),
                 san.target.name(),
                 args.join(", "),

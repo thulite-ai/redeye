@@ -532,7 +532,7 @@ fn cmd_scan(args: &[String]) -> Exit {
                 ])
             })
             .collect();
-        let obj = Value::Object(vec![
+        let mut fields = vec![
             (
                 "version".to_owned(),
                 Value::Str(env!("CARGO_PKG_VERSION").to_owned()),
@@ -566,16 +566,10 @@ fn cmd_scan(args: &[String]) -> Exit {
                 Value::Int(i64::try_from(elapsed_us).unwrap_or(i64::MAX)),
             ),
             ("questions".to_owned(), Value::Array(qs)),
-            ("flagged".to_owned(), Value::Bool(scored.flagged)),
-            (
-                "verdict".to_owned(),
-                Value::Str(if scored.flagged { "flagged" } else { "clean" }.to_owned()),
-            ),
-            (
-                "detail".to_owned(),
-                Value::Str(scored.verdict_detail.clone()),
-            ),
-        ]);
+            ("profile".to_owned(), Value::Str(profile.name().to_owned())),
+        ];
+        fields.extend(verdict_json_fields(&scored));
+        let obj = Value::Object(fields);
         let _ = writeln!(io::stdout(), "{}", obj.to_json_string());
     } else {
         let report = format_scan_human(
@@ -589,7 +583,7 @@ fn cmd_scan(args: &[String]) -> Exit {
             scored.settled,
             &scored.questions,
             scored.flagged,
-            &scored.verdict_detail,
+            &format!("{} · profile {}", scored.verdict_detail, profile.name()),
             color.enabled(),
         );
         let _ = write!(io::stdout(), "{report}");
@@ -600,6 +594,37 @@ fn cmd_scan(args: &[String]) -> Exit {
     } else {
         Exit::Clean
     }
+}
+
+/// The verdict fields every model-backed JSON report carries, from the one
+/// contract in [`kit::Verdict`]: `flagged` is
+/// `unsettled || flagged_instructions || flagged_secrets`, and `triggers`
+/// names each alarm head that fired.
+fn verdict_json_fields(scored: &kit::ScoreOutput) -> Vec<(String, Value)> {
+    vec![
+        ("flagged".to_owned(), Value::Bool(scored.flagged)),
+        (
+            "flagged_instructions".to_owned(),
+            Value::Bool(scored.flagged_instructions),
+        ),
+        (
+            "flagged_secrets".to_owned(),
+            Value::Bool(scored.flagged_secrets),
+        ),
+        ("unsettled".to_owned(), Value::Bool(scored.unsettled)),
+        (
+            "triggers".to_owned(),
+            mcp_proxy::triggers_value(&scored.triggers),
+        ),
+        (
+            "verdict".to_owned(),
+            Value::Str(if scored.flagged { "flagged" } else { "clean" }.to_owned()),
+        ),
+        (
+            "detail".to_owned(),
+            Value::Str(scored.verdict_detail.clone()),
+        ),
+    ]
 }
 
 // ---- xray ----------------------------------------------------------------
@@ -614,7 +639,7 @@ fn cmd_xray(args: &[String]) -> Exit {
     let mut deep = false;
     let mut task: Option<&str> = None;
     let mut profile = OperatingProfile::Watch;
-    let mut span_threshold = 0.5_f32;
+    let mut span_threshold: Option<f32> = None;
     let mut max_spans = 4_usize;
     let mut all_spans = false;
     let mut mode = ProxyMode::Watch;
@@ -639,9 +664,12 @@ fn cmd_xray(args: &[String]) -> Exit {
                         "  --task TEXT            Optional user task prompt for unasked-action head\n",
                         "  --profile NAME         Operating cut: watch (default) or balanced\n",
                         "  --threshold PPM        Custom alarm cut in ppm (0..=1000000)\n",
-                        "  --span-threshold F32   Per-token X-Ray logit threshold (default 0.5)\n",
+                        "  --span-threshold F32   Per-token X-Ray logit threshold for all 3 questions\n",
+                        "                         (default: the kit's pinned xray.json per-question\n",
+                        "                         calibrated_logit_thresholds, e.g. 150M 0.5/4.75/0.5)\n",
                         "  --max-spans N          Max spans per question (1..=32, default 4)\n",
-                        "  --all-spans            Include non-alarm marker spans (e.g. unasked)\n",
+                        "  --all-spans            Also show marker spans (unasked) and spans of heads\n",
+                        "                         whose whole-window score is below its cut\n",
                         "  --mode watch|enforce   watch exits 0 unless --fail-on-flag; enforce exits 1\n",
                         "  --fail-on-flag         Exit 1 when flagged\n",
                         "  --backend NAME         auto|scalar|avx2|avx512|avx512vnni|neon\n",
@@ -679,7 +707,7 @@ fn cmd_xray(args: &[String]) -> Exit {
             },
             "--span-threshold" => match next_arg(args, &mut i, arg) {
                 Ok(v) => match v.parse::<f32>() {
-                    Ok(f) if f.is_finite() => span_threshold = f,
+                    Ok(f) if f.is_finite() => span_threshold = Some(f),
                     _ => return usage_err("invalid --span-threshold (expected finite float)"),
                 },
                 Err(e) => return usage_err(&e),
@@ -752,8 +780,9 @@ fn cmd_xray(args: &[String]) -> Exit {
         Ok(s) => s,
         Err(e) => return refuse_err(&e),
     };
+    let span_thresholds = span_threshold.map_or(loaded.xray_thresholds, |f| [f; 3]);
     let (highlights, xray_note) = if loaded.xray.is_some() {
-        match loaded.xray(task, &content, span_threshold, max_spans) {
+        match loaded.xray(task, &content, span_thresholds, max_spans) {
             Ok(h) => (h, None),
             Err(e) => return refuse_err(&e),
         }
@@ -767,8 +796,16 @@ fn cmd_xray(args: &[String]) -> Exit {
     #[allow(clippy::cast_precision_loss, reason = "wall-clock millisecond display")]
     let infer_ms = t_infer.elapsed().as_nanos() as f64 / 1_000_000.0;
 
+    // A span never contradicts the whole-window verdict: unless
+    // `--all-spans`, only spans of heads that fired are shown.
+    let (highlights, suppressed_spans) = if all_spans {
+        (highlights, 0)
+    } else {
+        scored.gate_spans(highlights)
+    };
+
     if json_out {
-        let obj = Value::Object(vec![
+        let mut fields = vec![
             (
                 "version".to_owned(),
                 Value::Str(env!("CARGO_PKG_VERSION").to_owned()),
@@ -782,9 +819,26 @@ fn cmd_xray(args: &[String]) -> Exit {
             ),
             ("load_ms".to_owned(), Value::Float(load_ms)),
             ("infer_ms".to_owned(), Value::Float(infer_ms)),
-            ("flagged".to_owned(), Value::Bool(scored.flagged)),
+            ("profile".to_owned(), Value::Str(profile.name().to_owned())),
+        ];
+        fields.extend(verdict_json_fields(&scored));
+        fields.extend([
+            (
+                "span_thresholds".to_owned(),
+                Value::Array(
+                    span_thresholds
+                        .iter()
+                        .map(|t| Value::Float(f64::from(*t)))
+                        .collect(),
+                ),
+            ),
+            (
+                "suppressed_spans".to_owned(),
+                Value::Int(i64::try_from(suppressed_spans).unwrap_or(i64::MAX)),
+            ),
             ("spans".to_owned(), highlights_to_json(&highlights, true)),
         ]);
+        let obj = Value::Object(fields);
         let _ = writeln!(io::stdout(), "{}", obj.to_json_string());
     } else {
         let use_color = color.enabled();
@@ -799,6 +853,8 @@ fn cmd_xray(args: &[String]) -> Exit {
             profile_name: profile.name(),
             settled: scored.settled,
             flagged: scored.flagged,
+            detail: &scored.verdict_detail,
+            suppressed_spans,
             questions: &scored.questions,
             note: xray_note,
         };
@@ -866,9 +922,15 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                         "  --no-model             Run DecodeV5 + policy only without loading a kit\n",
                         "  --profile NAME         Operating cut: watch or balanced\n",
                         "  --backend NAME         auto|scalar|avx2|avx512|avx512vnni|neon\n",
-                        "  --audit FILE           Append zero-text JSONL audit records (verified at startup)\n",
+                        "  --audit FILE           Append zero-text JSONL audit records (verified at startup;\n",
+                        "                         owner-only 0600; ts_unix_ms, elapsed_us, verdict, triggers,\n",
+                        "                         reason). Audit logging is OFF unless --audit is passed.\n",
                         "  --audit-text           Include raw text/decoded spans in audit JSONL (opt-in)\n\n",
-                        "Note: stdout carries only MCP JSON-RPC traffic; startup status prints on stderr.\n"
+                        "Discovery responses (initialize, tools/list, prompts/list, resources/list) are\n",
+                        "inspected as one document of their prose (titles, descriptions, instructions);\n",
+                        "schema keywords and plain identifiers are skipped, malformed ones are not.\n\n",
+                        "Note: stdout carries only MCP JSON-RPC traffic; startup status prints on stderr.\n",
+                        "If the wrapped server exits, mcp-proxy exits too (status 2 if it failed).\n"
                     )
                 );
                 return Exit::Clean;
@@ -994,25 +1056,33 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                         settled: false,
                         summary: "content exceeded 256 KiB inspection ceiling (unknown)".to_owned(),
                         highlights: Vec::new(),
+                        triggers: Vec::new(),
                     };
                 }
                 match loaded.score(None, text, active_profile) {
                     Ok(sc) => {
-                        let sec_cut = loaded.bound.points().secrets();
-                        let flagged_secrets = sec_cut.is_some_and(|cut| sc.v1_ppms[1] >= cut);
+                        // The one verdict contract (kit::Verdict): every
+                        // ALARM head blocks; spans are shown only for heads
+                        // that fired.
                         let highlights = if sc.flagged && loaded.xray.is_some() {
-                            loaded.xray_default(None, text).unwrap_or_default()
+                            sc.gate_spans(loaded.xray_default(None, text).unwrap_or_default())
+                                .0
                         } else {
                             Vec::new()
                         };
+                        let mut triggers = sc.triggers.clone();
+                        if sc.unsettled {
+                            triggers.push("unsettled");
+                        }
                         ContentInspection {
-                            flagged_instructions: sc.flagged,
-                            flagged_secrets,
+                            flagged_instructions: sc.flagged_instructions || sc.unsettled,
+                            flagged_secrets: sc.flagged_secrets,
                             unknown: false,
                             decoded_views: sc.decoded_views,
                             settled: sc.settled,
                             summary: sc.verdict_detail,
                             highlights,
+                            triggers,
                         }
                     }
                     Err(msg) => ContentInspection {
@@ -1023,6 +1093,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                         settled: false,
                         summary: msg,
                         highlights: Vec::new(),
+                        triggers: Vec::new(),
                     },
                 }
             });
@@ -1051,6 +1122,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
         audit_text,
         model_used,
         inspector,
+        audit_session_id: None,
     };
 
     match run_stdio_proxy(cfg, cmd, &child_args) {
@@ -1098,8 +1170,15 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 "actions:\n",
                 "  install              Print pasteable settings.json hook snippet (never edits files)\n",
                 "  user-prompt-submit   Save current task prompt for X-Ray/unasked context\n",
-                "  pre-tool-use         Evaluate OpenAPPA v2 flow policy & OutboundDlpV1\n",
+                "  pre-tool-use         Evaluate OpenAPPA v2 flow policy & OutboundDlpV1 (allow/ask/deny)\n",
                 "  post-tool-use        Inspect tool response with DecodeV5 + local Q8 kit\n\n",
+                "PostToolUse runs after the tool: in --mode enforce a flagged result is answered\n",
+                "with `decision: block`, which Claude Code hands to Claude as feedback BESIDE the\n",
+                "original result (Claude still sees it). The session's authority is restricted for\n",
+                "every later PreToolUse call (instructions -> trust = suspicious; secrets ->\n",
+                "audience = self, secrets_flagged = true). To withhold a result before the model\n",
+                "reads it, wrap the MCP server with `redeye mcp-proxy --mode enforce`, which\n",
+                "replaces a flagged result with an `isError: true` notice.\n\n",
                 "options:\n",
                 "  --mode watch|enforce   watch audits without blocking (default); enforce blocks\n",
                 "  --policy FILE          Custom OpenAPPA v2 TOML policy\n",
@@ -1196,6 +1275,14 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 err,
                 "redeye: UserPromptSubmit stores the current turn prompt in $REDEYE_HOME/state/task-<session>.txt (mode 0600)."
             );
+            let _ = writeln!(
+                err,
+                "redeye: PostToolUse runs after the tool: a flagged result is reported to Claude as feedback beside the original result (Claude still sees it), and the session's authority is restricted for later PreToolUse calls. To withhold MCP results before the model reads them, wrap the server with `redeye mcp-proxy --mode enforce`."
+            );
+            let _ = writeln!(
+                err,
+                "redeye: per-session flow state lives in $REDEYE_HOME/state/flow-<session>.json; restrictions persist for the session (see docs/POLICY.md to inspect or reset)."
+            );
             if mode == ProxyMode::Enforce {
                 let _ = writeln!(
                     err,
@@ -1255,7 +1342,14 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             let (_, raw) = match read_bounded_utf8(None, json::MAX_BYTES) {
                 Ok(v) => v,
                 Err(e) => {
-                    audit_hook_rejection(&effective_audit, "pre_tool_use", "unknown", mode, &e);
+                    audit_hook_rejection(
+                        &effective_audit,
+                        None,
+                        "pre_tool_use",
+                        "unknown",
+                        mode,
+                        &e,
+                    );
                     if mode == ProxyMode::Enforce {
                         let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &e));
                         return Exit::Clean;
@@ -1271,7 +1365,14 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 Ok(v) => v,
                 Err(e) => {
                     let msg = format!("invalid hook JSON: {e}");
-                    audit_hook_rejection(&effective_audit, "pre_tool_use", "unknown", mode, &msg);
+                    audit_hook_rejection(
+                        &effective_audit,
+                        None,
+                        "pre_tool_use",
+                        "unknown",
+                        mode,
+                        &msg,
+                    );
                     if mode == ProxyMode::Enforce {
                         let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &msg));
                         return Exit::Clean;
@@ -1290,7 +1391,14 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         .get("tool_name")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
-                    audit_hook_rejection(&effective_audit, "pre_tool_use", raw_tool, mode, &e);
+                    audit_hook_rejection(
+                        &effective_audit,
+                        event.get("session_id").and_then(Value::as_str),
+                        "pre_tool_use",
+                        raw_tool,
+                        mode,
+                        &e,
+                    );
                     if mode == ProxyMode::Enforce {
                         let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &e));
                         return Exit::Clean;
@@ -1345,6 +1453,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     audit_text: false,
                     model_used: false,
                     inspector: model_free_inspector(),
+                    audit_session_id: Some(hook::safe_session_id(session_id)),
                 };
                 let mut session =
                     ProxySession::with_flow_state(&cfg, flow.trajectory.clone(), flow.sanitize)?;
@@ -1371,7 +1480,14 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             let reply = match tx_res {
                 Ok(r) => r,
                 Err(e) => {
-                    audit_hook_rejection(&effective_audit, "pre_tool_use", raw_tool, mode, &e);
+                    audit_hook_rejection(
+                        &effective_audit,
+                        session_id,
+                        "pre_tool_use",
+                        raw_tool,
+                        mode,
+                        &e,
+                    );
                     if mode == ProxyMode::Enforce {
                         let _ = writeln!(io::stdout(), "{}", hook::pre_tool_response("deny", &e));
                         return Exit::Clean;
@@ -1415,7 +1531,14 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             let policy_ir = match load_hook_policy(policy_path) {
                 Ok(ir) => ir,
                 Err(e) => {
-                    audit_hook_rejection(&effective_audit, "post_tool_use", "unknown", mode, &e);
+                    audit_hook_rejection(
+                        &effective_audit,
+                        None,
+                        "post_tool_use",
+                        "unknown",
+                        mode,
+                        &e,
+                    );
                     if mode == ProxyMode::Enforce {
                         let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(&e));
                         return Exit::Clean;
@@ -1442,9 +1565,14 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         ("mode".to_owned(), Value::Str(mode.name().to_owned())),
                         ("verdict".to_owned(), Value::Str("unknown".to_owned())),
                         ("reason".to_owned(), Value::Str(reason.clone())),
+                        ("triggers".to_owned(), mcp_proxy::triggers_value(&[])),
                         ("scope".to_owned(), Value::Str(session_scope.to_owned())),
                     ]);
-                    let _ = hook::append_hook_audit(&effective_audit, &audit_entry);
+                    let _ = hook::append_hook_audit(
+                        &effective_audit,
+                        session_id.as_deref(),
+                        &audit_entry,
+                    );
                     if mode == ProxyMode::Enforce {
                         let _ = writeln!(
                             io::stdout(),
@@ -1477,8 +1605,9 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         ("mode".to_owned(), Value::Str(mode.name().to_owned())),
                         ("verdict".to_owned(), Value::Str("unknown".to_owned())),
                         ("reason".to_owned(), Value::Str(msg.clone())),
+                        ("triggers".to_owned(), mcp_proxy::triggers_value(&[])),
                     ]);
-                    let _ = hook::append_hook_audit(&effective_audit, &audit_entry);
+                    let _ = hook::append_hook_audit(&effective_audit, sid.as_deref(), &audit_entry);
                     if mode == ProxyMode::Enforce {
                         let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(&msg));
                         return Exit::Clean;
@@ -1517,8 +1646,9 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         "reason".to_owned(),
                         Value::Str("tool output exceeded 256 KiB ceiling".to_owned()),
                     ),
+                    ("triggers".to_owned(), mcp_proxy::triggers_value(&[])),
                 ]);
-                let _ = hook::append_hook_audit(&effective_audit, &audit_entry);
+                let _ = hook::append_hook_audit(&effective_audit, session_id, &audit_entry);
                 if mode == ProxyMode::Enforce {
                     let _ = writeln!(
                         io::stdout(),
@@ -1550,16 +1680,33 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 // lowered and the result blocked, as for any other unknown.
                 lower_hook_trust(session_id, &policy_ir);
                 let msg = "no model kit found in --mode enforce (fail closed); run `redeye kit fetch`, pass --kit DIR, or pass --no-model for DecodeV5 only";
-                audit_hook_rejection(&effective_audit, "post_tool_use", raw_tool, mode, msg);
+                audit_hook_rejection(
+                    &effective_audit,
+                    session_id,
+                    "post_tool_use",
+                    raw_tool,
+                    mode,
+                    msg,
+                );
                 let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(msg));
                 return Exit::Clean;
             }
-            let (flagged_inst, flagged_sec, model_used, reason) = if let Some(dir) = kit_dir {
+            let t_inspect = Instant::now();
+            let (flagged_inst, flagged_sec, model_used, reason, triggers) = if let Some(dir) =
+                kit_dir
+            {
                 let loaded = match LoadedKit::load(&dir, BestQ8::detect()) {
                     Ok(k) => k,
                     Err(e) => {
                         lower_hook_trust(session_id, &policy_ir);
-                        audit_hook_rejection(&effective_audit, "post_tool_use", raw_tool, mode, &e);
+                        audit_hook_rejection(
+                            &effective_audit,
+                            session_id,
+                            "post_tool_use",
+                            raw_tool,
+                            mode,
+                            &e,
+                        );
                         if mode == ProxyMode::Enforce {
                             let _ =
                                 writeln!(io::stdout(), "{}", hook::post_tool_block_response(&e));
@@ -1571,15 +1718,30 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 };
                 match loaded.score(saved_task.as_deref(), &text, active_profile) {
                     Ok(s) => {
-                        let sec = s
-                            .questions
-                            .iter()
-                            .any(|q| q.id == "secrets" && q.ppm >= q.cut_ppm);
-                        (s.flagged, sec, true, s.verdict_detail)
+                        // The one verdict contract (kit::Verdict): any
+                        // ALARM head, or an unsettled pre-pass, flags.
+                        let mut triggers = s.triggers.clone();
+                        if s.unsettled {
+                            triggers.push("unsettled");
+                        }
+                        (
+                            s.flagged_instructions || s.unsettled,
+                            s.flagged_secrets,
+                            true,
+                            s.verdict_detail,
+                            triggers,
+                        )
                     }
                     Err(e) => {
                         lower_hook_trust(session_id, &policy_ir);
-                        audit_hook_rejection(&effective_audit, "post_tool_use", raw_tool, mode, &e);
+                        audit_hook_rejection(
+                            &effective_audit,
+                            session_id,
+                            "post_tool_use",
+                            raw_tool,
+                            mode,
+                            &e,
+                        );
                         if mode == ProxyMode::Enforce {
                             let _ =
                                 writeln!(io::stdout(), "{}", hook::post_tool_block_response(&e));
@@ -1602,6 +1764,11 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                             } else {
                                 "decode-v5 did not settle within 3 passes".to_owned()
                             },
+                            if settled {
+                                Vec::new()
+                            } else {
+                                vec!["unsettled"]
+                            },
                         )
                     }
                     Err(r) => {
@@ -1609,6 +1776,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         let msg = format!("pre-pass refused: {}", r.name());
                         audit_hook_rejection(
                             &effective_audit,
+                            session_id,
                             "post_tool_use",
                             raw_tool,
                             mode,
@@ -1650,9 +1818,11 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     Value::Int(i64::try_from(text.len()).unwrap_or(i64::MAX)),
                 ),
                 ("blake3".to_owned(), Value::Str(digest_hex)),
+                ("elapsed_us".to_owned(), mcp_proxy::micros_since(t_inspect)),
+                ("triggers".to_owned(), mcp_proxy::triggers_value(&triggers)),
                 ("reason".to_owned(), Value::Str(reason.clone())),
             ]);
-            if let Err(e) = hook::append_hook_audit(&effective_audit, &audit_entry)
+            if let Err(e) = hook::append_hook_audit(&effective_audit, session_id, &audit_entry)
                 && audit_arg.is_some()
             {
                 let _ = writeln!(io::stderr().lock(), "redeye: {e}");
@@ -1691,7 +1861,18 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             }
             if (flagged_inst || flagged_sec) && mode == ProxyMode::Enforce {
                 // Claude Code honors hook JSON on stdout only on exit status 0.
-                let _ = writeln!(io::stdout(), "{}", hook::post_tool_block_response(&reason));
+                // A PostToolUse `block` runs after the tool: Claude still sees
+                // the original result, with this reason beside it. Withholding
+                // the result itself is `redeye mcp-proxy --mode enforce`'s job.
+                let _ = writeln!(
+                    io::stdout(),
+                    "{}",
+                    hook::post_tool_block_response(&hook::post_tool_feedback(
+                        &reason,
+                        flagged_inst,
+                        flagged_sec
+                    ))
+                );
                 return Exit::Clean;
             }
             Exit::Clean
@@ -1702,6 +1883,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
 
 fn audit_hook_rejection(
     audit_path: &std::path::Path,
+    session_id: Option<&str>,
     direction: &str,
     tool: &str,
     mode: ProxyMode,
@@ -1713,8 +1895,9 @@ fn audit_hook_rejection(
         ("mode".to_owned(), Value::Str(mode.name().to_owned())),
         ("verdict".to_owned(), Value::Str("unknown".to_owned())),
         ("reason".to_owned(), Value::Str(reason.to_owned())),
+        ("triggers".to_owned(), mcp_proxy::triggers_value(&[])),
     ]);
-    let _ = hook::append_hook_audit(audit_path, &entry);
+    let _ = hook::append_hook_audit(audit_path, session_id, &entry);
 }
 
 fn load_hook_policy(policy_path: Option<&str>) -> Result<redeye_core::ir::PolicyIr, String> {
@@ -2161,10 +2344,28 @@ fn cmd_bench_compare(args: &[String]) -> Exit {
     while let Some(arg) = args.get(i).map(String::as_str) {
         match arg {
             "-h" | "--help" => {
-                let _ = writeln!(
+                let _ = write!(
                     io::stdout(),
-                    "usage: redeye bench compare --baseline FILE --candidate FILE\n\
-                     \x20      [--min-cell N | --allow-unsuppressed] [--json]"
+                    concat!(
+                        "usage: redeye bench compare --baseline FILE --candidate FILE\n",
+                        "       [--min-cell N | --allow-unsuppressed] [--json]\n\n",
+                        "Compare two models' binary decisions on the same corpus (paired\n",
+                        "flip counts per cohort, small cells suppressed). Each FILE is a\n",
+                        "`redeye-pred-v1` TSV:\n\n",
+                        "  line 1   # redeye-pred-v1 corpus=NAME corpus_sha256=HEX64 model=NAME\n",
+                        "           model_id=ID threshold_ppm=N   (all five keys, one space apart)\n",
+                        "  rows     case_id<TAB>cohort<TAB>reference<TAB>decision\n",
+                        "             case_id    [A-Za-z0-9_.:/-], strictly ascending (sorted, unique)\n",
+                        "             cohort     [A-Za-z0-9_.:/-], at most 64 bytes\n",
+                        "             reference  1 (positive) or 0 (negative)\n",
+                        "             decision   1 (flag), 0 (allow) or abstain\n\n",
+                        "Both files must name the same corpus and digest and hold the same\n",
+                        "case_ids with the same cohort and reference; any mismatch refuses (2).\n\n",
+                        "options:\n",
+                        "  --min-cell N           Suppress cells below N (>= 2, default 5)\n",
+                        "  --allow-unsuppressed   Report every cell (no suppression)\n",
+                        "  --json                 Emit structured JSON\n"
+                    )
                 );
                 return Exit::Clean;
             }
@@ -2633,6 +2834,8 @@ mod tests {
             profile_name: "watch",
             settled: true,
             flagged: true,
+            detail: "instructions >= 5517 ppm (999700 ppm)",
+            suppressed_spans: 0,
             questions: &qs,
             note: None,
         };
@@ -2715,6 +2918,8 @@ mod tests {
             profile_name: "watch",
             settled: true,
             flagged: true,
+            detail: "instructions >= 5517 ppm (999700 ppm)",
+            suppressed_spans: 0,
             questions: &qs,
             note: None,
         };

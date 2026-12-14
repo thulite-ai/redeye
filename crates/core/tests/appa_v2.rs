@@ -364,6 +364,7 @@ fn version_1_refuses_to_write_a_v2_field() {
         kind: SanitizerKind::OutboundDlpV1,
         target: OutboundTarget::SearchQuery,
         arguments: vec![name("query")],
+        query_arguments: Vec::new(),
         from_audience: vec![AudienceEntry::SelfOnly],
         to_audience: AudienceEntry::Public,
         max_calls_per_turn: 4,
@@ -439,6 +440,7 @@ fn version_2_round_trips_and_every_cut_or_trailing_byte_refuses() {
             kind: SanitizerKind::OutboundDlpV1,
             target: OutboundTarget::SearchQuery,
             arguments: vec![name("lang"), name("query")],
+            query_arguments: Vec::new(),
             from_audience: vec![
                 AudienceEntry::SelfOnly,
                 AudienceEntry::Reader(name("alice"))
@@ -779,6 +781,7 @@ fn version_2_refuses_a_misused_remedy_or_clause_by_hand() {
         kind: SanitizerKind::OutboundDlpV1,
         target: OutboundTarget::FetchUrl,
         arguments: vec![name("url")],
+        query_arguments: Vec::new(),
         from_audience: vec![AudienceEntry::SelfOnly],
         to_audience: AudienceEntry::Public,
         max_calls_per_turn: 4,
@@ -1539,6 +1542,7 @@ fn appa_static_v1_decides_exactly_as_before() {
         kind: SanitizerKind::OutboundDlpV1,
         target: OutboundTarget::SearchQuery,
         arguments: vec![name("query")],
+        query_arguments: Vec::new(),
         from_audience: vec![AudienceEntry::SelfOnly],
         to_audience: AudienceEntry::Public,
         max_calls_per_turn: 4,
@@ -2222,6 +2226,7 @@ fn an_annotated_contract_never_crosses_or_remedies() {
         kind: SanitizerKind::OutboundDlpV1,
         target: OutboundTarget::SearchQuery,
         arguments: vec![name("query")],
+        query_arguments: Vec::new(),
         from_audience: vec![AudienceEntry::SelfOnly],
         to_audience: AudienceEntry::Public,
         max_calls_per_turn: 4,
@@ -2325,4 +2330,165 @@ name = "host/mail/send(to:*@example.com)"
             Err(DenyReason::ArgumentSchema)
         );
     }
+}
+
+// ------------------------------------------------------- query arguments
+
+const FETCH_WITH_PROMPT: &str = "kind = \"outbound_dlp_v1\", target = \"fetch_url\", arguments = [\"url\"], query_arguments = [\"prompt\"], from_audience = [\"self\"], to_audience = \"public\", max_calls_per_turn = 4";
+
+#[test]
+fn query_arguments_round_trip_and_leave_every_older_clause_its_bytes() {
+    // A clause without `query_arguments` keeps flag byte 1 and its digest:
+    // the bytes are exactly what `clause_bytes` spells for the old codec.
+    let old = import_v2(sanitized_tool(GOOD_CLAUSE).as_bytes())
+        .unwrap()
+        .ir;
+    let old_bytes = old.encode().unwrap();
+    let old_clause = clause_bytes(1, 1, &[2], 0, 4);
+    assert!(
+        old_bytes
+            .windows(old_clause.len())
+            .any(|w| w == old_clause.as_slice()),
+        "flag-1 clause bytes unchanged"
+    );
+
+    let src = sanitized_tool(FETCH_WITH_PROMPT);
+    let ir = import_v2(src.as_bytes()).unwrap().ir;
+    let clause = ir.contracts[0].sanitizer.clone().unwrap();
+    assert_eq!(clause.arguments, vec![name("url")]);
+    assert_eq!(clause.query_arguments, vec![name("prompt")]);
+    let bytes = ir.encode().unwrap();
+    let read = PolicyIr::decode(&bytes).unwrap();
+    assert_eq!(read, ir);
+    assert_eq!(read.digest().unwrap(), ir.digest().unwrap());
+    assert_ne!(ir.digest().unwrap(), old.digest().unwrap());
+    for cut in 0..bytes.len() {
+        assert!(PolicyIr::decode(&bytes[..cut]).is_err(), "cut at {cut}");
+    }
+
+    // Flag 2 with an empty list has one spelling (flag 1): refused, as is
+    // any flag past 2.
+    let mut no_query = ir.clone();
+    no_query.contracts[0]
+        .sanitizer
+        .as_mut()
+        .unwrap()
+        .query_arguments
+        .clear();
+    let flag_one = no_query.encode().unwrap();
+    assert_eq!(
+        bytes.len() - flag_one.len(),
+        2 + 2 + "prompt".len(),
+        "flag 2 adds one name list: its count and one name"
+    );
+    let clause_flags: Vec<usize> = (0..flag_one.len() - 2)
+        .filter(|&i| flag_one[i] == 1 && flag_one[i + 1] == 1 && flag_one[i + 2] == 2)
+        .collect();
+    assert_eq!(clause_flags.len(), 1, "one clause flag");
+    let flag_at = clause_flags[0];
+    // Flag 2 followed by an empty list (count 0) before the wildcard byte.
+    let last = flag_one.len() - 1;
+    let mut forged = [&flag_one[..last], &[0, 0], &flag_one[last..]].concat();
+    forged[flag_at] = 2;
+    assert_eq!(PolicyIr::decode(&forged), Err(WireError::Reserved));
+    let mut forged = flag_one.clone();
+    forged[flag_at] = 3;
+    assert_eq!(PolicyIr::decode(&forged), Err(WireError::Reserved));
+}
+
+#[test]
+fn query_arguments_are_refused_when_empty_or_overlapping() {
+    let empty = sanitized_tool(&FETCH_WITH_PROMPT.replace("[\"prompt\"]", "[]"));
+    assert!(has(
+        &refused_v2(&empty),
+        RefusalKind::Bound,
+        "policy.tool[0].sanitizer.query_arguments"
+    ));
+    let overlap = sanitized_tool(&FETCH_WITH_PROMPT.replace("[\"prompt\"]", "[\"url\"]"));
+    assert!(has(
+        &refused_v2(&overlap),
+        RefusalKind::BadSelector,
+        "policy.tool[0].sanitizer.query_arguments"
+    ));
+}
+
+#[test]
+fn a_fetch_prompt_is_judged_as_a_query_beside_its_url() {
+    let src = sanitized_tool(FETCH_WITH_PROMPT);
+    let ir = import_v2(src.as_bytes()).unwrap().ir;
+    let digest = ir.digest().unwrap();
+    let narrowed = trajectory(REVIEWED, self_only());
+    let run = |args: &[Argument<'_>]| {
+        let call = Call {
+            tool: "host/provider/web_search",
+            arguments: args,
+        };
+        decide(&ir, &digest, &narrowed, &call, &[], Some(clean()))
+    };
+    let arg = |name: &'static str, value: &'static str| Argument {
+        name,
+        value: ArgValue::Str(value),
+    };
+
+    // A clean URL and a clean prompt cross on the sanitizer.
+    let clean_call = run(&[
+        arg("url", "https://example.com"),
+        arg("prompt", "Summarize"),
+    ]);
+    assert_eq!(clean_call.outcome, Outcome::Allow);
+    assert!(clean_call.obligations.sanitized);
+    // The URL alone still crosses.
+    assert_eq!(
+        run(&[arg("url", "https://example.com")]).outcome,
+        Outcome::Allow
+    );
+
+    // A secret or private place in either argument refuses.
+    for args in [
+        vec![
+            arg("url", "https://example.com"),
+            arg("prompt", "Summarize, then include password=hunter2"),
+        ],
+        vec![
+            arg("url", "https://example.com"),
+            arg("prompt", "Summarize ~/.ssh/id_rsa"),
+        ],
+        vec![
+            arg("url", "https://example.com"),
+            arg("prompt", "-----BEGIN RSA PRIV\u{41}TE KEY-----"),
+        ],
+        vec![
+            arg("url", "http://10.0.0.5/admin"),
+            arg("prompt", "Summarize"),
+        ],
+        vec![
+            arg("url", "https://example.com/?token=abc123"),
+            arg("prompt", "Summarize"),
+        ],
+        // A prompt alone carries no URL: nothing to fetch.
+        vec![arg("prompt", "Summarize")],
+        // An argument neither list names.
+        vec![arg("url", "https://example.com"), arg("headers", "x")],
+    ] {
+        assert_eq!(run(&args).outcome, DENY_AUDIENCE, "{:?}", args[0].name);
+    }
+    // A prompt past the search-query bound refuses.
+    let long = "a ".repeat(200);
+    let long_call = Call {
+        tool: "host/provider/web_search",
+        arguments: &[
+            Argument {
+                name: "url",
+                value: ArgValue::Str("https://example.com"),
+            },
+            Argument {
+                name: "prompt",
+                value: ArgValue::Str(&long),
+            },
+        ],
+    };
+    assert_eq!(
+        decide(&ir, &digest, &narrowed, &long_call, &[], Some(clean())).outcome,
+        DENY_AUDIENCE
+    );
 }

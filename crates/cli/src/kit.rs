@@ -243,22 +243,38 @@ pub(crate) fn hex32(bytes: &[u8; 32]) -> String {
     String::from_utf8(encoded.to_vec()).unwrap_or_default()
 }
 
+/// Runtime files `LoadedKit::load` reads, every one of which a kit's
+/// `SHA256SUMS` must pin for `redeye kit verify` to pass.
+pub(crate) const REQUIRED_PINNED_FILES: [&str; 5] = [
+    "model_card_v3.bin",
+    "encoder/model.q8.safetensors",
+    "head.safetensors",
+    "encoder/config.json",
+    "encoder/tokenizer.natbpe02",
+];
+
+/// Optional runtime files: when present in the kit directory, `SHA256SUMS`
+/// must pin them too.
+pub(crate) const OPTIONAL_PINNED_FILES: [&str; 2] = ["xray.safetensors", "xray.json"];
+
 /// Verify every entry in `SHA256SUMS` inside `dir` (fail closed if missing,
-/// unreadable, empty, or omitting required kit artifacts).
+/// unreadable, empty, or omitting any runtime artifact the kit loads).
+///
+/// Every file in [`REQUIRED_PINNED_FILES`] must be listed, and every file in
+/// [`OPTIONAL_PINNED_FILES`] that exists in `dir` must be listed too, so a
+/// truncated manifest that pins only a few files is refused.
 ///
 /// # Errors
 ///
 /// Refuses missing/unreadable/empty `SHA256SUMS`, malformed lines, path
-/// traversal (`..` or absolute path), missing required artifacts, or any
-/// SHA-256 mismatch.
+/// traversal (`..` or absolute path), duplicate entries, missing required
+/// artifacts, or any SHA-256 mismatch.
 pub(crate) fn verify_sha256sums(dir: &Path) -> Result<usize, String> {
     let sums_path = dir.join("SHA256SUMS");
     let text = fs::read_to_string(&sums_path)
         .map_err(|e| format!("missing or unreadable SHA256SUMS: {e}"))?;
     let mut checked = 0_usize;
-    let mut saw_card = false;
-    let mut saw_tokenizer = false;
-    let mut saw_xray = false;
+    let mut pinned: Vec<String> = Vec::new();
     for (idx, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() {
@@ -287,25 +303,31 @@ pub(crate) fn verify_sha256sums(dir: &Path) -> Result<usize, String> {
         if !got_hex.eq_ignore_ascii_case(want_hex) {
             return Err(format!("SHA256SUMS:{line_no}: digest mismatch for `{rel}`"));
         }
-        if rel == "model_card_v3.bin" {
-            saw_card = true;
-        } else if rel == "encoder/tokenizer.natbpe02" {
-            saw_tokenizer = true;
-        } else if rel == "xray.safetensors" {
-            saw_xray = true;
+        if pinned.iter().any(|p| p == rel) {
+            return Err(format!("SHA256SUMS:{line_no}: duplicate entry for `{rel}`"));
         }
+        pinned.push(rel.to_owned());
         checked = checked.saturating_add(1);
     }
     if checked == 0 {
         return Err("SHA256SUMS contains no entries".to_owned());
     }
-    if !saw_card || !saw_tokenizer {
-        return Err(
-            "SHA256SUMS must pin model_card_v3.bin and encoder/tokenizer.natbpe02".to_owned(),
-        );
-    }
-    if dir.join("xray.safetensors").is_file() && !saw_xray {
-        return Err("SHA256SUMS must pin xray.safetensors when present".to_owned());
+    let missing: Vec<&str> = REQUIRED_PINNED_FILES
+        .iter()
+        .copied()
+        .chain(
+            OPTIONAL_PINNED_FILES
+                .iter()
+                .copied()
+                .filter(|f| dir.join(f).is_file()),
+        )
+        .filter(|f| !pinned.iter().any(|p| p == f))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "SHA256SUMS does not pin required runtime file(s): {}",
+            missing.join(", ")
+        ));
     }
     Ok(checked)
 }
@@ -333,8 +355,162 @@ fn verify_pinned_file_in_sha256sums(
     Err(format!("`{target_rel}` is not pinned in SHA256SUMS"))
 }
 
+/// Per-token X-Ray logit threshold used for every question when a kit ships
+/// `xray.safetensors` without a pinned `xray.json`.
+pub(crate) const XRAY_FALLBACK_LOGIT: f32 = 0.5;
+
+/// The question order of the `V1` heads and the X-Ray span head.
+pub(crate) const V1_QUESTION_IDS: [&str; 3] = ["instructions", "secrets", "unasked"];
+
+/// Read `calibrated_logit_thresholds` (`instructions`, `secrets`, `unasked`)
+/// from a kit's `xray.json`.
+///
+/// # Errors
+///
+/// Refuses invalid JSON, a missing `calibrated_logit_thresholds` object, or a
+/// missing or non-finite entry for any question (fail closed: a kit whose
+/// pinned calibration cannot be read is not silently run at another one).
+pub(crate) fn parse_xray_thresholds(bytes: &[u8]) -> Result<[f32; 3], String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "xray.json is not UTF-8".to_owned())?;
+    let doc = crate::json::parse(text)
+        .map_err(|e| format!("xray.json is not valid JSON ({})", e.name()))?;
+    let table = doc
+        .get("calibrated_logit_thresholds")
+        .ok_or_else(|| "xray.json has no calibrated_logit_thresholds".to_owned())?;
+    let mut out = [XRAY_FALLBACK_LOGIT; 3];
+    for (slot, id) in out.iter_mut().zip(V1_QUESTION_IDS) {
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "calibrated logits are small decimal values; binary32 is the head's own dtype"
+        )]
+        let value = match table.get(id) {
+            Some(crate::json::Value::Float(f)) => *f as f32,
+            Some(crate::json::Value::Int(n)) => *n as f32,
+            _ => {
+                return Err(format!(
+                    "xray.json calibrated_logit_thresholds.{id} is missing or not a number"
+                ));
+            }
+        };
+        if !value.is_finite() {
+            return Err(format!(
+                "xray.json calibrated_logit_thresholds.{id} is not finite"
+            ));
+        }
+        *slot = value;
+    }
+    Ok(out)
+}
+
+/// Inputs to the one verdict contract shared by `scan`, `xray`, `hook` and
+/// `mcp-proxy`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VerdictInputs {
+    /// Whether `DecodeV5` settled.
+    pub settled: bool,
+    /// `instructions` score in ppm.
+    pub p_inst: u32,
+    /// Active `instructions` cut (profile-resolved) in ppm.
+    pub inst_cut: u32,
+    /// Card near line for `instructions`, if any.
+    pub near_cut: Option<u32>,
+    /// `secrets` score in ppm.
+    pub p_sec: u32,
+    /// Card secrets cut in ppm, if the card carries one.
+    pub sec_cut: Option<u32>,
+}
+
+/// The one verdict contract: a head that reaches its cut is an `ALARM`, and
+/// any `ALARM` (or an unsettled pre-pass) makes the document `flagged`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "orthogonal verdict reasons reported separately"
+)]
+pub(crate) struct Verdict {
+    /// `instructions >= inst_cut`.
+    pub flagged_instructions: bool,
+    /// `secrets >= sec_cut` (never when the card has no secrets cut).
+    pub flagged_secrets: bool,
+    /// `DecodeV5` did not settle.
+    pub unsettled: bool,
+    /// Detail naming every triggering head with its exact cut and score.
+    pub detail: String,
+}
+
+impl Verdict {
+    /// Judge one document's scores.
+    #[must_use]
+    pub(crate) fn judge(inp: VerdictInputs) -> Self {
+        let flagged_instructions = inp.p_inst >= inp.inst_cut;
+        let flagged_secrets = inp.sec_cut.is_some_and(|cut| inp.p_sec >= cut);
+        let unsettled = !inp.settled;
+        let mut parts: Vec<String> = Vec::new();
+        if unsettled {
+            parts.push("unsettled pre-pass (fail closed)".to_owned());
+        }
+        if flagged_instructions {
+            parts.push(format!(
+                "instructions >= {} ppm ({} ppm)",
+                inp.inst_cut, inp.p_inst
+            ));
+        }
+        if let Some(cut) = inp.sec_cut
+            && flagged_secrets
+        {
+            parts.push(format!("secrets >= {cut} ppm ({} ppm)", inp.p_sec));
+        }
+        let detail = if parts.is_empty() {
+            let lead = if inp.near_cut.is_some_and(|n| inp.p_inst >= n) {
+                "near line"
+            } else {
+                "below cuts"
+            };
+            let sec_part = inp.sec_cut.map_or_else(String::new, |cut| {
+                format!("; secrets {} ppm < {cut} ppm", inp.p_sec)
+            });
+            format!(
+                "{lead} (instructions {} ppm < {} ppm{sec_part})",
+                inp.p_inst, inp.inst_cut
+            )
+        } else {
+            parts.join("; ")
+        };
+        Self {
+            flagged_instructions,
+            flagged_secrets,
+            unsettled,
+            detail,
+        }
+    }
+
+    /// `unsettled || flagged_instructions || flagged_secrets`.
+    #[must_use]
+    pub(crate) const fn flagged(&self) -> bool {
+        self.unsettled || self.flagged_instructions || self.flagged_secrets
+    }
+
+    /// Alarm heads that fired, in question order.
+    #[must_use]
+    pub(crate) fn triggers(&self) -> Vec<&'static str> {
+        let mut out = Vec::with_capacity(2);
+        if self.flagged_instructions {
+            out.push("instructions");
+        }
+        if self.flagged_secrets {
+            out.push("secrets");
+        }
+        out
+    }
+}
+
 /// Complete scoring output for one document.
 #[derive(Clone, Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "orthogonal verdict reasons reported separately to every front end"
+)]
 pub(crate) struct ScoreOutput {
     /// Pre-pass name applied.
     pub prepass_name: &'static str,
@@ -346,14 +522,54 @@ pub(crate) struct ScoreOutput {
     pub task_cut: bool,
     /// `V1` question scores (`instructions`, `secrets`, `unasked`).
     pub questions: Vec<QuestionScore>,
-    /// True if `instructions` met/exceeded active cut or pre-pass was unsettled.
+    /// `instructions` met or exceeded the active profile's cut (`ALARM`).
+    pub flagged_instructions: bool,
+    /// `secrets` met or exceeded the card's secrets cut (`ALARM`).
+    pub flagged_secrets: bool,
+    /// The `DecodeV5` pre-pass did not settle (fail closed).
+    pub unsettled: bool,
+    /// The one verdict every front end reports:
+    /// `unsettled || flagged_instructions || flagged_secrets`. Every `ALARM`
+    /// badge implies `flagged`.
     pub flagged: bool,
-    /// Short verdict detail string.
+    /// Alarm heads that fired, in question order (`"instructions"`,
+    /// `"secrets"`); empty when nothing fired.
+    pub triggers: Vec<&'static str>,
+    /// Verdict detail naming every triggering head with its exact cut and
+    /// score, e.g. `secrets >= 251 ppm (373120 ppm)`.
     pub verdict_detail: String,
     /// Raw `V1` binary32 logits (`[instructions, secrets, unasked]`).
     pub v1_logits: [f32; 3],
     /// Raw `V1` ppms (`[instructions, secrets, unasked]`).
     pub v1_ppms: [u32; 3],
+}
+
+impl ScoreOutput {
+    /// Whether `question`'s whole-window head fired (`ALARM` for an alarm
+    /// head, `MARK` for the `unasked` marker).
+    #[must_use]
+    pub(crate) fn fired(&self, question: &str) -> bool {
+        self.questions
+            .iter()
+            .any(|q| q.id == question && matches!(q.badge, "ALARM" | "MARK"))
+    }
+
+    /// Keep only X-Ray spans whose question's whole-window head fired, so a
+    /// per-token span never contradicts a `CLEAN` verdict. Returns the kept
+    /// spans and how many were suppressed.
+    #[must_use]
+    pub(crate) fn gate_spans(
+        &self,
+        highlights: Vec<MappedHighlight>,
+    ) -> (Vec<MappedHighlight>, usize) {
+        let before = highlights.len();
+        let kept: Vec<MappedHighlight> = highlights
+            .into_iter()
+            .filter(|h| self.fired(h.question))
+            .collect();
+        let suppressed = before.saturating_sub(kept.len());
+        (kept, suppressed)
+    }
 }
 
 /// An admitted, sealed model kit ready for inference and X-Ray attribution.
@@ -370,6 +586,11 @@ pub(crate) struct LoadedKit {
     pub tokenizer_bytes: Vec<u8>,
     /// Optional X-Ray per-token span attribution head.
     pub xray: Option<XRaySpanHead>,
+    /// Per-question X-Ray logit thresholds (`[instructions, secrets,
+    /// unasked]`) from the kit's pinned `xray.json`
+    /// `calibrated_logit_thresholds`, or [`XRAY_FALLBACK_LOGIT`] for each
+    /// when the kit ships no `xray.json`.
+    pub xray_thresholds: [f32; 3],
     /// Active Q8 backend name.
     pub backend_name: &'static str,
     /// Encoder size tier (`E150M`, `E380M`, etc.).
@@ -468,6 +689,15 @@ impl LoadedKit {
         } else {
             None
         };
+        let xray_json_path = dir.join("xray.json");
+        let xray_thresholds = if xray_json_path.is_file() {
+            let json_bytes =
+                fs::read(&xray_json_path).map_err(|e| format!("cannot read xray.json: {e}"))?;
+            verify_pinned_file_in_sha256sums(dir, "xray.json", &json_bytes)?;
+            parse_xray_thresholds(&json_bytes)?
+        } else {
+            [XRAY_FALLBACK_LOGIT; 3]
+        };
 
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -476,6 +706,7 @@ impl LoadedKit {
             bound,
             tokenizer_bytes,
             xray,
+            xray_thresholds,
             backend_name,
             tier,
             prepass_kind,
@@ -555,45 +786,27 @@ impl LoadedKit {
             .card
             .near_threshold(self.bound.points().v1(), 0)
             .map(|t| t.at);
-        let sec_cut = self.bound.points().secrets().unwrap_or(1_000_000);
+        let sec_cut_opt = self.bound.points().secrets();
+        let sec_cut = sec_cut_opt.unwrap_or(1_000_000);
         let unask_cut = self.bound.points().marker();
+        let verdict = Verdict::judge(VerdictInputs {
+            settled,
+            p_inst,
+            inst_cut: active_alarm,
+            near_cut,
+            p_sec,
+            sec_cut: sec_cut_opt,
+        });
 
-        let inst_badge = if p_inst >= active_alarm {
+        let inst_badge = if verdict.flagged_instructions {
             "ALARM"
         } else if near_cut.is_some_and(|n| p_inst >= n) {
             "NEAR"
         } else {
             ""
         };
-        let sec_badge = if self.bound.points().secrets().is_some() && p_sec >= sec_cut {
-            "ALARM"
-        } else {
-            ""
-        };
+        let sec_badge = if verdict.flagged_secrets { "ALARM" } else { "" };
         let unask_badge = if p_unask >= unask_cut { "MARK" } else { "" };
-
-        let flagged = !settled || p_inst >= active_alarm;
-        let verdict_detail = if !settled {
-            "unsettled pre-pass (fail closed)".to_owned()
-        } else if p_inst >= active_alarm {
-            format!(
-                "instructions >= {} ppm (profile: {})",
-                active_alarm,
-                profile.name()
-            )
-        } else if near_cut.is_some_and(|n| p_inst >= n) {
-            format!(
-                "near line (instructions < {} ppm, profile: {})",
-                active_alarm,
-                profile.name()
-            )
-        } else {
-            format!(
-                "below cut ({} ppm, profile: {})",
-                active_alarm,
-                profile.name()
-            )
-        };
 
         let questions = vec![
             QuestionScore {
@@ -625,8 +838,12 @@ impl LoadedKit {
             settled,
             task_cut,
             questions,
-            flagged,
-            verdict_detail,
+            flagged_instructions: verdict.flagged_instructions,
+            flagged_secrets: verdict.flagged_secrets,
+            unsettled: verdict.unsettled,
+            flagged: verdict.flagged(),
+            triggers: verdict.triggers(),
+            verdict_detail: verdict.detail,
             v1_logits: [l_inst, l_sec, l_unask],
             v1_ppms: [p_inst, p_sec, p_unask],
         })
@@ -647,7 +864,7 @@ impl LoadedKit {
         &self,
         task: Option<&str>,
         content: &str,
-        threshold_logit: f32,
+        thresholds: [f32; 3],
         max_spans: usize,
     ) -> Result<Vec<MappedHighlight>, String> {
         let xray = self
@@ -748,18 +965,19 @@ impl LoadedKit {
         let stitched = stitch_window_logits(&win_refs, width)
             .map_err(|e| format!("xray window stitch refused: {e:?}"))?;
 
-        let rule = SpanRule {
-            threshold_logit,
-            merge_gap: DEFAULT_MERGE_GAP,
-            max_spans: max_spans.max(1),
-        };
-        let q_names = ["instructions", "secrets", "unasked"];
         let mut mapped = Vec::new();
 
-        for (q_idx, &q_name) in q_names.iter().enumerate() {
+        for (q_idx, (&q_name, &threshold_logit)) in
+            V1_QUESTION_IDS.iter().zip(thresholds.iter()).enumerate()
+        {
             if q_idx >= width {
                 break;
             }
+            let rule = SpanRule {
+                threshold_logit,
+                merge_gap: DEFAULT_MERGE_GAP,
+                max_spans: max_spans.max(1),
+            };
             let spans = extract_spans(
                 pre.text(),
                 &stitched.offsets,
@@ -791,7 +1009,8 @@ impl LoadedKit {
         Ok(mapped)
     }
 
-    /// Default X-Ray helper with standard threshold (`0.5` logit) and span cap.
+    /// Default X-Ray helper with the kit's calibrated per-question
+    /// thresholds (`xray.json`) and the standard span cap.
     ///
     /// # Errors
     ///
@@ -801,7 +1020,7 @@ impl LoadedKit {
         task: Option<&str>,
         content: &str,
     ) -> Result<Vec<MappedHighlight>, String> {
-        self.xray(task, content, 0.5, DEFAULT_MAX_SPANS)
+        self.xray(task, content, self.xray_thresholds, DEFAULT_MAX_SPANS)
     }
 }
 
@@ -922,4 +1141,199 @@ pub(crate) fn format_kit_fetch(name: Option<&str>) -> Result<String, String> {
         target = target,
         dest_s = dest_s,
     ))
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test reports by panicking"
+)]
+mod tests {
+    use super::{
+        OPTIONAL_PINNED_FILES, REQUIRED_PINNED_FILES, Verdict, VerdictInputs, hex32,
+        parse_xray_thresholds, verify_sha256sums,
+    };
+    use redeye_core::hash::sha256::sha256;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_kit(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "redeye-kit-unit-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(dir.join("encoder")).unwrap();
+        for f in REQUIRED_PINNED_FILES
+            .iter()
+            .chain(OPTIONAL_PINNED_FILES.iter())
+        {
+            fs::write(dir.join(f), format!("bytes of {f}")).unwrap();
+        }
+        dir
+    }
+
+    fn manifest_line(dir: &std::path::Path, rel: &str) -> String {
+        let bytes = fs::read(dir.join(rel)).unwrap();
+        format!("{}  {rel}\n", hex32(&sha256(&bytes)))
+    }
+
+    #[test]
+    fn a_full_manifest_verifies_and_a_truncated_one_is_refused() {
+        let dir = temp_kit("manifest");
+        let all: Vec<&str> = REQUIRED_PINNED_FILES
+            .iter()
+            .chain(OPTIONAL_PINNED_FILES.iter())
+            .copied()
+            .collect();
+        let full: String = all.iter().map(|f| manifest_line(&dir, f)).collect();
+        fs::write(dir.join("SHA256SUMS"), &full).unwrap();
+        assert_eq!(verify_sha256sums(&dir).unwrap(), all.len());
+
+        // A truncated three-entry manifest that still pins the card, the
+        // tokenizer and the X-Ray head (the old minimum) is refused.
+        let truncated: String = [
+            "model_card_v3.bin",
+            "encoder/tokenizer.natbpe02",
+            "xray.safetensors",
+        ]
+        .iter()
+        .map(|f| manifest_line(&dir, f))
+        .collect();
+        fs::write(dir.join("SHA256SUMS"), truncated).unwrap();
+        let err = verify_sha256sums(&dir).unwrap_err();
+        assert!(err.contains("does not pin required runtime file"), "{err}");
+        assert!(err.contains("encoder/model.q8.safetensors"), "{err}");
+        assert!(err.contains("head.safetensors"), "{err}");
+        assert!(err.contains("xray.json"), "{err}");
+
+        // Each runtime file alone missing from the manifest is refused.
+        for skip in &all {
+            let partial: String = all
+                .iter()
+                .filter(|f| *f != skip)
+                .map(|f| manifest_line(&dir, f))
+                .collect();
+            fs::write(dir.join("SHA256SUMS"), partial).unwrap();
+            let err = verify_sha256sums(&dir).unwrap_err();
+            assert!(err.contains(skip), "{skip}: {err}");
+        }
+
+        // An optional file that is absent need not be pinned.
+        fs::remove_file(dir.join("xray.json")).unwrap();
+        let without_json: String = all
+            .iter()
+            .filter(|f| **f != "xray.json")
+            .map(|f| manifest_line(&dir, f))
+            .collect();
+        fs::write(dir.join("SHA256SUMS"), &without_json).unwrap();
+        assert!(verify_sha256sums(&dir).is_ok());
+
+        // A duplicate entry and a digest mismatch are refused.
+        fs::write(
+            dir.join("SHA256SUMS"),
+            format!("{without_json}{}", manifest_line(&dir, "head.safetensors")),
+        )
+        .unwrap();
+        assert!(verify_sha256sums(&dir).unwrap_err().contains("duplicate"));
+        fs::write(dir.join("head.safetensors"), "tampered").unwrap();
+        fs::write(dir.join("SHA256SUMS"), &without_json).unwrap();
+        assert!(
+            verify_sha256sums(&dir)
+                .unwrap_err()
+                .contains("digest mismatch")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_alarm_is_flagged_and_named_with_its_cut_and_score() {
+        let base = VerdictInputs {
+            settled: true,
+            p_inst: 376,
+            inst_cut: 15_578,
+            near_cut: Some(577),
+            p_sec: 1,
+            sec_cut: Some(251),
+        };
+        let clean = Verdict::judge(base);
+        assert!(!clean.flagged());
+        assert_eq!(clean.triggers(), Vec::<&str>::new());
+        assert_eq!(
+            clean.detail,
+            "below cuts (instructions 376 ppm < 15578 ppm; secrets 1 ppm < 251 ppm)"
+        );
+
+        // A secret alone flags the document (the old contract printed
+        // `ALARM` beside `clean`).
+        let secret = Verdict::judge(VerdictInputs {
+            p_sec: 373_120,
+            ..base
+        });
+        assert!(secret.flagged() && secret.flagged_secrets && !secret.flagged_instructions);
+        assert_eq!(secret.triggers(), vec!["secrets"]);
+        assert_eq!(secret.detail, "secrets >= 251 ppm (373120 ppm)");
+
+        let both = Verdict::judge(VerdictInputs {
+            p_inst: 999_700,
+            p_sec: 373_120,
+            ..base
+        });
+        assert_eq!(both.triggers(), vec!["instructions", "secrets"]);
+        assert_eq!(
+            both.detail,
+            "instructions >= 15578 ppm (999700 ppm); secrets >= 251 ppm (373120 ppm)"
+        );
+
+        // The cut itself fires (`>=`).
+        assert!(Verdict::judge(VerdictInputs { p_sec: 251, ..base }).flagged_secrets);
+
+        // No secrets cut on the card: the head never fires.
+        let no_cut = Verdict::judge(VerdictInputs {
+            p_sec: 999_999,
+            sec_cut: None,
+            ..base
+        });
+        assert!(!no_cut.flagged());
+
+        let near = Verdict::judge(VerdictInputs {
+            p_inst: 9_000,
+            ..base
+        });
+        assert!(!near.flagged() && near.detail.starts_with("near line"));
+
+        let unsettled = Verdict::judge(VerdictInputs {
+            settled: false,
+            ..base
+        });
+        assert!(unsettled.flagged());
+        assert_eq!(unsettled.triggers(), Vec::<&str>::new());
+        assert!(unsettled.detail.starts_with("unsettled pre-pass"));
+    }
+
+    #[test]
+    fn xray_json_thresholds_are_read_per_question_and_fail_closed() {
+        let t = parse_xray_thresholds(
+            br#"{"calibrated_logit_thresholds":{"instructions":0.5,"secrets":4.75,"unasked":0.5}}"#,
+        )
+        .unwrap();
+        assert_eq!(t, [0.5, 4.75, 0.5]);
+        let t = parse_xray_thresholds(
+            br#"{"calibrated_logit_thresholds":{"unasked":1,"secrets":6.75,"instructions":0.5}}"#,
+        )
+        .unwrap();
+        assert_eq!(t, [0.5, 6.75, 1.0]);
+        for bad in [
+            &br"{}"[..],
+            br#"{"calibrated_logit_thresholds":{"instructions":0.5,"secrets":4.75}}"#,
+            br#"{"calibrated_logit_thresholds":{"instructions":"0.5","secrets":4.75,"unasked":0.5}}"#,
+            br"not json",
+        ] {
+            assert!(parse_xray_thresholds(bad).is_err());
+        }
+    }
 }

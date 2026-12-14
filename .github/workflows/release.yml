@@ -1,0 +1,109 @@
+name: Release
+
+# Builds the `redeye` binary for each platform with scripts/build-release.sh
+# (local paths mapped out, binary scanned for home paths), packs each into a
+# reproducible tarball (sorted entries, fixed owner, the commit's timestamp,
+# gzip without a name or time), and writes one SHA256SUMS over them.
+# A `v*` tag publishes a GitHub Release with the tarballs and SHA256SUMS; a
+# manual run only uploads them as workflow artifacts.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-latest
+          - target: macos-arm64
+            runner: macos-15
+          - target: macos-x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain
+
+      - name: Tests (offline)
+        run: cargo test --workspace --offline
+
+      - name: Release build & binary path scan
+        run: sh scripts/build-release.sh
+
+      - name: Pack reproducible tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          case "$version" in v*) ;; *) version="dev-$(git rev-parse --short=12 HEAD)" ;; esac
+          name="redeye-${version}-${{ matrix.target }}"
+          stage="dist/${name}"
+          mkdir -p "$stage"
+          cp target/release/redeye "$stage/"
+          cp LICENSE-APACHE LICENSE-MIT NOTICE README.md SECURITY.md "$stage/"
+          epoch=$(git log -1 --format=%ct)
+          tar_bin=tar
+          if [ "$(uname)" = "Darwin" ]; then
+            command -v gtar >/dev/null 2>&1 || brew install gnu-tar
+            tar_bin=gtar
+          fi
+          (cd dist && "$tar_bin" --sort=name --mtime="@${epoch}" --owner=0 --group=0 \
+            --numeric-owner --mode='u+rwX,go+rX,go-w' -cf - "$name" | gzip -n -9 > "${name}.tar.gz")
+          rm -rf "$stage"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: redeye-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: SHA256SUMS & GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum -- *.tar.gz | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: redeye-release
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" --verify-tag \
+            --title "redeye ${GITHUB_REF_NAME}" \
+            --notes "Prebuilt redeye binaries. Verify with: sha256sum -c SHA256SUMS --ignore-missing" \
+            ./*.tar.gz SHA256SUMS

@@ -718,11 +718,13 @@ fn cross(
         }
     }
     let checked: Vec<&str> = clause.arguments.iter().map(Name::as_str).collect();
+    let queries: Vec<&str> = clause.query_arguments.iter().map(Name::as_str).collect();
     match check_call_arguments(
         clause.kind,
         clause.target,
         crossing.call,
         &checked,
+        &queries,
         context.confidentiality,
         context.secrets_flagged,
     ) {

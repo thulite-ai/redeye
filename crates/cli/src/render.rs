@@ -53,8 +53,13 @@ pub(crate) struct XrayMeta<'a> {
     pub profile_name: &'a str,
     /// Whether `DecodeV5` settled within 3 passes.
     pub settled: bool,
-    /// Whole-window alarm flag.
+    /// Whole-window verdict (`unsettled || instructions || secrets`).
     pub flagged: bool,
+    /// Verdict detail naming every triggering head with its cut and score.
+    pub detail: &'a str,
+    /// X-Ray spans hidden because their question's whole-window head did
+    /// not fire (shown with `--all-spans`).
+    pub suppressed_spans: usize,
     /// Whole-window question scores (`instructions`, `secrets`, `unasked`).
     pub questions: &'a [QuestionScore],
     /// Optional explanatory note when the kit lacks an X-Ray head.
@@ -322,6 +327,20 @@ pub(crate) fn format_xray_human(
         meta.infer_ms,
         meta.profile_name,
     );
+    let _ = writeln!(
+        out,
+        "         {dim_on}verdict: {}{reset}",
+        sanitize_terminal_text(meta.detail)
+    );
+    let suppressed_note = if meta.suppressed_spans > 0 {
+        let plural = if meta.suppressed_spans == 1 { "" } else { "s" };
+        format!(
+            "\n  {dim_on}note: {} span{plural} of heads below their whole-window cut hidden · pass --all-spans to include{reset}",
+            meta.suppressed_spans
+        )
+    } else {
+        String::new()
+    };
 
     if let Some(note) = meta.note {
         let _ = writeln!(out, "\n  {dim_on}note: {note}{reset}");
@@ -329,6 +348,9 @@ pub(crate) fn format_xray_human(
     }
 
     if shown.is_empty() {
+        if !suppressed_note.is_empty() {
+            let _ = writeln!(out, "{suppressed_note}");
+        }
         if hidden_markers > 0 {
             let plural = if hidden_markers == 1 { "" } else { "s" };
             let _ = writeln!(
@@ -462,6 +484,9 @@ pub(crate) fn format_xray_human(
         }
     }
 
+    if !suppressed_note.is_empty() {
+        let _ = writeln!(out, "{suppressed_note}");
+    }
     if hidden_markers > 0 {
         let plural = if hidden_markers == 1 { "" } else { "s" };
         let _ = writeln!(

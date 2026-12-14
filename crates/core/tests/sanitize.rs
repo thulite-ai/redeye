@@ -1215,6 +1215,7 @@ fn search(call: &Call<'_>, checked: &[&str]) -> SanitizeVerdict {
         OutboundTarget::SearchQuery,
         call,
         checked,
+        &[],
         Confidentiality::Workspace,
         false,
     )
@@ -1249,6 +1250,7 @@ fn a_clean_call_passes() {
             OutboundTarget::FetchUrl,
             &call(&url),
             &["url"],
+            &[],
             Confidentiality::Public,
             false
         ),
@@ -1433,6 +1435,7 @@ fn a_call_past_its_bounds_or_tainted_is_refused() {
             OutboundTarget::SearchQuery,
             &call(&opaque),
             &["query"],
+            &[],
             Confidentiality::Workspace,
             true
         ),
@@ -1444,6 +1447,7 @@ fn a_call_past_its_bounds_or_tainted_is_refused() {
             OutboundTarget::SearchQuery,
             &call(&arguments),
             &["query"],
+            &[],
             Confidentiality::Restricted,
             false
         ),

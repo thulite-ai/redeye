@@ -21,10 +21,15 @@ assumption:
   passes, at most 16 views and a footer of fixed size. Anything past a bound
   is refused whole, never truncated and passed. Every structure it builds
   has a ceiling stated in `crates/core/src/bounds.rs`.
-- **Model kits are hostile.** A kit is admitted only after the SHA-256 of
-  every file matches, its card decodes and re-encodes to the same bytes,
-  and the model reproduces its pinned golden output to the bit. A kit that
-  fails any step is refused, and nothing it holds is run.
+- **Model kits are hostile.** Every run admits a kit only after each file
+  the runtime reads matches its pin (the encoder and head shards, config
+  and tokenizer against the card's digests and SHA-256s; `xray.safetensors`
+  and `xray.json` against `SHA256SUMS`), its card decodes and re-encodes to
+  the same bytes, and the model reproduces its pinned golden output to the
+  bit. `redeye kit verify` additionally checks every line of `SHA256SUMS`
+  and refuses a manifest that does not pin every runtime file. A kit that
+  fails any step is refused, and nothing it holds is run. Pin the
+  `SHA256SUMS` digest itself out of band (docs/MODELS.md lists it).
 - **Policy files are hostile.** The TOML subset reader and the OpenAPPA
   import refuse what they don't understand, by name, and bound every count
   and length before they allocate.
@@ -34,6 +39,10 @@ refuses and watch mode flags.
 
 What it does not do:
 
+- **A Claude Code `PostToolUse` hook cannot hide a result.** It runs after
+  the tool; a `block` reaches Claude as feedback beside the original
+  result, and the hook restricts the session's later calls. Withholding a
+  result before the model reads it needs `redeye mcp-proxy --mode enforce`.
 - **The models flag; they do not decide alone.** Their cards say they are
   not qualified as a sole control. A clean scan is not a promise that the
   text is safe.

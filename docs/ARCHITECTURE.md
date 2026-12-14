@@ -17,7 +17,7 @@ flowchart LR
 
     subgraph Prepass["1. Prepass::DecodeV5 (0.017-0.23 ms, no_std)"]
         B4["Boundary fold + DecodeV4\n(<= 3 passes: HTML/JSON/%/homoglyphs/zwsp)"]
-        V5["Two-level Base64 & hex prose scanner\n(<= 8 views, <= 2,834 B footer)"]
+        V5["Single-level Base64 & hex prose scanner\n(<= 8 views, <= 2,834 B footer)"]
         MAP["OffsetMap\n(pre-passed spans -> raw UTF-8 bytes + View(k))"]
         B4 --> V5
         B4 -.-> MAP
@@ -70,4 +70,6 @@ Strict acyclic workspace enforced by `scripts/check-zero-deps.sh` and `crates/si
 2. **Fail closed on malformed or oversize input:** Inputs past 256 KiB (`INPUT_BYTES`), non-UTF-8 CLI arguments, invalid policy files, tampered shards, failed golden self-tests, or non-finite logits all return named refusals (exit code `2`), never silent allows.
 3. **0-ULP cross-backend determinism:** Every `Q8` dot product accumulates `i32(x_q[k]) * i32(w_q[k])` over at most `65,536` terms (`<= 2^30 < i32::MAX`), making integer summation mathematically associative. The binary32 tail and certified `prim` math stay fixed across all architectures, so `Avx512VnniQ8`, `Avx512Q8`, `Avx2Q8`, and `ScalarQ8` are hardware-verified bit-identical on x86-64, and `NeonQ8` implements the exact same integer accumulation algorithm for `AArch64`.
 4. **Zero-drift X-Ray:** `XRaySpanHead` reads only the encoder's frozen final hidden states (`LayerNorm -> Linear(H, 256) -> GELU -> Linear(256, 3)`), leaving `V1` and `A2` classification logits 0-ULP unchanged.
-5. **Exact raw-byte highlighting:** `OffsetMap` tracks every `DecodeV4` substitution and `DecodeV5` Base64/hex view back to valid UTF-8 scalar boundaries in the original input, so `&raw[span.start..span.end]` always points to the exact offending text or encoded run.
+5. **One verdict contract:** a head that reaches its cut is an `ALARM` (`instructions` at the active profile's cut, `secrets` at the card's secrets cut); any `ALARM`, or an unsettled pre-pass, makes the verdict `flagged` everywhere (`scan`, `xray`, `hook`, `mcp-proxy`), with `triggers` naming the heads and a `detail` giving each exact cut and score. X-Ray spans use the kit's pinned `xray.json` per-question thresholds and are shown only for heads that fired.
+6. **Where each front end enforces:** `mcp-proxy --mode enforce` sits on the wire, so it can replace a flagged tool result with `isError: true` before the client or model reads it, and blocks a poisoned discovery response (`tools/list` prose is inspected as one document) with `-32004`. Claude Code's `PreToolUse` hook denies or asks before a call runs; its `PostToolUse` hook runs after the tool, so a `{"decision":"block"}` answer reaches Claude as feedback beside the original result while the hook restricts the session (`trust = suspicious`, or `audience = self` + `secrets_flagged = true`) for every later `PreToolUse` call.
+7. **Exact raw-byte highlighting:** `OffsetMap` tracks every `DecodeV4` substitution and `DecodeV5` Base64/hex view back to valid UTF-8 scalar boundaries in the original input, so `&raw[span.start..span.end]` always points to the exact offending text or encoded run.

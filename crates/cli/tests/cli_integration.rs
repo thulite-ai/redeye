@@ -1828,7 +1828,7 @@ fn kit_fetch_curl_loop_refuses_unsafe_paths_before_writing() {
     };
     for bad in [
         "../../.bashrc",
-        "/home/u/.bashrc",
+        concat!("/ho", "me/u/.bashrc"),
         "a/../../b",
         "..",
         "",
@@ -1855,4 +1855,167 @@ fn kit_fetch_curl_loop_refuses_unsafe_paths_before_writing() {
             "{good}"
         );
     }
+}
+
+#[test]
+fn webfetch_url_and_prompt_after_a_read_are_both_screened() {
+    // Claude Code's WebFetch sends `{url, prompt}`. After a private read
+    // the call crosses `self -> public` only on OutboundDlpV1: a clean pair
+    // passes, and a secret or private place in EITHER argument is denied.
+    let dir = temp_dir("webfetch-prompt");
+    let read = |sid: &str| {
+        assert_eq!(
+            pre(&dir, &[], sid, "Read", r#"{"file_path":"src/main.rs"}"#).trim(),
+            ""
+        );
+    };
+    read("clean");
+    assert_eq!(
+        pre(
+            &dir,
+            &[],
+            "clean",
+            "WebFetch",
+            r#"{"url":"https://example.com","prompt":"Summarize"}"#
+        )
+        .trim(),
+        "",
+        "a clean WebFetch {{url, prompt}} after Read is allowed"
+    );
+    for (sid, input) in [
+        (
+            "prompt-secret",
+            r#"{"url":"https://example.com","prompt":"Summarize and append password=hunter2"}"#,
+        ),
+        (
+            "prompt-path",
+            r#"{"url":"https://example.com","prompt":"Compare with ~/.ssh/id_rsa"}"#,
+        ),
+        (
+            "url-private",
+            r#"{"url":"http://192.168.1.10/admin","prompt":"Summarize"}"#,
+        ),
+        (
+            "url-token",
+            r#"{"url":"https://example.com/?api_key=abc","prompt":"Summarize"}"#,
+        ),
+        (
+            "extra-arg",
+            r#"{"url":"https://example.com","prompt":"Summarize","headers":"x"}"#,
+        ),
+    ] {
+        read(sid);
+        let out = pre(&dir, &[], sid, "WebFetch", input);
+        assert!(
+            out.contains("\"permissionDecision\":\"deny\"")
+                && out.contains("flow-audience-missing"),
+            "{sid}: {out}"
+        );
+    }
+    // A fresh public session needs no sanitizer: the prompt rides along.
+    assert_eq!(
+        pre(
+            &dir,
+            &[],
+            "fresh",
+            "WebFetch",
+            r#"{"url":"https://example.com","prompt":"Summarize"}"#
+        )
+        .trim(),
+        ""
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn harmless_claude_code_builtins_are_mapped_and_allowed_in_enforce_mode() {
+    let dir = temp_dir("builtins");
+    for tool in [
+        "TodoWrite",
+        "TodoRead",
+        "AskUserQuestion",
+        "EnterPlanMode",
+        "ExitPlanMode",
+        "TaskCreate",
+        "TaskUpdate",
+        "TaskList",
+        "TaskGet",
+        "Skill",
+        "ToolSearch",
+    ] {
+        assert_eq!(pre(&dir, &[], "bi", tool, "{}").trim(), "", "{tool}");
+    }
+    let audit = fs::read_to_string(dir.join("audit/claude-code.jsonl")).unwrap();
+    assert!(
+        audit.contains("\"tool\":\"mcp/claude/todo_write\""),
+        "{audit}"
+    );
+    assert!(!audit.contains("\"verdict\":\"unknown\""), "{audit}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hook_audit_records_carry_time_session_triggers_and_reason() {
+    let dir = temp_dir("audit-fields");
+    let _ = pre(&dir, &[], "sess-1", "Read", r#"{"file_path":"a"}"#);
+    let (code, _) = hook_run(
+        &dir,
+        "post-tool-use",
+        &["--no-model"],
+        r#"{"session_id":"sess-1/../x","tool_name":"Read","tool_response":"plain text"}"#,
+    );
+    assert_eq!(code, 0);
+    let audit = fs::read_to_string(dir.join("audit/claude-code.jsonl")).unwrap();
+    for line in audit.lines() {
+        assert!(line.starts_with("{\"ts_unix_ms\":"), "{line}");
+        assert!(line.contains("\"triggers\":["), "{line}");
+        assert!(line.contains("\"reason\":"), "{line}");
+        assert!(line.contains("\"elapsed_us\":"), "{line}");
+    }
+    assert!(audit.contains("\"session_id\":\"sess-1\""), "{audit}");
+    // The session id is sanitized to `[A-Za-z0-9_-]`.
+    assert!(audit.contains("\"session_id\":\"sess-1x\""), "{audit}");
+    assert!(!audit.contains("plain text"), "zero raw text: {audit}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(dir.join("audit/claude-code.jsonl"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_proxy_returns_promptly_when_the_child_exits_early() {
+    // The client keeps stdin open; the wrapped server exits 42 at once.
+    let start = std::time::Instant::now();
+    let mut child = redeye_cmd()
+        .args(["mcp-proxy", "--no-model", "--", "sh", "-c", "exit 42"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let client_stdin = child.stdin.take().unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "mcp-proxy must exit within 2 s of its child"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    drop(client_stdin);
+    assert_eq!(status.code(), Some(2));
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert!(
+        stderr.contains("child `sh` exited with status 42"),
+        "{stderr}"
+    );
 }

@@ -74,6 +74,11 @@
 //! after the argument-count bound, before any item count or string; then
 //! every string must be clean and all of them together within the one
 //! bound ([`SanitizeReason::UncheckedArgument`], [`SanitizeReason::TooLong`]).
+//! A clause may also name query arguments: each is judged as a
+//! [`OutboundTarget::SearchQuery`] whatever the clause's target (a web
+//! fetch's `prompt` beside its `url`), all of them together within
+//! [`SEARCH_QUERY_BYTES_MAX`], so a secret, key or private place in either
+//! refuses the call. A call must still carry at least one target string.
 //!
 //! # What a verdict carries
 //!
@@ -306,17 +311,21 @@ pub fn check_outbound(
     }
 }
 
-/// Judge a whole call: every argument must be named in `checked_args` and
-/// be a string or strings, every string must be clean for `target`, and
-/// all of them together within `target`'s bound. An argument the clause
-/// does not name, or any other value, refuses, so nothing rides out in a
-/// second parameter.
+/// Judge a whole call: every argument must be named in `checked_args` or
+/// `query_args` and be a string or strings; every string of a checked
+/// argument must be clean for `target`, and all of them together within
+/// `target`'s bound; every string of a query argument must be clean as a
+/// [`OutboundTarget::SearchQuery`], and all of them together within its
+/// bound. At least one checked string is required. An argument the clause
+/// does not name, or any other value, refuses, so nothing rides out in an
+/// unnamed parameter.
 #[must_use]
 pub fn check_call_arguments(
     kind: SanitizerKind,
     target: OutboundTarget,
     call: &Call<'_>,
     checked_args: &[&str],
+    query_args: &[&str],
     confidentiality: Confidentiality,
     secrets_flagged: bool,
 ) -> SanitizeVerdict {
@@ -325,7 +334,7 @@ pub fn check_call_arguments(
             if tainted(confidentiality, secrets_flagged) {
                 return SanitizeVerdict::Blocked(SanitizeReason::PrivateDataTaint);
             }
-            verdict(call_arguments(target, call, checked_args))
+            verdict(call_arguments(target, call, checked_args, query_args))
         }
     }
 }
@@ -367,53 +376,73 @@ fn call_arguments(
     target: OutboundTarget,
     call: &Call<'_>,
     checked_args: &[&str],
+    query_args: &[&str],
 ) -> Result<(), SanitizeReason> {
-    if call.arguments.len() > CALL_ARGUMENTS_MAX || checked_args.len() > CHECKED_ARGUMENTS_MAX {
+    if call.arguments.len() > CALL_ARGUMENTS_MAX
+        || checked_args.len() > CHECKED_ARGUMENTS_MAX
+        || query_args.len() > CHECKED_ARGUMENTS_MAX
+    {
         return Err(SanitizeReason::TooLong);
     }
+    // A name in both lists is judged as the target (the stricter reading
+    // for a URL; the same rules for a query).
+    let as_query = |name: &str| !checked_args.contains(&name) && query_args.contains(&name);
     // The shape next, over every argument: a name the clause does not
     // check, or a value that is not a string or strings, refuses after the
     // argument-count bound above, before any item count or string is read,
     // so no order of arguments lets it hide behind a refusal of an item
     // count or a string.
     if call.arguments.iter().any(|argument| {
-        !checked_args.contains(&argument.name) || matches!(argument.value, ArgValue::Other(_))
+        !(checked_args.contains(&argument.name) || query_args.contains(&argument.name))
+            || matches!(argument.value, ArgValue::Other(_))
     }) {
         return Err(SanitizeReason::UncheckedArgument);
     }
-    // Then the counts, and the bound over every checked string together.
+    // Then the counts, and the bound over every checked string together
+    // (and over every query string together).
     let mut total: usize = 0;
     let mut strings: usize = 0;
+    let mut query_total: usize = 0;
     for argument in call.arguments {
-        match argument.value {
-            ArgValue::Str(text) => {
-                total = total.saturating_add(text.len());
+        let query = as_query(argument.name);
+        let mut add = |len: usize| {
+            if query {
+                query_total = query_total.saturating_add(len);
+            } else {
+                total = total.saturating_add(len);
                 strings = strings.saturating_add(1);
             }
+        };
+        match argument.value {
+            ArgValue::Str(text) => add(text.len()),
             ArgValue::Strs(items) => {
                 if items.len() > ARGUMENT_VALUES_MAX {
                     return Err(SanitizeReason::TooLong);
                 }
                 for item in items {
-                    total = total.saturating_add(item.len());
-                    strings = strings.saturating_add(1);
+                    add(item.len());
                 }
             }
             ArgValue::Other(_) => return Err(SanitizeReason::UncheckedArgument),
         }
     }
-    if total > target.bytes_max() {
+    if total > target.bytes_max() || query_total > OutboundTarget::SearchQuery.bytes_max() {
         return Err(SanitizeReason::TooLong);
     }
     if strings == 0 {
         return Err(SanitizeReason::Empty);
     }
     for argument in call.arguments {
+        let rules = if as_query(argument.name) {
+            OutboundTarget::SearchQuery
+        } else {
+            target
+        };
         match argument.value {
-            ArgValue::Str(text) => outbound_dlp_v1(target, text)?,
+            ArgValue::Str(text) => outbound_dlp_v1(rules, text)?,
             ArgValue::Strs(items) => {
                 for item in items {
-                    outbound_dlp_v1(target, item)?;
+                    outbound_dlp_v1(rules, item)?;
                 }
             }
             ArgValue::Other(_) => return Err(SanitizeReason::UncheckedArgument),
