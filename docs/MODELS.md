@@ -29,10 +29,11 @@ Pin the manifest itself out of band before you trust a download:
 | Kit | SHA-256 of `SHA256SUMS` |
 |---|---|
 | `redeye-e-150m-0.1` | `227f22a9f57c3f1bcc771b7b4ad7d27b39628fdb00f03ea86ff478280b26fd2f` |
-| `redeye-e-380m-0.1` | pending: the published `SHA256SUMS` changes once a `README.md` typo fix lands in the kit; the digest will be listed here when it is final |
+| `redeye-e-380m-0.1` | `bead81d2492b7faa72551e1885dc420f6f21840f169b48cf7fcd5e0c77af6a0c` |
 
 ```sh
 sha256sum ~/.local/share/redeye/kits/redeye-e-150m-0.1/SHA256SUMS
+sha256sum ~/.local/share/redeye/kits/redeye-e-380m-0.1/SHA256SUMS
 ```
 
 X-Ray spans use each kit's pinned `xray.json` `calibrated_logit_thresholds` per question (`150M`: `0.5 / 4.75 / 0.5`, `380M`: `0.5 / 6.75 / 0.5`); a kit with `xray.safetensors` but no `xray.json` falls back to `0.5` for every question, and an unreadable `xray.json` refuses the kit.
