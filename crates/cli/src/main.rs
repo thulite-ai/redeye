@@ -23,6 +23,7 @@ mod http_proxy;
 mod ipc;
 mod json;
 mod kit;
+mod kit_seal;
 mod mcp_proxy;
 mod packs;
 mod policy;
@@ -3197,9 +3198,83 @@ fn cmd_kit_fetch(rest: &[String]) -> Exit {
     }
 }
 
+fn cmd_kit_seal(rest: &[String]) -> Exit {
+    let mut dir_arg: Option<&str> = None;
+    let mut spec_arg: Option<&str> = None;
+    let mut backend_arg = "auto";
+    let mut i = 0_usize;
+    while let Some(arg) = rest.get(i).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    io::stdout(),
+                    "usage: redeye kit seal DIR --spec FILE [--backend NAME]\n\n\
+                     Seal Q8 RedeyeBaseV1 shards into canonical model_card_v4.bin and SHA256SUMS,\n\
+                     pinning exact ScalarQ8 golden probe bits and self-verifying on the active backend."
+                );
+                return Exit::Clean;
+            }
+            "--spec" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => spec_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--backend" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => backend_arg = v,
+                Err(e) => return usage_err(&e),
+            },
+            other if other.starts_with('-') => {
+                return usage_err(&format!("unknown kit seal flag `{other}`"));
+            }
+            pos => {
+                if dir_arg.is_some() {
+                    return usage_err("unexpected extra positional argument");
+                }
+                dir_arg = Some(pos);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    let Some(dir) = dir_arg else {
+        return usage_err("`redeye kit seal` requires a kit directory");
+    };
+    let Some(spec) = spec_arg else {
+        return usage_err("`redeye kit seal` requires `--spec <FILE>`");
+    };
+    let backend = match select_backend(backend_arg) {
+        Ok(b) => b,
+        Err(e) => return refuse_err(&e),
+    };
+    match kit_seal::seal_v4_kit(
+        std::path::Path::new(dir),
+        std::path::Path::new(spec),
+        backend,
+    ) {
+        Ok(summary) => {
+            let _ = writeln!(
+                io::stdout(),
+                "sealed     OK ({})\n\
+                 identity   {}\n\
+                 card       {}\n\
+                 probe      {} tokens (ScalarQ8 -> {} 0-ULP PASS)\n\
+                 sha256sums {} files pinned & verified\n\
+                 xray_head  {}",
+                summary.name,
+                summary.identity_hex,
+                summary.card_digest_hex,
+                summary.probe_tokens,
+                summary.backend_name,
+                summary.sha256sums_count,
+                if summary.has_xray { "OK" } else { "absent" },
+            );
+            Exit::Clean
+        }
+        Err(e) => refuse_err(&e),
+    }
+}
+
 fn cmd_kit(args: &[String]) -> Exit {
     let Some(action) = args.first().map(String::as_str) else {
-        return usage_err("usage: redeye kit <verify|info|fetch> [args]");
+        return usage_err("usage: redeye kit <verify|info|fetch|seal> [args]");
     };
     let rest = args.get(1..).unwrap_or(&[]);
     match action {
@@ -3207,16 +3282,18 @@ fn cmd_kit(args: &[String]) -> Exit {
             let _ = write!(
                 io::stdout(),
                 concat!(
-                    "usage: redeye kit <verify|info|fetch> [args]\n\n",
+                    "usage: redeye kit <verify|info|fetch|seal> [args]\n\n",
                     "subcommands:\n",
-                    "  fetch [150m|380m]            Print offline-friendly download & verify commands\n",
-                    "  verify [DIR] [--backend X]   Verify SHA256SUMS, v3 card, and 0-ULP golden probe\n",
-                    "  info [DIR] [--backend X]     Inspect model card identity, cuts, and limits\n"
+                    "  fetch [150m|380m]                         Print offline-friendly download & verify commands\n",
+                    "  verify [DIR] [--backend X]                Verify SHA256SUMS, model card, and 0-ULP golden probe\n",
+                    "  info [DIR] [--backend X]                  Inspect model card identity, cuts, and limits\n",
+                    "  seal DIR --spec FILE [--backend X]        Seal a v4 RedeyeBaseV1 kit (model_card_v4.bin + SHA256SUMS)\n"
                 )
             );
             Exit::Clean
         }
         "fetch" => cmd_kit_fetch(rest),
+        "seal" => cmd_kit_seal(rest),
         "verify" | "info" => {
             let mut dir_arg: Option<&str> = None;
             let mut backend_arg = "auto";

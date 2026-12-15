@@ -316,7 +316,7 @@ pub(crate) const OPTIONAL_PINNED_FILES: [&str; 2] = ["xray.safetensors", "xray.j
 
 /// Read `path` only after verifying it is a regular file, so a FIFO,
 /// directory, socket, or device is refused immediately without blocking.
-fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     let meta = fs::metadata(path)?;
     if !meta.is_file() {
@@ -1960,6 +1960,17 @@ pub(crate) fn format_kit_info(kit: &LoadedKit) -> String {
         "tier           {}",
         ModelTier::Encoder(kit.tier).name()
     );
+    let _ = writeln!(out, "card_version   v{}", kit.card.version());
+    if let Description::V4(description) = kit.card.description() {
+        let fields = description.fields();
+        let _ = writeln!(
+            out,
+            "architecture   {} / {} / {}",
+            fields.backbone.name(),
+            fields.head.name(),
+            fields.xray.name(),
+        );
+    }
     let _ = writeln!(out, "identity       {}", kit.identity_hex());
     let _ = writeln!(out, "card_digest    {}", kit.card_digest_hex());
     let _ = writeln!(out, "backend        {}", kit.backend_name);
@@ -1977,7 +1988,26 @@ pub(crate) fn format_kit_info(kit: &LoadedKit) -> String {
     );
 
     let cuts = kit.cuts();
-    let balanced = OperatingProfile::Balanced.resolve_alarm(&cuts);
+    write_kit_thresholds(&mut out, &cuts);
+
+    if !kit.card.measured().is_empty() {
+        let _ = writeln!(out, "\nmeasured totals (on card):");
+        for m in kit.card.measured() {
+            let _ = writeln!(out, "  {:<28} {} / {}", m.measure.name(), m.count, m.of);
+        }
+    }
+
+    if !kit.card.limits().is_empty() {
+        let _ = writeln!(out, "\ncard limits:");
+        for lim in kit.card.limits() {
+            let _ = writeln!(out, "  - {}", lim.name());
+        }
+    }
+    out
+}
+
+fn write_kit_thresholds(out: &mut String, cuts: &KitCuts) {
+    let balanced = OperatingProfile::Balanced.resolve_alarm(cuts);
     let _ = writeln!(out, "\nthresholds (ppm):");
     let _ = writeln!(
         out,
@@ -2019,8 +2049,6 @@ pub(crate) fn format_kit_info(kit: &LoadedKit) -> String {
             "  unasked.balanced       {} (low-FPR marker cut)",
             v4.balanced[2]
         );
-    }
-    if let Some(v4) = cuts.v4 {
         let _ = writeln!(out, "\ncalibration (raw_max / temperature + bias):");
         for (id, c) in V1_QUESTION_IDS.iter().zip(v4.calibration) {
             let _ = writeln!(
@@ -2031,21 +2059,6 @@ pub(crate) fn format_kit_info(kit: &LoadedKit) -> String {
             );
         }
     }
-
-    if !kit.card.measured().is_empty() {
-        let _ = writeln!(out, "\nmeasured totals (on card):");
-        for m in kit.card.measured() {
-            let _ = writeln!(out, "  {:<28} {} / {}", m.measure.name(), m.count, m.of);
-        }
-    }
-
-    if !kit.card.limits().is_empty() {
-        let _ = writeln!(out, "\ncard limits:");
-        for lim in kit.card.limits() {
-            let _ = writeln!(out, "  - {}", lim.name());
-        }
-    }
-    out
 }
 
 /// Format offline-friendly `redeye kit fetch` instructions (never performs hidden network I/O).

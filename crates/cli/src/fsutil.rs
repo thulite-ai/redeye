@@ -168,6 +168,34 @@ pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<Option<PathBuf>
     Ok(backup.map(|(bak, _)| bak))
 }
 
+/// Write `bytes` to `path` atomically without leaving a `.bak` file behind
+/// (for generated sealed kit artifacts such as `model_card_v4.bin` and
+/// `SHA256SUMS`). Refuses any symbolic link or non-regular file at `path`.
+///
+/// # Errors
+///
+/// A message naming the step that failed; a temp file this write created is
+/// removed.
+pub(crate) fn write_bytes_atomic_no_backup(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("`{}` names no file", path.display()))?;
+    let existing = open_existing(path)?;
+    let permissions = existing.map(|(_, meta)| meta.permissions());
+    replace_via(
+        &temp_path(&parent, file_name),
+        path,
+        permissions,
+        true,
+        |out| out.write_all(bytes),
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a test reports by panicking")]
 mod tests {
