@@ -638,6 +638,8 @@ pub(crate) struct ScoreOutput {
     pub verdict_detail: String,
     /// Raw `V1` binary32 logits (`[instructions, secrets, unasked]`).
     pub v1_logits: [f32; 3],
+    /// All 11 raw binary32 logits in canonical wire order (`V1` then `A2`).
+    pub all_logits: [f32; ALL_LOGITS],
     /// Raw `V1` ppms (`[instructions, secrets, unasked]`).
     pub v1_ppms: [u32; 3],
 }
@@ -911,6 +913,9 @@ pub(crate) fn judge_v1(
         triggers: verdict.triggers(),
         verdict_detail: verdict.detail,
         v1_logits: [l_inst, l_sec, l_unask],
+        all_logits: [
+            l_inst, l_sec, l_unask, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ],
         v1_ppms: [p_inst, p_sec, p_unask],
     })
 }
@@ -1778,7 +1783,7 @@ impl LoadedKit {
         };
         // The combined settling: the task's and the content's.
         let settled = scored.settling() == Settling::Settled;
-        let score = judge_v1(
+        let mut score = judge_v1(
             &self.cuts(),
             [logits[0], logits[1], logits[2]],
             settled,
@@ -1787,6 +1792,7 @@ impl LoadedKit {
             self.prepass_kind.name(),
             profile,
         )?;
+        score.all_logits = logits;
 
         let mut xray_logits = Vec::new();
         let mut highlights = None;

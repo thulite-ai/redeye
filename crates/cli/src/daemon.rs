@@ -1079,7 +1079,7 @@ impl Remote {
             return Err(protocol());
         }
         let logits: [f32; ALL_LOGITS] = scored.logits.map(f32::from_bits);
-        let score = judge_v1(
+        let mut score = judge_v1(
             &self.facts.cuts,
             [logits[0], logits[1], logits[2]],
             scored.settled,
@@ -1088,6 +1088,7 @@ impl Remote {
             self.facts.prepass_kind.name(),
             profile,
         )?;
+        score.all_logits = logits;
         let wanted = match attribution {
             Attribution::None => false,
             Attribution::OnAlarm => score.flagged,

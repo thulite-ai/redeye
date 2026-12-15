@@ -697,6 +697,16 @@ fn cmd_scan(args: &[String]) -> Exit {
                 Value::Int(i64::try_from(elapsed_us).unwrap_or(i64::MAX)),
             ),
             ("questions".to_owned(), Value::Array(qs)),
+            (
+                "all_logits_hex".to_owned(),
+                Value::Array(
+                    scored
+                        .all_logits
+                        .iter()
+                        .map(|v| Value::Str(format!("{:08x}", v.to_bits())))
+                        .collect(),
+                ),
+            ),
             ("profile".to_owned(), Value::Str(profile.name().to_owned())),
             (
                 "supplemental_prepass".to_owned(),
