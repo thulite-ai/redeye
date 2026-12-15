@@ -3129,4 +3129,18 @@ fn decide_cli_usage_help_and_missing_options_refusal() {
         .output()
         .unwrap();
     assert_eq!(one_opt.status.code(), Some(64));
+
+    // Sharpening temperature (< 1.0) -> usage exit 64
+    let sharp = redeye_cmd()
+        .args(["decide", "--question", "q", "--type", "yes_no", "--temperature", "0.5"])
+        .output()
+        .unwrap();
+    assert_eq!(sharp.status.code(), Some(64));
+
+    // Out-of-range abstain threshold -> usage exit 64
+    let bad_abs = redeye_cmd()
+        .args(["decide", "--question", "q", "--type", "yes_no", "--abstain-below", "1.5"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_abs.status.code(), Some(64));
 }

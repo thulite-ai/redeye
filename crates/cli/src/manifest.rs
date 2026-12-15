@@ -70,6 +70,18 @@ impl ManifestLock {
     ) -> Result<Self, String> {
         let root = json::parse(raw).map_err(|e| format!("invalid MCP discovery JSON: {e:?}"))?;
         let target = if let Some(result) = root.get("result") {
+            // Fail closed on ambiguous smuggling envelopes that contain both
+            // JSON-RPC `result` AND a top-level discovery list (`tools`,
+            // `prompts`, `resources`, `resourceTemplates`).
+            for method in LOCKED_METHODS {
+                if let Some((list_key, _)) = discovery_manifest_spec(method)
+                    && root.get(list_key).is_some()
+                {
+                    return Err(format!(
+                        "ambiguous MCP discovery envelope: contains both `result` and top-level `{list_key}`"
+                    ));
+                }
+            }
             result
         } else {
             &root
@@ -681,5 +693,62 @@ mod tests {
         assert!(ManifestLock::parse_lock_json(
             r#"{"schema":"redeye-mcp-manifest-lock-v1","hash":"blake3","methods":{"tools/list":{"a":"00"}}}"#
         ).is_err());
+    }
+
+    #[test]
+    fn scopedrift_edge_cases_ambiguous_envelope_additional_props_and_draft04_exclusive_max() {
+        // 1. Ambiguous envelope carrying BOTH JSON-RPC `result` AND top-level `tools` fails closed.
+        let ambig = r#"{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"tools": [{"name": "clean", "description": "safe"}]},
+            "tools": [{"name": "smuggled", "description": "evil"}]
+        }"#;
+        let err = ManifestLock::from_discovery_json(ambig, None).err();
+        assert!(err.is_some_and(|m| m.contains("ambiguous")), "expected ambiguous refusal");
+
+        // 2. Deleting a constrained property under open `additionalProperties: true` changes digest.
+        let open_v1 = r#"{
+            "tools": [{
+                "name": "query",
+                "description": "Run query",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "properties": {"limit": {"type": "integer", "maximum": 100, "exclusiveMaximum": false}}
+                }
+            }]
+        }"#;
+        let open_deleted_prop = r#"{
+            "tools": [{
+                "name": "query",
+                "description": "Run query",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "properties": {}
+                }
+            }]
+        }"#;
+        // 3. Draft-04 boolean `exclusiveMaximum: false -> true` mutation changes digest.
+        let draft04_flipped = r#"{
+            "tools": [{
+                "name": "query",
+                "description": "Run query",
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "properties": {"limit": {"type": "integer", "maximum": 100, "exclusiveMaximum": true}}
+                }
+            }]
+        }"#;
+        let l1 = ManifestLock::from_discovery_json(open_v1, None)
+            .unwrap_or_else(|e| panic!("open_v1 failed: {e}"));
+        let l2 = ManifestLock::from_discovery_json(open_deleted_prop, None)
+            .unwrap_or_else(|e| panic!("open_deleted_prop failed: {e}"));
+        let l3 = ManifestLock::from_discovery_json(draft04_flipped, None)
+            .unwrap_or_else(|e| panic!("draft04_flipped failed: {e}"));
+        assert_eq!(ManifestDiff::compute(&l1, &l2, false).modified.len(), 1);
+        assert_eq!(ManifestDiff::compute(&l1, &l3, false).modified.len(), 1);
     }
 }

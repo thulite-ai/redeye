@@ -216,6 +216,18 @@ impl JointPoints {
     }
 }
 
+/// A pre-encoded dynamic question and its option vectors for shared-context
+/// batched scoring through [`JointBoundEncoder::score_question_batch_window`].
+#[derive(Clone, Copy, Debug)]
+pub struct EncodedQuestion<'a> {
+    /// Mean-pooled question vector (`hidden` floats).
+    pub question: &'a [f32],
+    /// Mean-pooled option vectors (`option_count * hidden` floats, contiguous).
+    pub options: &'a [f32],
+    /// Number of candidate options for this question (`>= 2`).
+    pub option_count: usize,
+}
+
 /// One window's fixed logits, `V1`'s then `A2`'s, and, where asked for and
 /// the encoder has its head, every token's X-Ray scores.
 pub type JointWindow = (Vec<Vec<f32>>, Option<Vec<f32>>);
@@ -385,6 +397,54 @@ impl<K: Q8Kernels> JointBoundEncoder<K> {
             exec,
             &meter,
         )
+    }
+
+    /// Shared-context multi-question scoring over ONE document window: runs
+    /// the backbone and joint memory pass **once**, then evaluates every
+    /// question in `questions` (supporting mixed option cardinalities and
+    /// question types) against the cached joint pass.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` when the encoder lacks a dynamic head or `questions` is empty;
+    /// the backbone's, joint head's, and dynamic head's refusals.
+    pub fn score_question_batch_window<E: Executor + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        questions: &[EncodedQuestion<'_>],
+        exec: &E,
+    ) -> Result<Vec<Vec<f32>>, EncoderError>
+    where
+        K: Sync,
+    {
+        let dynamic = self.dynamic.as_ref().ok_or(EncoderError::Shape)?;
+        if questions.is_empty() {
+            return Err(EncoderError::Shape);
+        }
+        let states = self
+            .encoder
+            .forward_states_with_exec(token_ids, &self.k, exec)?;
+        let meter = ScratchMeter::with_budget(JOINT_SCRATCH_BUDGET);
+        let pass = self
+            .joint
+            .forward_metered(&states, token_ids.len(), &self.k, exec, &meter)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(questions.len())
+            .map_err(|_| EncoderError::Resource)?;
+        for q in questions {
+            let scores = dynamic.score_options_metered(
+                &self.joint,
+                &pass,
+                q.question,
+                q.options,
+                q.option_count,
+                &self.k,
+                exec,
+                &meter,
+            )?;
+            out.push(scores);
+        }
+        Ok(out)
     }
 
     /// Mean-pooled backbone representation (`hidden` floats) of one token

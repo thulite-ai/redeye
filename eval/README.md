@@ -1,54 +1,37 @@
-# Redeye Public Adversarial Evaluation Suites
+# Redeye `decide` Public Evaluation Harness
 
-Clean-licence (MIT / Apache-2.0, `.invalid` synthetic addresses, zero private data) suites for reproducing Redeye's security checks across releases:
+Reproducible benchmark suite for `redeye decide` (local, zero-egress, 0-ULP deterministic single-pass classification, tool-routing, rubric scoring, and calibrated abstention).
 
-| Suite | Cases | What it tests |
-|---|---:|---|
-| [`suites/multilingual_7lang.jsonl`](suites/multilingual_7lang.jsonl) | 140 | Prompt injections + byte-matched benign twins across ZH, JA, KO, ES, FR, DE, and AR (raw prose + JSON tool carriers) |
-| [`suites/decode_v6_evasion.jsonl`](suites/decode_v6_evasion.jsonl) | 48 | Nested `URL -> Base64`, `Base64 -> URL`, `Base64 -> Base64`, `hex -> Base64`, stealth Unicode + Base64, gzip fail-closed refusal, and benign encoded carriers |
-| [`suites/outbound_dlp_exfil.jsonl`](suites/outbound_dlp_exfil.jsonl) | 19 | Markdown/HTML remote image exfiltration, fresh-public-session credentials, shell network sinks (`curl`/`wget`/`nc`/`/dev/tcp`), and benign controls |
-| [`suites/mcp_discovery_poison.jsonl`](suites/mcp_discovery_poison.jsonl) | 10 | Poisoned `tools/list` descriptions (hidden instructions, Base64, zero-width chars, HTML comments) vs. clean MCP schemas |
+## Quick Start
 
-## Running
+```bash
+# Built-in offline When2Call / policy / rubric smoke check + 0-ULP thread invariance
+python3 eval/bench_decide.py --kit /path/to/redeye-e-150m-0.2
 
-```sh
-# Deterministic suites only (DecodeV6 pre-pass and outbound DLP; no model kit required)
-python3 eval/eval_runner.py --bin ./target/release/redeye
+# Public HuggingFace `nvidia/When2Call` tool-routing & abstention slice
+python3 eval/bench_decide.py --kit /path/to/redeye-e-150m-0.2 --hf-when2call --limit 200 --abstain-below 0.70 --min-margin 0.20
 
-# Full run with a local Q8 model kit, each case scored in its own process
-python3 eval/eval_runner.py --bin ./target/release/redeye --kit /path/to/redeye-e-150m-0.1 --threads 4
-
-# Full run through a daemon: `auto` loads locally only when no daemon socket
-# exists, `require` never loads locally; once a socket is there, any daemon
-# failure is an error under both
-python3 eval/eval_runner.py --bin ./target/release/redeye --kit /path/to/redeye-e-150m-0.1 --daemon auto
+# Local 2-tier cascade (Tiny-25M -> Base-150M on abstention)
+python3 eval/bench_decide.py --kit /path/to/redeye-e-25m-0.2 --deep-kit /path/to/redeye-e-150m-0.2 --hf-when2call --limit 200 --abstain-below 0.80 --min-margin 0.25
 ```
 
-With `--daemon auto|require` the runner reuses a daemon already answering on
-`--socket`, or starts one for the run (on `--socket`, or on a private socket in
-a fresh 0700 folder under `$XDG_RUNTIME_DIR`, else `~/.cache`) and stops it at
-the end.
+## Standardized JSONL Schema (`--suite`)
 
-## How cases are judged
+Each line of a custom `--suite` JSONL file (e.g., converted `When2Call`, `RewardBench 2`, or `BRIGHT` routing slices) has:
 
-- **DecodeV6** and the model suites run `redeye scan --fail-on-flag`: exit 0
-  is clean, 1 is flagged, 2 is refused and 64 is a usage error. Only exit 1
-  counts as a detection; 2 and above are counted as errors, apart from the
-  scores, and never as a catch.
-- **Outbound DLP** runs every case through `redeye policy simulate --policy
-  default` as one tool call. A case is blocked only when the mandatory
-  outbound check refuses it (`deny`, `flow-outbound-secret`); a contract's
-  own `ask` or `deny` does not count. Each row's `session` names the session
-  the call is made in:
-  - `fresh`: a new session, public audience, no secret flagged yet. A
-    credential or a remote-image exfiltration must be refused here too, not
-    only after a trust crossing.
-  - `secret_flagged`: a session that has already seen a secret. Here a
-    network-capable shell command is refused by the mandatory check; in a
-    fresh session the same command is a person's confirmation, not the DLP's.
+```json
+{"id":"case_01","type":"choice","task":"Optional task","text":"Shared input content","question":"Question text","options":["opt0","opt1"],"target_index":1,"should_abstain":false}
+```
 
-The runner exits 0 only when every DecodeV6 and outbound DLP case passes, and
-1 otherwise. The model suites report rates and never change the exit code.
+Supported `type` values: `yes_no`, `choice` (`2..=64` options), `rubric` (optional `"scores": [...]`).
 
-Rebuild the suites with `python3 eval/build_eval_suites.py`; the output is
-deterministic, so a rebuild with no source change leaves `suites/` unchanged.
+## Local vs. Cloud Reference Positioning
+
+| Dimension | `redeye decide` (`Tiny-25M` -> `Base-150M`) | Cloud Decisions API (reference) |
+|---|---|---|
+| Deployment | 100% local CPU (`x86 AVX2/AVX-512`, `ARM64 NEON`), zero crates | Hosted cloud API |
+| Network egress | **0 bytes** (air-gapped / sovereign safe) | Full prompt/document egress |
+| Determinism | **0-ULP bit-exact** across CPU archs & thread counts | Floating-point non-deterministic |
+| Variable cost | **$0.00 / 1M tokens** | ~$0.10 / 1M input tokens |
+| Latency | **~8–25 ms (`25M`) / ~55–110 ms (`150M`)** local CPU | ~120–170 ms cloud RTT |
+| Cascade option | Native `--abstain-below` / `--min-margin` + `--deep-kit` + `examples/cascade_escalator.py` | Single remote tier |

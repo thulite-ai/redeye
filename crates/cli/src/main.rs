@@ -44,6 +44,10 @@ use std::time::Instant;
 
 use redeye_core::bounds::tokenizer::INPUT_BYTES;
 use redeye_core::prepass::{Prepass, Settling, prepass};
+use redeye_model::encoder_text::{
+    DECIDE_OPTIONS_MAX, DECIDE_QUESTIONS_MAX, DecisionCalibration, DecisionVerdict,
+    DynamicQuestionSpec, QuestionDecision, QuestionKind,
+};
 use redeye_simd::BestQ8;
 
 use crate::bench::{
@@ -3906,31 +3910,287 @@ fn cmd_daemon(args: &[String]) -> Exit {
 // ---- decide --------------------------------------------------------------
 
 const DECIDE_USAGE: &str = "\
-usage: redeye decide [FILE|-] --question TEXT --option A --option B [--option C ...] [options]
+usage: redeye decide [FILE|-] --question TEXT --option A --option B [options]
+       redeye decide [FILE|-] --questions-json FILE [options]
 
-Score a custom zero-shot policy question over untrusted text using a v4 kit's
-isolated DynamicOptionHead (0-ULP bit-exact across CPU backends and thread counts).
+Score one or more typed zero-shot policy questions (yes_no, choice, rubric) over
+shared untrusted text using a v4 kit's isolated DynamicOptionHead. Shared-context
+multi-question batches encode each document window ONCE (0-ULP bit-exact across
+CPU backends and thread counts) with optional temperature scaling, confidence/margin
+abstention, and local --deep-kit escalation.
 
-options:
-  -q, --question TEXT   Policy question to evaluate (required)
-  -o, --option TEXT     Candidate option text (repeat 2..=16 times, required)
-      --task TEXT       Optional user task text for task-conditioned scoring
-      --kit DIR         Path to a v4 model kit directory (or REDEYE_KIT)
-      --threads N       Worker threads for CPU inference (default: 1)
-      --json            Emit structured JSON (winner, logits, probabilities, bits_hex)
-  -h, --help            Print this help text
+single-question options:
+  -q, --question TEXT         Policy question to evaluate
+  -o, --option TEXT           Candidate option text (repeat 2..=64 times; optional
+                              for --type yes_no where it defaults to no / yes)
+      --type KIND             Question type: choice (default), yes_no, or rubric
+      --rubric-scores V0,V1   Comma-separated numeric scores for --type rubric
+                              (defaults to 0, 1, ..., K-1)
+
+multi-question shared-context options:
+      --questions-json FILE   JSON file {\"questions\":[{\"id\",\"type\",\"question\",
+                              \"options\":[...],\"scores\":[...]}]} (1..=32 questions,
+                              encodes input windows once)
+
+calibration, cascade & output options:
+      --task TEXT             Optional user task text for task-conditioned scoring
+      --kit DIR               Primary v4 model kit directory (or REDEYE_KIT)
+      --deep-kit DIR          Optional local deep v4 kit to escalate to on abstain
+      --temperature T         Post-hoc temperature divisor >= 1.0 (overrides decide.json)
+      --abstain-below P       Abstain / escalate when top-1 probability < P (0..=1)
+      --min-margin M          Abstain / escalate when (top1 - top2) < M (0..=1)
+      --fail-on-abstain       Exit 1 when any question abstains after local cascade
+      --threads N             Worker threads for CPU inference (default: 1)
+      --json                  Emit structured JSON (verdict, escalate, margin, entropy, ...)
+  -h, --help                  Print this help text
 ";
+
+struct OwnedDecideQuestion {
+    id: String,
+    kind: QuestionKind,
+    question: String,
+    options: Vec<String>,
+    rubric_scores: Option<Vec<f32>>,
+}
+
+fn parse_question_kind(raw: &str) -> Result<QuestionKind, String> {
+    match raw {
+        "yes_no" | "yes-no" | "binary" => Ok(QuestionKind::YesNo),
+        "choice" | "multi" => Ok(QuestionKind::Choice),
+        "rubric" | "ordinal" => Ok(QuestionKind::Rubric),
+        other => Err(format!(
+            "unknown --type `{other}` (expected choice, yes_no, or rubric)"
+        )),
+    }
+}
+
+fn parse_f32_flag(flag: &str, raw: &str) -> Result<f32, String> {
+    let v: f32 = raw
+        .parse()
+        .map_err(|_| format!("{flag} expects a finite decimal number, got `{raw}`"))?;
+    if !v.is_finite() {
+        return Err(format!("{flag} must be finite, got `{raw}`"));
+    }
+    Ok(v)
+}
+
+fn parse_rubric_scores_csv(raw: &str) -> Result<Vec<f32>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err("--rubric-scores contains an empty entry".to_owned());
+        }
+        out.push(parse_f32_flag("--rubric-scores", trimmed)?);
+    }
+    Ok(out)
+}
 
 #[allow(
     clippy::too_many_lines,
-    reason = "CLI flag parsing and structured JSON/human output for decide"
+    reason = "strict schema validation for yes_no, choice, and rubric question batches"
+)]
+fn parse_questions_json_file(path: &str) -> Result<Vec<OwnedDecideQuestion>, String> {
+    let (_, raw) = read_bounded_utf8(Some(path), json::MAX_BYTES)?;
+    let root = json::parse(&raw).map_err(|e| format!("invalid --questions-json: {e:?}"))?;
+    let list = match &root {
+        Value::Array(arr) => arr,
+        Value::Object(_) => match root.get("questions") {
+            Some(Value::Array(arr)) => arr,
+            _ => {
+                return Err(
+                    "--questions-json must be a JSON array or an object with a `questions` array"
+                        .to_owned(),
+                );
+            }
+        },
+        _ => return Err("--questions-json must be a JSON object or array".to_owned()),
+    };
+    if list.is_empty() || list.len() > DECIDE_QUESTIONS_MAX {
+        return Err(format!(
+            "--questions-json must contain 1..={DECIDE_QUESTIONS_MAX} questions, got {}",
+            list.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for (idx, item) in list.iter().enumerate() {
+        if item.as_object().is_none() {
+            return Err(format!("questions[{idx}] must be a JSON object"));
+        }
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| format!("q{idx}"), ToOwned::to_owned);
+        let kind = match item.get("type").and_then(Value::as_str) {
+            Some(k) => parse_question_kind(k)?,
+            None => QuestionKind::Choice,
+        };
+        let Some(q_text) = item
+            .get("question")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(format!("questions[{idx}] requires non-empty `question` string"));
+        };
+        let mut opts: Vec<String> = match item.get("options") {
+            Some(Value::Array(arr)) => {
+                let mut v = Vec::with_capacity(arr.len());
+                for (oi, ov) in arr.iter().enumerate() {
+                    let Some(s) = ov.as_str().filter(|s| !s.is_empty()) else {
+                        return Err(format!(
+                            "questions[{idx}].options[{oi}] must be a non-empty string"
+                        ));
+                    };
+                    v.push(s.to_owned());
+                }
+                v
+            }
+            Some(_) => return Err(format!("questions[{idx}].options must be a JSON array")),
+            None if kind == QuestionKind::YesNo => vec!["no".to_owned(), "yes".to_owned()],
+            None => return Err(format!("questions[{idx}] requires `options` array")),
+        };
+        if kind == QuestionKind::YesNo && opts.len() != 2 {
+            return Err(format!(
+                "questions[{idx}] of type `yes_no` must have exactly 2 options, got {}",
+                opts.len()
+            ));
+        }
+        if opts.len() < 2 || opts.len() > DECIDE_OPTIONS_MAX {
+            return Err(format!(
+                "questions[{idx}] must have 2..={DECIDE_OPTIONS_MAX} options, got {}",
+                opts.len()
+            ));
+        }
+        let rubric_scores = match item.get("scores") {
+            Some(Value::Array(arr)) => {
+                if kind != QuestionKind::Rubric {
+                    return Err(format!(
+                        "questions[{idx}] sets `scores` but type is `{}` (expected `rubric`)",
+                        kind.as_str()
+                    ));
+                }
+                if arr.len() != opts.len() {
+                    return Err(format!(
+                        "questions[{idx}].scores length ({}) must match options length ({})",
+                        arr.len(),
+                        opts.len()
+                    ));
+                }
+                let mut sv = Vec::with_capacity(arr.len());
+                for (si, v) in arr.iter().enumerate() {
+                    let f = match v {
+                        Value::Float(x) => *x,
+                        Value::Int(n) => {
+                            #[allow(clippy::cast_precision_loss, reason = "bounded rubric score")]
+                            { *n as f64 }
+                        }
+                        _ => {
+                            return Err(format!(
+                                "questions[{idx}].scores[{si}] must be numeric"
+                            ));
+                        }
+                    };
+                    #[allow(clippy::cast_possible_truncation, reason = "rubric score is f32")]
+                    let f32v = f as f32;
+                    if !f32v.is_finite() {
+                        return Err(format!("questions[{idx}].scores[{si}] must be finite"));
+                    }
+                    sv.push(f32v);
+                }
+                Some(sv)
+            }
+            Some(_) => return Err(format!("questions[{idx}].scores must be a JSON array")),
+            None => None,
+        };
+        if opts.is_empty() {
+            opts.push("no".to_owned());
+        }
+        out.push(OwnedDecideQuestion {
+            id,
+            kind,
+            question: q_text.to_owned(),
+            options: opts,
+            rubric_scores,
+        });
+    }
+    Ok(out)
+}
+
+fn decision_to_json_fields(
+    q: &OwnedDecideQuestion,
+    dec: &QuestionDecision,
+) -> Vec<(String, Value)> {
+    let winner_label = q
+        .options
+        .get(dec.winner)
+        .map_or("", String::as_str);
+    let opts_val: Vec<Value> = q
+        .options
+        .iter()
+        .enumerate()
+        .map(|(idx, opt)| {
+            let logit = dec.logits.get(idx).copied().unwrap_or(0.0);
+            let cal_logit = dec.calibrated_logits.get(idx).copied().unwrap_or(logit);
+            let prob = dec.probabilities.get(idx).copied().unwrap_or(0.0);
+            Value::Object(vec![
+                ("index".to_owned(), Value::Int(i64::try_from(idx).unwrap_or(0))),
+                ("label".to_owned(), Value::Str(opt.clone())),
+                ("logit".to_owned(), Value::Float(f64::from(logit))),
+                ("calibrated_logit".to_owned(), Value::Float(f64::from(cal_logit))),
+                ("probability".to_owned(), Value::Float(f64::from(prob))),
+                ("bits_hex".to_owned(), Value::Str(format!("{:08x}", logit.to_bits()))),
+            ])
+        })
+        .collect();
+    let escalate = dec.verdict == DecisionVerdict::Abstain;
+    let mut fields = vec![
+        ("type".to_owned(), Value::Str(q.kind.as_str().to_owned())),
+        ("verdict".to_owned(), Value::Str(dec.verdict.as_str().to_owned())),
+        ("escalate".to_owned(), Value::Bool(escalate)),
+        (
+            "abstain_reason".to_owned(),
+            dec.abstain_reason
+                .map_or(Value::Null, |r| Value::Str(r.to_owned())),
+        ),
+        (
+            "winner_index".to_owned(),
+            Value::Int(i64::try_from(dec.winner).unwrap_or(0)),
+        ),
+        ("winner".to_owned(), Value::Str(winner_label.to_owned())),
+        ("confidence".to_owned(), Value::Float(f64::from(dec.confidence))),
+        ("margin".to_owned(), Value::Float(f64::from(dec.margin))),
+        ("entropy".to_owned(), Value::Float(f64::from(dec.entropy))),
+    ];
+    if dec.kind == QuestionKind::YesNo {
+        let p_yes = dec.probabilities.get(1).copied().unwrap_or(0.0);
+        fields.push(("probability_yes".to_owned(), Value::Float(f64::from(p_yes))));
+    }
+    if let Some(exp_score) = dec.expected_score {
+        fields.push(("expected_score".to_owned(), Value::Float(f64::from(exp_score))));
+    }
+    fields.push(("options".to_owned(), Value::Array(opts_val)));
+    fields
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "CLI flag parsing, optional local cascade, and structured JSON/human output for decide"
 )]
 fn cmd_decide(args: &[String]) -> Exit {
     let mut file: Option<&str> = None;
     let mut question: Option<&str> = None;
     let mut options: Vec<&str> = Vec::new();
+    let mut q_kind = QuestionKind::Choice;
+    let mut rubric_scores_arg: Option<&str> = None;
+    let mut questions_json_arg: Option<&str> = None;
     let mut task: Option<&str> = None;
     let mut kit_arg: Option<&str> = None;
+    let mut deep_kit_arg: Option<&str> = None;
+    let mut temp_override: Option<f32> = None;
+    let mut abstain_below: Option<f32> = None;
+    let mut min_margin: Option<f32> = None;
+    let mut fail_on_abstain = false;
     let mut threads: usize = 1;
     let mut as_json = false;
 
@@ -3949,6 +4209,18 @@ fn cmd_decide(args: &[String]) -> Exit {
                 Ok(val) => options.push(val),
                 Err(e) => return usage_err(&e),
             },
+            "--type" => match next_arg(args, &mut i, arg).and_then(parse_question_kind) {
+                Ok(k) => q_kind = k,
+                Err(e) => return usage_err(&e),
+            },
+            "--rubric-scores" => match next_arg(args, &mut i, arg) {
+                Ok(val) => rubric_scores_arg = Some(val),
+                Err(e) => return usage_err(&e),
+            },
+            "--questions-json" => match next_arg(args, &mut i, arg) {
+                Ok(val) => questions_json_arg = Some(val),
+                Err(e) => return usage_err(&e),
+            },
             "--task" => match next_arg(args, &mut i, arg) {
                 Ok(val) => task = Some(val),
                 Err(e) => return usage_err(&e),
@@ -3957,6 +4229,39 @@ fn cmd_decide(args: &[String]) -> Exit {
                 Ok(val) => kit_arg = Some(val),
                 Err(e) => return usage_err(&e),
             },
+            "--deep-kit" => match next_arg(args, &mut i, arg) {
+                Ok(val) => deep_kit_arg = Some(val),
+                Err(e) => return usage_err(&e),
+            },
+            "--temperature" => {
+                match next_arg(args, &mut i, arg).and_then(|v| parse_f32_flag("--temperature", v)) {
+                    Ok(t) if t >= 1.0 => temp_override = Some(t),
+                    Ok(t) => {
+                        return usage_err(&format!(
+                            "--temperature must be >= 1.0 (never sharpens), got {t}"
+                        ));
+                    }
+                    Err(e) => return usage_err(&e),
+                }
+            }
+            "--abstain-below" => {
+                match next_arg(args, &mut i, arg).and_then(|v| parse_f32_flag("--abstain-below", v))
+                {
+                    Ok(p) if (0.0..=1.0).contains(&p) => abstain_below = Some(p),
+                    Ok(p) => {
+                        return usage_err(&format!("--abstain-below must be in 0..=1, got {p}"));
+                    }
+                    Err(e) => return usage_err(&e),
+                }
+            }
+            "--min-margin" => {
+                match next_arg(args, &mut i, arg).and_then(|v| parse_f32_flag("--min-margin", v)) {
+                    Ok(m) if (0.0..=1.0).contains(&m) => min_margin = Some(m),
+                    Ok(m) => return usage_err(&format!("--min-margin must be in 0..=1, got {m}")),
+                    Err(e) => return usage_err(&e),
+                }
+            }
+            "--fail-on-abstain" => fail_on_abstain = true,
             "--threads" => match next_arg(args, &mut i, arg).and_then(exec::parse_threads) {
                 Ok(n) => threads = n,
                 Err(e) => return usage_err(&e),
@@ -3975,12 +4280,63 @@ fn cmd_decide(args: &[String]) -> Exit {
         i = i.saturating_add(1);
     }
 
-    let Some(q) = question.filter(|s| !s.is_empty()) else {
-        return usage_err("decide requires --question TEXT");
+    let is_multi = questions_json_arg.is_some();
+    let owned_questions: Vec<OwnedDecideQuestion> = if let Some(q_path) = questions_json_arg {
+        if question.is_some() || !options.is_empty() || rubric_scores_arg.is_some() {
+            return usage_err(
+                "--questions-json cannot be combined with --question, --option, or --rubric-scores",
+            );
+        }
+        match parse_questions_json_file(q_path) {
+            Ok(qs) => qs,
+            Err(e) => return refuse_err(&e),
+        }
+    } else {
+        let Some(q) = question.filter(|s| !s.is_empty()) else {
+            return usage_err("decide requires --question TEXT (or --questions-json FILE)");
+        };
+        let opts_owned: Vec<String> = if options.is_empty() && q_kind == QuestionKind::YesNo {
+            vec!["no".to_owned(), "yes".to_owned()]
+        } else {
+            options.iter().map(|s| (*s).to_owned()).collect()
+        };
+        if q_kind == QuestionKind::YesNo && opts_owned.len() != 2 {
+            return usage_err("--type yes_no requires exactly 2 --option values (or omit for no/yes)");
+        }
+        if opts_owned.len() < 2
+            || opts_owned.len() > DECIDE_OPTIONS_MAX
+            || opts_owned.iter().any(String::is_empty)
+        {
+            return usage_err(&format!(
+                "decide requires 2..={DECIDE_OPTIONS_MAX} non-empty --option TEXT values"
+            ));
+        }
+        let rubric_scores = if let Some(csv) = rubric_scores_arg {
+            if q_kind != QuestionKind::Rubric {
+                return usage_err("--rubric-scores requires --type rubric");
+            }
+            match parse_rubric_scores_csv(csv) {
+                Ok(sv) if sv.len() == opts_owned.len() => Some(sv),
+                Ok(sv) => {
+                    return usage_err(&format!(
+                        "--rubric-scores count ({}) must match --option count ({})",
+                        sv.len(),
+                        opts_owned.len()
+                    ));
+                }
+                Err(e) => return usage_err(&e),
+            }
+        } else {
+            None
+        };
+        vec![OwnedDecideQuestion {
+            id: "q0".to_owned(),
+            kind: q_kind,
+            question: q.to_owned(),
+            options: opts_owned,
+            rubric_scores,
+        }]
     };
-    if options.len() < 2 || options.iter().any(|o| o.is_empty()) {
-        return usage_err("decide requires at least two non-empty --option TEXT values");
-    }
 
     let (input_label, content) = match read_bounded_utf8_interactive(file, INPUT_BYTES) {
         Ok(pair) => pair,
@@ -3991,70 +4347,185 @@ fn cmd_decide(args: &[String]) -> Exit {
     };
 
     let t0 = Instant::now();
-    let loaded = match LoadedKit::load(&kit_dir, BestQ8::detect()) {
+    let primary = match LoadedKit::load(&kit_dir, BestQ8::detect()) {
         Ok(k) => k.with_threads(threads),
         Err(e) => return refuse_err(&e),
     };
-    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let primary_temp = match temp_override {
+        Some(t) => t,
+        None => match primary.decide_temperature() {
+            Ok(t) => t,
+            Err(e) => return refuse_err(&e),
+        },
+    };
+    let primary_cal = DecisionCalibration {
+        temperature: primary_temp,
+        abstain_below,
+        min_margin,
+    };
+
+    let opt_slices: Vec<Vec<&str>> = owned_questions
+        .iter()
+        .map(|q| q.options.iter().map(String::as_str).collect())
+        .collect();
+    let specs: Vec<DynamicQuestionSpec<'_>> = owned_questions
+        .iter()
+        .zip(&opt_slices)
+        .map(|(q, opts)| DynamicQuestionSpec {
+            kind: q.kind,
+            question: q.question.as_str(),
+            options: opts.as_slice(),
+            rubric_scores: q.rubric_scores.as_deref(),
+        })
+        .collect();
 
     let t1 = Instant::now();
-    let scored = match loaded.decide(q, &options, task, &content) {
+    let mut scored = match primary.decide_set(&specs, task, &content, primary_cal) {
         Ok(s) => s,
         Err(e) => return refuse_err(&e),
     };
-    let infer_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let mut infer_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let mut active_tier_name = primary.tier.name().to_owned();
+    let mut active_identity = primary.identity_hex();
+    let mut active_backend = primary.backend_name.to_owned();
+    let mut active_temp = primary_temp;
+    let mut cascaded = false;
 
-    let winner_label = options.get(scored.winner).copied().unwrap_or("");
+    // Local 2-tier cascade: when primary kit abstains and `--deep-kit` is supplied,
+    // escalate locally to the deep kit before returning an external escalation signal.
+    if scored.any_abstained
+        && let Some(deep_arg) = deep_kit_arg
+    {
+        let deep_dir = PathBuf::from(deep_arg);
+        let td0 = Instant::now();
+        let deep = match LoadedKit::load(&deep_dir, BestQ8::detect()) {
+            Ok(k) => k.with_threads(threads),
+            Err(e) => return refuse_err(&format!("deep kit refused: {e}")),
+        };
+        load_ms += td0.elapsed().as_secs_f64() * 1000.0;
+        let deep_temp = match temp_override {
+            Some(t) => t,
+            None => match deep.decide_temperature() {
+                Ok(t) => t,
+                Err(e) => return refuse_err(&format!("deep kit refused: {e}")),
+            },
+        };
+        let deep_cal = DecisionCalibration {
+            temperature: deep_temp,
+            abstain_below,
+            min_margin,
+        };
+        let td1 = Instant::now();
+        scored = match deep.decide_set(&specs, task, &content, deep_cal) {
+            Ok(s) => s,
+            Err(e) => return refuse_err(&format!("deep kit {e}")),
+        };
+        infer_ms += td1.elapsed().as_secs_f64() * 1000.0;
+        deep.tier.name().clone_into(&mut active_tier_name);
+        active_identity = deep.identity_hex();
+        deep.backend_name.clone_into(&mut active_backend);
+        active_temp = deep_temp;
+        cascaded = true;
+    }
+
     let settled = scored.settling == Settling::Settled;
+    let overall_verdict = if scored.any_abstained {
+        DecisionVerdict::Abstain
+    } else {
+        DecisionVerdict::Decided
+    };
 
     if as_json {
-        let opts_val: Vec<Value> = options
-            .iter()
-            .enumerate()
-            .map(|(idx, opt)| {
-                let logit = scored.logits.get(idx).copied().unwrap_or(0.0);
-                let prob = scored.probabilities.get(idx).copied().unwrap_or(0.0);
-                Value::Object(vec![
-                    ("index".to_owned(), Value::Int(i64::try_from(idx).unwrap_or(0))),
-                    ("label".to_owned(), Value::Str((*opt).to_owned())),
-                    ("logit".to_owned(), Value::Float(f64::from(logit))),
-                    ("probability".to_owned(), Value::Float(f64::from(prob))),
-                    ("bits_hex".to_owned(), Value::Str(format!("{:08x}", logit.to_bits()))),
-                ])
-            })
-            .collect();
-        let doc = Value::Object(vec![
-            ("version".to_owned(), Value::Str(env!("CARGO_PKG_VERSION").to_owned())),
+        let mut root_fields = vec![
+            (
+                "version".to_owned(),
+                Value::Str(env!("CARGO_PKG_VERSION").to_owned()),
+            ),
             ("input".to_owned(), Value::Str(input_label)),
-            ("kit".to_owned(), Value::Str(loaded.tier.name().to_owned())),
-            ("identity".to_owned(), Value::Str(loaded.identity_hex())),
-            ("backend".to_owned(), Value::Str(loaded.backend_name.to_owned())),
-            ("windows".to_owned(), Value::Int(i64::try_from(scored.windows).unwrap_or(0))),
+            ("kit".to_owned(), Value::Str(active_tier_name)),
+            ("identity".to_owned(), Value::Str(active_identity)),
+            ("backend".to_owned(), Value::Str(active_backend)),
+            ("cascaded".to_owned(), Value::Bool(cascaded)),
+            ("temperature".to_owned(), Value::Float(f64::from(active_temp))),
+            (
+                "windows".to_owned(),
+                Value::Int(i64::try_from(scored.windows).unwrap_or(0)),
+            ),
             ("settled".to_owned(), Value::Bool(settled)),
             ("load_ms".to_owned(), Value::Float(load_ms)),
             ("infer_ms".to_owned(), Value::Float(infer_ms)),
-            ("winner_index".to_owned(), Value::Int(i64::try_from(scored.winner).unwrap_or(0))),
-            ("winner".to_owned(), Value::Str(winner_label.to_owned())),
-            ("options".to_owned(), Value::Array(opts_val)),
-        ]);
+        ];
+        if !is_multi
+            && let (Some(q0), Some(d0)) = (owned_questions.first(), scored.decisions.first())
+        {
+            root_fields.extend(decision_to_json_fields(q0, d0));
+        } else {
+            root_fields.push((
+                "verdict".to_owned(),
+                Value::Str(overall_verdict.as_str().to_owned()),
+            ));
+            root_fields.push(("escalate".to_owned(), Value::Bool(scored.any_abstained)));
+            root_fields.push(("any_abstained".to_owned(), Value::Bool(scored.any_abstained)));
+            let q_vals: Vec<Value> = owned_questions
+                .iter()
+                .zip(&scored.decisions)
+                .map(|(q, d)| {
+                    let mut obj = vec![
+                        ("id".to_owned(), Value::Str(q.id.clone())),
+                        ("question".to_owned(), Value::Str(q.question.clone())),
+                    ];
+                    obj.extend(decision_to_json_fields(q, d));
+                    Value::Object(obj)
+                })
+                .collect();
+            root_fields.push(("questions".to_owned(), Value::Array(q_vals)));
+        }
+        let doc = Value::Object(root_fields);
         let _ = writeln!(io::stdout(), "{}", doc.to_json_string());
     } else {
         let mut out = io::stdout().lock();
         let _ = writeln!(
             out,
-            "redeye decide  winner={winner_label} (index={})  windows={}  infer={infer_ms:.1}ms  [{}]",
-            scored.winner,
+            "redeye decide  verdict={}  questions={}  windows={}  temp={active_temp:.3}  cascaded={cascaded}  infer={infer_ms:.1}ms  [{active_backend}]",
+            overall_verdict.as_str(),
+            scored.decisions.len(),
             scored.windows,
-            loaded.backend_name,
         );
-        for (idx, opt) in options.iter().enumerate() {
-            let prob = scored.probabilities.get(idx).copied().unwrap_or(0.0) * 100.0;
-            let logit = scored.logits.get(idx).copied().unwrap_or(0.0);
-            let mark = if idx == scored.winner { "*" } else { " " };
-            let _ = writeln!(out, "  {mark} [{idx}] {opt}: {prob:5.1}% (logit={logit:+.4})");
+        for (q, dec) in owned_questions.iter().zip(&scored.decisions) {
+            let winner_label = q.options.get(dec.winner).map_or("", String::as_str);
+            let _ = write!(
+                out,
+                "  [{}] ({}) verdict={} winner={winner_label} conf={:.1}% margin={:.1}% ent={:.3}",
+                q.id,
+                q.kind.as_str(),
+                dec.verdict.as_str(),
+                dec.confidence * 100.0,
+                dec.margin * 100.0,
+                dec.entropy,
+            );
+            if let Some(es) = dec.expected_score {
+                let _ = write!(out, " expected_score={es:.3}");
+            }
+            if let Some(reason) = dec.abstain_reason {
+                let _ = write!(out, " reason={reason}");
+            }
+            let _ = writeln!(out);
+            for (idx, opt) in q.options.iter().enumerate() {
+                let prob = dec.probabilities.get(idx).copied().unwrap_or(0.0) * 100.0;
+                let logit = dec.logits.get(idx).copied().unwrap_or(0.0);
+                let mark = if idx == dec.winner { "*" } else { " " };
+                let _ = writeln!(out, "    {mark} [{idx}] {opt}: {prob:5.1}% (logit={logit:+.4})");
+            }
         }
     }
-    Exit::Clean
+
+    if fail_on_abstain && scored.any_abstained {
+        Exit::Flagged
+    } else {
+        Exit::Clean
+    }
 }
 
 // ---- manifest ------------------------------------------------------------

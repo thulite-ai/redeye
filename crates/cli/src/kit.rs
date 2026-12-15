@@ -18,7 +18,8 @@ use redeye_model::card::{
 use redeye_model::encoder_annotate::{BundleFiles, CardBoundEncoder, admit_card};
 use redeye_model::encoder_joint::{JointBoundEncoder, admit_joint_card};
 use redeye_model::encoder_text::{
-    AdmittedTokenizer, ScoredOptions, TextError, score_ids, score_ids_joint, score_options_joint,
+    AdmittedTokenizer, DecisionCalibration, DynamicQuestionSpec, ScoredQuestionSet, TextError,
+    score_ids, score_ids_joint, score_question_set_joint,
 };
 use redeye_model::framing::{TaskMode, TaskRead};
 use redeye_model::identity::Description;
@@ -1691,21 +1692,58 @@ impl LoadedKit {
         .map(|a| a.score)
     }
 
-    /// Score a caller-defined dynamic policy `question` with `options`
-    /// (`2..=ENCODER_OPTIONS_MAX`) on untrusted `content` (with optional `task`),
-    /// using the v4 kit's isolated `DynamicOptionHead` on [`Self::threads`] workers.
+    /// Read optional per-kit calibrated dynamic-decision temperature from
+    /// `decide.json` (verified against `SHA256SUMS` if present; never sharpens,
+    /// requires `temperature >= 1.0`). Defaults to `1.0` when `decide.json` is absent.
     ///
     /// # Errors
     ///
-    /// Refuses v3 kits (no dynamic option head), v4 kits without a dynamic head,
-    /// invalid option counts, or tokenizer/framing/encoder refusals.
-    pub(crate) fn decide(
+    /// Refuses tampered, unreadable, non-JSON, or sharpening (`< 1.0`) `decide.json`.
+    pub(crate) fn decide_temperature(&self) -> Result<f32, String> {
+        let path = self.dir.join("decide.json");
+        if !path.is_file() {
+            return Ok(1.0);
+        }
+        let bytes = read_regular_file(&path)
+            .map_err(|e| format!("cannot read decide.json: {e}"))?;
+        verify_pinned_file_in_sha256sums(&self.dir, "decide.json", &bytes)?;
+        let raw = core::str::from_utf8(&bytes)
+            .map_err(|_| "decide.json is not valid UTF-8".to_owned())?;
+        let val = crate::json::parse(raw)
+            .map_err(|e| format!("invalid decide.json: {e:?}"))?;
+        let temp_f64 = match val.get("temperature") {
+            Some(crate::json::Value::Float(f)) => *f,
+            Some(crate::json::Value::Int(n)) => {
+                #[allow(clippy::cast_precision_loss, reason = "bounded temperature scalar")]
+                { *n as f64 }
+            }
+            _ => return Err("decide.json must contain numeric `temperature`".to_owned()),
+        };
+        #[allow(clippy::cast_possible_truncation, reason = "temperature is a binary32 divisor")]
+        let temp = temp_f64 as f32;
+        if !temp.is_finite() || temp < 1.0 {
+            return Err(format!(
+                "decide.json temperature must be finite and >= 1.0 (never sharpens), got {temp_f64}"
+            ));
+        }
+        Ok(temp)
+    }
+
+    /// Score `1..=DECIDE_QUESTIONS_MAX` typed dynamic policy questions (`YesNo`,
+    /// `Choice`, `Rubric`) against a shared `content` (with optional `task`),
+    /// encoding each input window ONCE on [`Self::threads`] workers.
+    ///
+    /// # Errors
+    ///
+    /// Refuses kits without a v4 `DynamicOptionHead`, invalid question/option
+    /// schemas, invalid calibration parameters, or inference refusals.
+    pub(crate) fn decide_set(
         &self,
-        question: &str,
-        options: &[&str],
+        questions: &[DynamicQuestionSpec<'_>],
         task: Option<&str>,
         content: &str,
-    ) -> Result<ScoredOptions, String> {
+        cal: DecisionCalibration,
+    ) -> Result<ScoredQuestionSet, String> {
         let KitEngine::V4(bound) = &self.engine else {
             return Err("kit does not include a v4 DynamicOptionHead".to_owned());
         };
@@ -1713,14 +1751,14 @@ impl LoadedKit {
             return Err("kit does not include a DynamicOptionHead".to_owned());
         }
         let exec = ScopedExecutor::new(self.threads);
-        score_options_joint(
+        score_question_set_joint(
             bound,
             &self.tokenizer,
-            question,
-            options,
+            questions,
             task,
             content,
             TaskMode::CutAsTrained,
+            cal,
             &exec,
         )
         .map_err(|e| format!("decide refused: {}", e.name()))

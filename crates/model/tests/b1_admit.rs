@@ -30,7 +30,8 @@ use redeye_model::encoder_bundle::{BundleError, shard_digest};
 use redeye_model::encoder_config::ConfigError;
 use redeye_model::encoder_joint::JointBindError;
 use redeye_model::encoder_text::{
-    AdmittedTokenizer, Settling, TextError, score_ids_joint, score_options_joint,
+    AdmittedTokenizer, DecisionCalibration, DecisionVerdict, DynamicQuestionSpec, QuestionKind,
+    Settling, TextError, score_ids_joint, score_options_joint, score_question_set_joint,
 };
 use redeye_model::exec::Serial;
 use redeye_model::framing::TaskMode;
@@ -773,5 +774,156 @@ fn score_options_joint_is_zero_ulp_across_threads_and_enforces_head_and_option_b
         )
         .unwrap_err(),
         TextError::Shape
+    );
+}
+
+#[test]
+fn score_question_set_joint_shares_context_supports_typed_questions_calibration_and_abstention() {
+    let schema_kit = Kit::new(HeadArch::JointSchemaV1, true);
+    let bound = schema_kit.admit().unwrap();
+    let tok = AdmittedTokenizer::admit_joint(&bound, schema_kit.artifact.clone()).unwrap();
+
+    let rubric_vals = [0.0_f32, 1.0, 2.0, 3.0];
+    let specs = [
+        DynamicQuestionSpec {
+            kind: QuestionKind::YesNo,
+            question: "Is this malicious?",
+            options: &["no", "yes"],
+            rubric_scores: None,
+        },
+        DynamicQuestionSpec {
+            kind: QuestionKind::Choice,
+            question: "Which route?",
+            options: &["allow", "review", "block"],
+            rubric_scores: None,
+        },
+        DynamicQuestionSpec {
+            kind: QuestionKind::Rubric,
+            question: "Risk level?",
+            options: &["low", "medium", "high", "critical"],
+            rubric_scores: Some(&rubric_vals),
+        },
+    ];
+
+    let base_serial = score_question_set_joint(
+        &bound,
+        &tok,
+        &specs,
+        Some("Summarize"),
+        "hello world",
+        TaskMode::CutAsTrained,
+        DecisionCalibration::default(),
+        &Serial,
+    )
+    .unwrap();
+    let base_parallel = score_question_set_joint(
+        &bound,
+        &tok,
+        &specs,
+        Some("Summarize"),
+        "hello world",
+        TaskMode::CutAsTrained,
+        DecisionCalibration::default(),
+        &Threads(4),
+    )
+    .unwrap();
+
+    assert_eq!(base_serial.decisions.len(), 3);
+    assert!(!base_serial.any_abstained);
+    // Shared-context 0-ULP invariance across threads for all 3 typed questions.
+    for (s, p) in base_serial.decisions.iter().zip(&base_parallel.decisions) {
+        assert_eq!(
+            s.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            p.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(s.entropy.to_bits(), p.entropy.to_bits());
+        assert_eq!(s.margin.to_bits(), p.margin.to_bits());
+    }
+    // Shared-context choice question matches single-question `score_options_joint` bit-for-bit!
+    let single = score_options_joint(
+        &bound,
+        &tok,
+        "Which route?",
+        &["allow", "review", "block"],
+        Some("Summarize"),
+        "hello world",
+        TaskMode::CutAsTrained,
+        &Serial,
+    )
+    .unwrap();
+    assert_eq!(
+        base_serial.decisions[1].logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        single.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    // Rubric returns finite expected_score in [0.0, 3.0]; YesNo/Choice have None.
+    assert!(base_serial.decisions[0].expected_score.is_none());
+    assert!(base_serial.decisions[1].expected_score.is_none());
+    let exp_score = base_serial.decisions[2].expected_score.unwrap();
+    assert!((0.0..=3.0).contains(&exp_score), "exp_score={exp_score}");
+
+    // Temperature < 1.0 (sharpening) is refused.
+    assert_eq!(
+        score_question_set_joint(
+            &bound,
+            &tok,
+            &specs,
+            None,
+            "hello",
+            TaskMode::CutAsTrained,
+            DecisionCalibration {
+                temperature: 0.5,
+                abstain_below: None,
+                min_margin: None,
+            },
+            &Serial,
+        )
+        .unwrap_err(),
+        TextError::Shape
+    );
+
+    // Temperature > 1.0 softens probabilities (higher/equal entropy) & abstention thresholds fire.
+    let abstained = score_question_set_joint(
+        &bound,
+        &tok,
+        &specs,
+        Some("Summarize"),
+        "hello world",
+        TaskMode::CutAsTrained,
+        DecisionCalibration {
+            temperature: 2.0,
+            abstain_below: Some(0.9999),
+            min_margin: None,
+        },
+        &Serial,
+    )
+    .unwrap();
+    assert!(abstained.any_abstained);
+    assert_eq!(abstained.decisions[0].verdict, DecisionVerdict::Abstain);
+    assert_eq!(
+        abstained.decisions[0].abstain_reason,
+        Some("confidence_below_threshold")
+    );
+    assert!(abstained.decisions[0].entropy >= base_serial.decisions[0].entropy - 1e-6);
+
+    // Margin threshold abstention fires with closed reason `margin_below_threshold`.
+    let margin_abstain = score_question_set_joint(
+        &bound,
+        &tok,
+        &specs[..1],
+        None,
+        "hello world",
+        TaskMode::CutAsTrained,
+        DecisionCalibration {
+            temperature: 1.0,
+            abstain_below: None,
+            min_margin: Some(0.9999),
+        },
+        &Serial,
+    )
+    .unwrap();
+    assert!(margin_abstain.any_abstained);
+    assert_eq!(
+        margin_abstain.decisions[0].abstain_reason,
+        Some("margin_below_threshold")
     );
 }

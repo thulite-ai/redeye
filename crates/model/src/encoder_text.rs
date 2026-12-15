@@ -60,6 +60,7 @@ use core::ops::Range;
 use crate::encoder::EncoderError;
 use crate::exec::Executor;
 use crate::ops;
+use crate::prim;
 use crate::quant_i8::Q8Kernels;
 use crate::xray::XRaySpanHead;
 use redeye_core::bounds::encoder::ENCODER_OPTIONS_MAX;
@@ -68,7 +69,7 @@ pub use redeye_text::Settling;
 use redeye_text::{EncoderBpe, Refusal};
 
 use crate::encoder_annotate::{CardBoundEncoder, Trained};
-use crate::encoder_joint::JointBoundEncoder;
+use crate::encoder_joint::{EncodedQuestion, JointBoundEncoder};
 use crate::encoder_runner::{RunnerError, fold_window};
 use crate::framing::{self, FramingError, LineIds, TaskMode, TaskRead};
 use crate::identity::{Framing, Prepass};
@@ -802,6 +803,474 @@ pub fn score_options_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
         logits,
         probabilities,
         winner,
+        settling,
+        task: framed.task(),
+    })
+}
+
+/// Maximum candidate options per dynamic question (`64 <= ENCODER_OPTIONS_MAX`).
+pub const DECIDE_OPTIONS_MAX: usize = 64;
+/// Maximum questions scored together in one shared-context batch.
+pub const DECIDE_QUESTIONS_MAX: usize = 32;
+
+const _: () = assert!(DECIDE_OPTIONS_MAX <= ENCODER_OPTIONS_MAX);
+
+/// The structural kind of a dynamic policy question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuestionKind {
+    /// Binary decision (`2` options; `probabilities[1]` is the calibrated `yes` probability).
+    YesNo,
+    /// Multi-class selection across `2..=DECIDE_OPTIONS_MAX` discrete options.
+    Choice,
+    /// Ordered ordinal rubric across `2..=DECIDE_OPTIONS_MAX` levels returning both
+    /// per-level probabilities and a deterministic expected numeric score.
+    Rubric,
+}
+
+impl QuestionKind {
+    /// Canonical lowercase wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::YesNo => "yes_no",
+            Self::Choice => "choice",
+            Self::Rubric => "rubric",
+        }
+    }
+}
+
+/// One typed question in a shared-context [`score_question_set_joint`] request.
+#[derive(Clone, Copy, Debug)]
+pub struct DynamicQuestionSpec<'a> {
+    /// Binary `YesNo`, multi-way `Choice`, or ordinal `Rubric`.
+    pub kind: QuestionKind,
+    /// Natural-language question text.
+    pub question: &'a str,
+    /// Candidate option strings (`2` for `YesNo`; `2..=DECIDE_OPTIONS_MAX` for `Choice`/`Rubric`).
+    pub options: &'a [&'a str],
+    /// Optional numeric scores per level for `QuestionKind::Rubric` (defaults to `0.0, 1.0, ...`).
+    pub rubric_scores: Option<&'a [f32]>,
+}
+
+/// Calibration and abstention/escalation policy applied after raw option scoring.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecisionCalibration {
+    /// Post-hoc temperature divisor (`>= 1.0`, never sharpens).
+    pub temperature: f32,
+    /// Abstain / flag for escalation when top-1 calibrated probability `< abstain_below`.
+    pub abstain_below: Option<f32>,
+    /// Abstain / flag for escalation when `(top1_prob - top2_prob) < min_margin`.
+    pub min_margin: Option<f32>,
+}
+
+impl Default for DecisionCalibration {
+    fn default() -> Self {
+        Self {
+            temperature: 1.0,
+            abstain_below: None,
+            min_margin: None,
+        }
+    }
+}
+
+/// Whether the model made a confident local decision or abstained (escalate).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecisionVerdict {
+    /// Confident local decision within configured thresholds.
+    Decided,
+    /// Below confidence/margin threshold or unsettled input; caller should escalate or review.
+    Abstain,
+}
+
+impl DecisionVerdict {
+    /// Canonical lowercase wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Decided => "decided",
+            Self::Abstain => "abstain",
+        }
+    }
+}
+
+/// One question's calibrated decision output inside [`ScoredQuestionSet`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuestionDecision {
+    /// Question type (`yes_no`, `choice`, or `rubric`).
+    pub kind: QuestionKind,
+    /// Raw uncalibrated option logits from the winning cautious window.
+    pub logits: Vec<f32>,
+    /// Temperature-scaled logits (`logit / temperature`).
+    pub calibrated_logits: Vec<f32>,
+    /// Deterministic two-pass softmax probabilities of [`Self::calibrated_logits`].
+    pub probabilities: Vec<f32>,
+    /// Index of the highest-probability option (earliest index on exact tie).
+    pub winner: usize,
+    /// Top-1 calibrated probability (`probabilities[winner]`).
+    pub confidence: f32,
+    /// Margin between top-1 and top-2 calibrated probabilities (`top1 - top2`).
+    pub margin: f32,
+    /// Deterministic Shannon entropy in nats (`-sum p_i * ln(p_i)` via certified `prim::log1p`).
+    pub entropy: f32,
+    /// Expected ordinal score (`sum p_i * score_i`) when `kind == QuestionKind::Rubric`.
+    pub expected_score: Option<f32>,
+    /// `Decided` or `Abstain` (escalate).
+    pub verdict: DecisionVerdict,
+    /// Closed reason code when `verdict == DecisionVerdict::Abstain`.
+    pub abstain_reason: Option<&'static str>,
+}
+
+/// Result of scoring a batch of typed dynamic questions over ONE shared document context.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScoredQuestionSet {
+    /// Document windows encoded (each window ran through the backbone exactly once).
+    pub windows: usize,
+    /// Per-question calibrated decisions, in the caller's question order.
+    pub decisions: Vec<QuestionDecision>,
+    /// `true` if any question returned [`DecisionVerdict::Abstain`].
+    pub any_abstained: bool,
+    /// Whether the pre-pass settled across every question, option, task, and content.
+    pub settling: Settling,
+    /// Whether the task fit within `task_max` or was cut.
+    pub task: TaskRead,
+}
+
+fn validate_calibration(cal: DecisionCalibration) -> Result<(), TextError> {
+    if !cal.temperature.is_finite() || cal.temperature < 1.0 {
+        return Err(TextError::Shape);
+    }
+    if let Some(p) = cal.abstain_below
+        && (!p.is_finite() || !(0.0..=1.0).contains(&p))
+    {
+        return Err(TextError::Shape);
+    }
+    if let Some(m) = cal.min_margin
+        && (!m.is_finite() || !(0.0..=1.0).contains(&m))
+    {
+        return Err(TextError::Shape);
+    }
+    Ok(())
+}
+
+fn shannon_entropy_nats(probs: &[f32]) -> Result<f32, TextError> {
+    let mut ent = 0.0_f32;
+    for &p in probs {
+        if !p.is_finite() || p < 0.0 {
+            return Err(TextError::Encoder(EncoderError::Nonfinite));
+        }
+        // For p == 0 or sub-epsilon, p * ln(p) -> 0 cleanly without domain error.
+        if p > 1.0e-7_f32 {
+            let ln_p = prim::log1p(p - 1.0_f32)
+                .map_err(|_| TextError::Encoder(EncoderError::Nonfinite))?;
+            ent -= p * ln_p;
+        }
+    }
+    if ent < 0.0_f32 {
+        ent = 0.0_f32;
+    }
+    if !ent.is_finite() {
+        return Err(TextError::Encoder(EncoderError::Nonfinite));
+    }
+    Ok(ent)
+}
+
+type WindowChoice = (Vec<f32>, Vec<f32>, Vec<f32>);
+
+/// Score `1..=DECIDE_QUESTIONS_MAX` typed dynamic policy questions (`YesNo`,
+/// `Choice`, `Rubric`) over a shared `content` (with optional `task`), encoding
+/// each document window through the backbone **exactly once** and applying
+/// optional never-sharpening temperature scaling and confidence/margin abstention.
+///
+/// # Errors
+///
+/// `TextError::Shape` on missing dynamic head, empty/oversized question or option
+/// counts, invalid calibration (`temperature < 1.0` or out-of-range thresholds),
+/// or invalid `Rubric` scores; plus any tokenizer, framing, or encoder refusal.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "shared-context multi-question encoding, single-pass window loop, and deterministic calibration/abstention"
+)]
+pub fn score_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
+    bound: &JointBoundEncoder<K>,
+    tok: &AdmittedTokenizer,
+    questions: &[DynamicQuestionSpec<'_>],
+    task: Option<&str>,
+    content: &str,
+    mode: TaskMode,
+    cal: DecisionCalibration,
+    exec: &E,
+) -> Result<ScoredQuestionSet, TextError> {
+    if !bound.has_dynamic()
+        || questions.is_empty()
+        || questions.len() > DECIDE_QUESTIONS_MAX
+    {
+        return Err(TextError::Shape);
+    }
+    validate_calibration(cal)?;
+    for spec in questions {
+        if spec.question.is_empty() {
+            return Err(TextError::Shape);
+        }
+        match spec.kind {
+            QuestionKind::YesNo => {
+                if spec.options.len() != 2 || spec.rubric_scores.is_some() {
+                    return Err(TextError::Shape);
+                }
+            }
+            QuestionKind::Choice => {
+                if spec.options.len() < 2
+                    || spec.options.len() > DECIDE_OPTIONS_MAX
+                    || spec.rubric_scores.is_some()
+                {
+                    return Err(TextError::Shape);
+                }
+            }
+            QuestionKind::Rubric => {
+                if spec.options.len() < 2 || spec.options.len() > DECIDE_OPTIONS_MAX {
+                    return Err(TextError::Shape);
+                }
+                if let Some(scores) = spec.rubric_scores
+                    && (scores.len() != spec.options.len()
+                        || scores.iter().any(|v| !v.is_finite()))
+                {
+                    return Err(TextError::Shape);
+                }
+            }
+        }
+        if spec.options.iter().any(|o| o.is_empty()) {
+            return Err(TextError::Shape);
+        }
+    }
+
+    let trained = bound.trained();
+    if tok.digest != trained.tokenizer {
+        return Err(TextError::TokenizerDigest);
+    }
+    if tok.prepass != trained.prepass {
+        return Err(TextError::PrepassMismatch);
+    }
+    let vocab = bound.config().vocab_size;
+    let outside = |id: u32| !usize::try_from(id).is_ok_and(|id| id < vocab);
+    let Framing::TaskLineContentLineShortLast = trained.framing;
+
+    // 1. Pre-encode all questions and options once into mean-pooled backbone vectors.
+    let mut settling = Settling::Settled;
+    let hidden = bound.config().hidden_size;
+    let mut short_buf = Vec::new();
+    let mut encode_short = |ids: &[u32]| -> Result<Vec<f32>, TextError> {
+        short_buf.clear();
+        let take = ids.len().min(SHORT_POLICY_INNER_MAX);
+        short_buf
+            .try_reserve(take.saturating_add(2))
+            .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+        short_buf.push(tok.lines.cls);
+        if let Some(slice) = ids.get(..take) {
+            short_buf.extend_from_slice(slice);
+        }
+        short_buf.push(tok.lines.sep);
+        bound
+            .mean_pool_window(&short_buf, exec)
+            .map_err(|e| match e {
+                EncoderError::TokenOutOfRange { .. } => TextError::OutOfVocabulary,
+                other => TextError::Encoder(other),
+            })
+    };
+
+    let mut owned_encoded: Vec<(Vec<f32>, Vec<f32>, usize)> = Vec::new();
+    owned_encoded
+        .try_reserve_exact(questions.len())
+        .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+    for spec in questions {
+        let (q_ids, q_set) = tok.encode(spec.question)?;
+        check_ids(&[&q_ids], |id| tok.table.is_special(id), outside)?;
+        if q_set == Settling::Unsettled {
+            settling = Settling::Unsettled;
+        }
+        let q_vec = encode_short(&q_ids)?;
+        let mut o_vecs = Vec::new();
+        o_vecs
+            .try_reserve_exact(spec.options.len().saturating_mul(hidden))
+            .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+        for opt in spec.options {
+            let (o_ids, o_set) = tok.encode(opt)?;
+            check_ids(&[&o_ids], |id| tok.table.is_special(id), outside)?;
+            if o_set == Settling::Unsettled {
+                settling = Settling::Unsettled;
+            }
+            let ov = encode_short(&o_ids)?;
+            o_vecs.extend_from_slice(&ov);
+        }
+        owned_encoded.push((q_vec, o_vecs, spec.options.len()));
+    }
+
+    let encoded_refs: Vec<EncodedQuestion<'_>> = owned_encoded
+        .iter()
+        .map(|(q, o, k)| EncodedQuestion {
+            question: q.as_slice(),
+            options: o.as_slice(),
+            option_count: *k,
+        })
+        .collect();
+
+    // 2. Encode shared task & content ONCE and frame exact windows.
+    let (task_ids, task_set) = match task.map(|t| tok.encode(t)).transpose()? {
+        Some((ids, s)) => (Some(ids), s),
+        None => (None, Settling::Settled),
+    };
+    let (body, body_set) = tok.encode(content)?;
+    if task_set == Settling::Unsettled || body_set == Settling::Unsettled {
+        settling = Settling::Unsettled;
+    }
+    let pieces = [
+        tok.lines.task_line.as_slice(),
+        tok.lines.newline.as_slice(),
+        tok.lines.content_line.as_slice(),
+        task_ids.as_deref().unwrap_or_default(),
+        body.as_slice(),
+    ];
+    check_ids(&pieces, |id| tok.table.is_special(id), outside)?;
+    let framed = framing::frame(
+        trained.profile,
+        tok.lines.cls,
+        tok.lines.sep,
+        LineIds {
+            task_line: &tok.lines.task_line,
+            newline: &tok.lines.newline,
+            content_line: &tok.lines.content_line,
+        },
+        task_ids.as_deref(),
+        body.len(),
+        mode,
+    )
+    .map_err(TextError::Framing)?;
+
+    // 3. Run ONE backbone + joint pass per document window, keeping each question's cautious window.
+    let mut best_per_q: Vec<Option<WindowChoice>> = Vec::new();
+    best_per_q
+        .try_reserve_exact(questions.len())
+        .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+    best_per_q.resize_with(questions.len(), || None);
+
+    for index in 0..framed.ranges().len() {
+        let window = framed
+            .window(&body, tok.lines.sep, index)
+            .ok_or(TextError::Encoder(EncoderError::Resource))?;
+        let batch_logits = bound
+            .score_question_batch_window(&window, &encoded_refs, exec)
+            .map_err(|e| match e {
+                EncoderError::TokenOutOfRange { .. } => TextError::OutOfVocabulary,
+                other => TextError::Encoder(other),
+            })?;
+        if batch_logits.len() != questions.len() {
+            return Err(TextError::Shape);
+        }
+        for ((slot, raw_logits), spec) in best_per_q.iter_mut().zip(batch_logits).zip(questions) {
+            if raw_logits.len() != spec.options.len() || raw_logits.iter().any(|v| !v.is_finite()) {
+                return Err(TextError::Shape);
+            }
+            let mut cal_logits = Vec::new();
+            cal_logits
+                .try_reserve_exact(raw_logits.len())
+                .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+            for &v in &raw_logits {
+                let scaled = v / cal.temperature;
+                if !scaled.is_finite() {
+                    return Err(TextError::Encoder(EncoderError::Nonfinite));
+                }
+                cal_logits.push(scaled);
+            }
+            let mut probs = cal_logits.clone();
+            ops::softmax(&mut probs).map_err(|_| TextError::Encoder(EncoderError::Nonfinite))?;
+            let take = match slot {
+                None => true,
+                Some((_, _, prev_probs)) => probs.first() < prev_probs.first(),
+            };
+            if take {
+                *slot = Some((raw_logits, cal_logits, probs));
+            }
+        }
+    }
+
+    // 4. Finalize calibrated probabilities, top1/top2 margin, entropy, rubric score & abstention.
+    let mut decisions = Vec::new();
+    decisions
+        .try_reserve_exact(questions.len())
+        .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+    let mut any_abstained = false;
+
+    for (slot, spec) in best_per_q.into_iter().zip(questions) {
+        let (logits, calibrated_logits, probabilities) = slot.ok_or(TextError::Shape)?;
+        let mut winner = 0_usize;
+        let mut top1 = probabilities.first().copied().ok_or(TextError::Shape)?;
+        let mut top2 = 0.0_f32;
+        for (idx, &p) in probabilities.iter().enumerate().skip(1) {
+            if p > top1 {
+                top2 = top1;
+                top1 = p;
+                winner = idx;
+            } else if p > top2 {
+                top2 = p;
+            }
+        }
+        let margin = (top1 - top2).max(0.0_f32);
+        let entropy = shannon_entropy_nats(&probabilities)?;
+        let expected_score = if spec.kind == QuestionKind::Rubric {
+            let mut acc = 0.0_f32;
+            for (idx, &p) in probabilities.iter().enumerate() {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "idx < DECIDE_OPTIONS_MAX (64), exact in f32"
+                )]
+                let level_val = spec
+                    .rubric_scores
+                    .and_then(|s| s.get(idx).copied())
+                    .unwrap_or(idx as f32);
+                acc += p * level_val;
+            }
+            if !acc.is_finite() {
+                return Err(TextError::Encoder(EncoderError::Nonfinite));
+            }
+            Some(acc)
+        } else {
+            None
+        };
+
+        let abstain_reason = if settling == Settling::Unsettled {
+            Some("unsettled_input")
+        } else if cal.abstain_below.is_some_and(|thr| top1 < thr) {
+            Some("confidence_below_threshold")
+        } else if cal.min_margin.is_some_and(|thr| margin < thr) {
+            Some("margin_below_threshold")
+        } else {
+            None
+        };
+        let verdict = if abstain_reason.is_some() {
+            any_abstained = true;
+            DecisionVerdict::Abstain
+        } else {
+            DecisionVerdict::Decided
+        };
+
+        decisions.push(QuestionDecision {
+            kind: spec.kind,
+            logits,
+            calibrated_logits,
+            probabilities,
+            winner,
+            confidence: top1,
+            margin,
+            entropy,
+            expected_score,
+            verdict,
+            abstain_reason,
+        });
+    }
+
+    Ok(ScoredQuestionSet {
+        windows: framed.ranges().len(),
+        decisions,
+        any_abstained,
         settling,
         task: framed.task(),
     })
