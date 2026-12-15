@@ -34,6 +34,14 @@
 //! Any other format is refused by name. The description's shape digest
 //! (field 9) is still read by nothing.
 //!
+//! [`read_redeye_base_configuration`] reads a `redeye_base_v1` file the same
+//! way over its own closed list ([`ConfigKey::REDEYE_BASE`]): affine
+//! `LayerNorm` (`norm_type` `layer_norm`, `layer_norm_eps`), per-head QK-Norm
+//! (`qk_norm` true), `GeGLU` (`hidden_act` `gelu`), and the global/local
+//! rotary schedule (`global_attn_every`, `local_window`, `rope_theta_global`,
+//! `rope_theta_local`). A layer `l` is global when `l % global_attn_every`
+//! is 0; any other is local, reading `local_window / 2` positions each side.
+//!
 //! Note: nothing selects it, and no image links this crate.
 
 use alloc::vec::Vec;
@@ -97,9 +105,11 @@ pub const IGNORED_KEYS: [(&str, &str); 14] = [
 /// The keys read, each used or checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConfigKey {
-    /// `model_type`: `ultrabert` only.
+    /// `model_type`: `ultrabert` only (`redeye_base_v1` for
+    /// [`ConfigKey::REDEYE_BASE`]).
     ModelType,
-    /// `hidden_act`: `silu` only (`SwiGLU`).
+    /// `hidden_act`: `silu` only (`SwiGLU`; `gelu`, `GeGLU`, for
+    /// [`ConfigKey::REDEYE_BASE`]).
     HiddenAct,
     /// `attention_bias`: false only.
     AttentionBias,
@@ -131,6 +141,23 @@ pub enum ConfigKey {
     RopeParameters,
     /// `max_position_embeddings`: at least the trained window.
     MaxPositionEmbeddings,
+    /// `norm_type`: `layer_norm` only (affine, with a bias).
+    NormType,
+    /// `qk_norm`: true only (per-head affine norm of queries and keys
+    /// before rotary positions).
+    QkNorm,
+    /// `layer_norm_eps`.
+    LayerNormEps,
+    /// `global_attn_every`: layer `l` is global when `l % global_attn_every`
+    /// is 0.
+    GlobalAttnEvery,
+    /// `local_window`: a local layer's whole span, even; it reads half of
+    /// it on each side.
+    LocalWindow,
+    /// `rope_theta_global`: a global layer's `RoPE` base.
+    RopeThetaGlobal,
+    /// `rope_theta_local`: a local layer's `RoPE` base.
+    RopeThetaLocal,
 }
 
 impl ConfigKey {
@@ -154,6 +181,29 @@ impl ConfigKey {
         ConfigKey::MaxPositionEmbeddings,
     ];
 
+    /// Every key a `redeye_base_v1` file must hold, in the order
+    /// [`read_redeye_base_configuration`] checks them.
+    pub const REDEYE_BASE: [ConfigKey; 18] = [
+        ConfigKey::ModelType,
+        ConfigKey::HiddenAct,
+        ConfigKey::NormType,
+        ConfigKey::QkNorm,
+        ConfigKey::AttentionBias,
+        ConfigKey::MlpBias,
+        ConfigKey::VocabSize,
+        ConfigKey::HiddenSize,
+        ConfigKey::NumHiddenLayers,
+        ConfigKey::NumAttentionHeads,
+        ConfigKey::HeadDim,
+        ConfigKey::IntermediateSize,
+        ConfigKey::LayerNormEps,
+        ConfigKey::GlobalAttnEvery,
+        ConfigKey::LocalWindow,
+        ConfigKey::RopeThetaGlobal,
+        ConfigKey::RopeThetaLocal,
+        ConfigKey::MaxPositionEmbeddings,
+    ];
+
     /// The key as the file spells it.
     #[must_use]
     pub const fn key(self) -> &'static str {
@@ -174,6 +224,13 @@ impl ConfigKey {
             ConfigKey::SlidingWindow => "sliding_window",
             ConfigKey::RopeParameters => "rope_parameters",
             ConfigKey::MaxPositionEmbeddings => "max_position_embeddings",
+            ConfigKey::NormType => "norm_type",
+            ConfigKey::QkNorm => "qk_norm",
+            ConfigKey::LayerNormEps => "layer_norm_eps",
+            ConfigKey::GlobalAttnEvery => "global_attn_every",
+            ConfigKey::LocalWindow => "local_window",
+            ConfigKey::RopeThetaGlobal => "rope_theta_global",
+            ConfigKey::RopeThetaLocal => "rope_theta_local",
         }
     }
 }
@@ -227,7 +284,9 @@ pub struct Configuration {
     pub encoder: EncoderConfig,
     /// The file's `sliding_window`, as written: a sliding layer's radius
     /// (`sliding_radius`) and what the golden probe's floor derives from
-    /// ([`probe_floor`]), whether or not a layer slides.
+    /// ([`probe_floor`]), whether or not a layer slides. For a
+    /// `redeye_base_v1` file, half its `local_window`: a local layer's
+    /// radius, the same quantity.
     pub sliding_window: usize,
 }
 
@@ -274,8 +333,99 @@ pub fn read_configuration(
     if digest(1, bytes) != fields.v2.backbone_configuration {
         return Err(ConfigError::Digest);
     }
-    let at = Parser::scan(bytes)?;
-    configuration(&Found { bytes, at }, fields.profile)
+    let keys = &ConfigKey::ALL;
+    let at = Parser::scan(bytes, keys)?;
+    configuration(&Found { bytes, keys, at }, fields.profile)
+}
+
+/// The `RedeyeBaseV1` encoder's configuration from the file `bytes`, which
+/// must be the configuration file `fields` pins, at the trained window
+/// `fields` holds.
+///
+/// # Errors
+///
+/// As [`read_configuration`], over [`ConfigKey::REDEYE_BASE`] and in its
+/// order; `local_window` odd, or more layers' positions than
+/// `max_position_embeddings` admits, are [`ConfigError::Unsupported`].
+pub fn read_redeye_base_configuration(
+    bytes: &[u8],
+    fields: &ModelFieldsV3,
+) -> Result<Configuration, ConfigError> {
+    if digest(1, bytes) != fields.v2.backbone_configuration {
+        return Err(ConfigError::Digest);
+    }
+    let keys = &ConfigKey::REDEYE_BASE;
+    let at = Parser::scan(bytes, keys)?;
+    redeye_base_configuration(&Found { bytes, keys, at }, fields.profile)
+}
+
+/// The configuration a `redeye_base_v1` file's read keys make.
+fn redeye_base_configuration(
+    file: &Found<'_>,
+    profile: TrainedProfile,
+) -> Result<Configuration, ConfigError> {
+    file.string_is(ConfigKey::ModelType, REDEYE_BASE_TYPE)?;
+    file.string_is(ConfigKey::HiddenAct, GELU)?;
+    file.string_is(ConfigKey::NormType, LAYER_NORM)?;
+    file.true_is(ConfigKey::QkNorm)?;
+    file.false_is(ConfigKey::AttentionBias)?;
+    file.false_is(ConfigKey::MlpBias)?;
+    let vocab_size = file.count(ConfigKey::VocabSize)?;
+    let hidden_size = file.count(ConfigKey::HiddenSize)?;
+    let num_layers = file.count(ConfigKey::NumHiddenLayers)?;
+    let num_heads = file.count(ConfigKey::NumAttentionHeads)?;
+    let head_dim = file.count(ConfigKey::HeadDim)?;
+    if num_heads.checked_mul(head_dim) != Some(hidden_size) {
+        return Err(ConfigError::Unsupported(ConfigKey::HeadDim));
+    }
+    let intermediate_size = file.count(ConfigKey::IntermediateSize)?;
+    let norm_eps = file.positive(ConfigKey::LayerNormEps)?;
+    let every = file.count(ConfigKey::GlobalAttnEvery)?;
+    let local_window = file.count(ConfigKey::LocalWindow)?;
+    if local_window % 2 != 0 {
+        return Err(ConfigError::Unsupported(ConfigKey::LocalWindow));
+    }
+    let radius = local_window
+        .checked_div(2)
+        .ok_or(ConfigError::Unsupported(ConfigKey::LocalWindow))?;
+    let global_theta = file.positive(ConfigKey::RopeThetaGlobal)?;
+    let local_theta = file.positive(ConfigKey::RopeThetaLocal)?;
+    let window = usize::try_from(profile.window)
+        .map_err(|_| ConfigError::Unsupported(ConfigKey::MaxPositionEmbeddings))?;
+    if file.count(ConfigKey::MaxPositionEmbeddings)? < window {
+        return Err(ConfigError::Unsupported(ConfigKey::MaxPositionEmbeddings));
+    }
+    let mut layer_window_radii = Vec::new();
+    let mut layer_rope_theta = Vec::new();
+    layer_window_radii
+        .try_reserve_exact(num_layers)
+        .map_err(|_| ConfigError::Syntax)?;
+    layer_rope_theta
+        .try_reserve_exact(num_layers)
+        .map_err(|_| ConfigError::Syntax)?;
+    for layer in 0..num_layers {
+        let global = layer.checked_rem(every) == Some(0);
+        layer_window_radii.push((!global).then_some(radius));
+        layer_rope_theta.push(if global { global_theta } else { local_theta });
+    }
+    let config = EncoderConfig {
+        arch: EncoderArch::RedeyeBaseV1,
+        vocab_size,
+        hidden_size,
+        num_layers,
+        num_heads,
+        head_dim,
+        intermediate_size,
+        norm_eps,
+        layer_window_radii,
+        layer_rope_theta,
+        max_seq_len: window,
+    };
+    config.validate().map_err(ConfigError::Encoder)?;
+    Ok(Configuration {
+        encoder: config,
+        sliding_window: radius,
+    })
 }
 
 /// The configuration the read keys make.
@@ -467,6 +617,12 @@ const KEY_BYTES_MAX: usize = 23;
 const MODEL_TYPE: &str = "ultrabert";
 /// `hidden_act`'s one value.
 const HIDDEN_ACT: &str = "silu";
+/// A `redeye_base_v1` file's `model_type`.
+const REDEYE_BASE_TYPE: &str = "redeye_base_v1";
+/// A `redeye_base_v1` file's `hidden_act`.
+const GELU: &str = "gelu";
+/// A `redeye_base_v1` file's `norm_type`.
+const LAYER_NORM: &str = "layer_norm";
 /// A sliding layer, in `layer_types` and as a key of `rope_parameters`.
 const SLIDING: &str = "sliding_attention";
 /// A full layer, in `layer_types` and as a key of `rope_parameters`.
@@ -481,15 +637,28 @@ const ROPE_DEFAULT: &str = "default";
 /// Every string a read key accepts as its value: the list the test derives
 /// `VALUE_BYTES_MAX` from.
 #[cfg(test)]
-const ACCEPTED_STRINGS: [&str; 5] = [MODEL_TYPE, HIDDEN_ACT, SLIDING, FULL, ROPE_DEFAULT];
+const ACCEPTED_STRINGS: [&str; 8] = [
+    MODEL_TYPE,
+    HIDDEN_ACT,
+    SLIDING,
+    FULL,
+    ROPE_DEFAULT,
+    REDEYE_BASE_TYPE,
+    GELU,
+    LAYER_NORM,
+];
 
 /// The longest of `ACCEPTED_STRINGS`, in bytes (`sliding_attention`; a
 /// test derives it). A longer value is refused by its key, so no more of a
 /// value than this is kept.
 const VALUE_BYTES_MAX: usize = 17;
 
-/// The keys read.
-const READ_KEYS: usize = ConfigKey::ALL.len();
+/// The most keys one reader reads: the longer of its two closed lists.
+const READ_KEYS: usize = if ConfigKey::ALL.len() > ConfigKey::REDEYE_BASE.len() {
+    ConfigKey::ALL.len()
+} else {
+    ConfigKey::REDEYE_BASE.len()
+};
 
 /// A string's bytes after its escapes, kept up to `N`, and its whole length.
 struct Short<const N: usize> {
@@ -513,11 +682,11 @@ enum Group {
     Unknown(usize),
 }
 
-fn group(key: &Short<KEY_BYTES_MAX>) -> Group {
+fn group(key: &Short<KEY_BYTES_MAX>, keys: &[ConfigKey]) -> Group {
     let Some(text) = key.text() else {
         return Group::Unknown(key.len);
     };
-    if let Some(at) = ConfigKey::ALL.iter().position(|k| k.key() == text) {
+    if let Some(at) = keys.iter().position(|k| k.key() == text) {
         return Group::Read(at);
     }
     if let Some(at) = IGNORED_KEYS.iter().position(|(k, _)| *k == text) {
@@ -532,8 +701,11 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    /// The first pass: where each read key's value starts.
-    fn scan(bytes: &'a [u8]) -> Result<[Option<usize>; READ_KEYS], ConfigError> {
+    /// The first pass: where each of `keys`'s values starts.
+    fn scan(
+        bytes: &'a [u8],
+        keys: &[ConfigKey],
+    ) -> Result<[Option<usize>; READ_KEYS], ConfigError> {
         let mut p = Parser { bytes, at: 0 };
         let mut read = [None; READ_KEYS];
         let mut ignored = [false; IGNORED_KEYS.len()];
@@ -550,7 +722,7 @@ impl<'a> Parser<'a> {
                 p.space();
                 p.literal(b":")?;
                 p.space();
-                match group(&key) {
+                match group(&key, keys) {
                     Group::Read(at) => {
                         let slot = read.get_mut(at).ok_or(ConfigError::Syntax)?;
                         if slot.is_some() {
@@ -833,12 +1005,14 @@ const fn utf8_width(first: u8) -> Option<usize> {
 /// The second pass: each read key's value, read where it starts.
 struct Found<'a> {
     bytes: &'a [u8],
+    keys: &'static [ConfigKey],
     at: [Option<usize>; READ_KEYS],
 }
 
 impl<'a> Found<'a> {
     fn value(&self, key: ConfigKey) -> Result<Parser<'a>, ConfigError> {
-        let at = ConfigKey::ALL
+        let at = self
+            .keys
             .iter()
             .position(|k| *k == key)
             .and_then(|place| self.at.get(place).copied().flatten())
@@ -860,6 +1034,12 @@ impl<'a> Found<'a> {
     fn false_is(&self, key: ConfigKey) -> Result<(), ConfigError> {
         self.value(key)?
             .literal(b"false")
+            .map_err(|_| ConfigError::Unsupported(key))
+    }
+
+    fn true_is(&self, key: ConfigKey) -> Result<(), ConfigError> {
+        self.value(key)?
+            .literal(b"true")
             .map_err(|_| ConfigError::Unsupported(key))
     }
 
@@ -1001,6 +1181,7 @@ mod tests {
     fn the_kept_lengths_are_the_closed_lists_longest() {
         let keys = ConfigKey::ALL
             .iter()
+            .chain(ConfigKey::REDEYE_BASE.iter())
             .map(|k| k.key())
             .chain(IGNORED_KEYS.iter().map(|(k, _)| *k))
             .chain([SLIDING, FULL, ROPE_THETA, ROPE_TYPE]);
