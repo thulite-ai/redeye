@@ -2898,6 +2898,18 @@ fn v4_kit_seal_verify_info_scan_xray_and_bench_end_to_end() {
         "{info_out}"
     );
     assert!(
+        info_out.contains("state          watch-only (qualified: no, tuned: no)"),
+        "{info_out}"
+    );
+    assert!(
+        info_out.contains("instructions.alarm     700000 (watch profile cut)"),
+        "{info_out}"
+    );
+    assert!(
+        !info_out.contains("card 1% benign cut") && !info_out.contains("card 10% benign cut"),
+        "v4 kit info must not imply unmeasured benign FPR cuts: {info_out}"
+    );
+    assert!(
         info_out.contains("secrets.balanced       900000"),
         "{info_out}"
     );

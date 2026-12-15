@@ -143,20 +143,31 @@ fn req_u32(obj: &Value, key: &str, context: &str) -> Result<u32, String> {
     u32::try_from(raw).map_err(|_| format!("{context}: `{key}` out of u32 range"))
 }
 
-fn req_f32(obj: &Value, key: &str, context: &str) -> Result<f32, String> {
+fn req_f64(obj: &Value, key: &str, context: &str) -> Result<f64, String> {
     let val = obj
         .get(key)
         .ok_or_else(|| format!("{context}: missing number `{key}`"))?;
     #[allow(
         clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        reason = "calibration parameters are small finite binary32 values checked by Calibration::new"
+        reason = "calibration parameters are checked for finiteness in binary64 before narrowing"
     )]
     let f = match val {
-        Value::Float(v) => *v as f32,
-        Value::Int(n) => *n as f32,
+        Value::Float(v) => *v,
+        Value::Int(n) => *n as f64,
         _ => return Err(format!("{context}: `{key}` must be a number")),
     };
+    if !f.is_finite() {
+        return Err(format!("{context}: `{key}` must be finite"));
+    }
+    Ok(f)
+}
+
+fn narrow_f32(val: f64, key: &str, context: &str) -> Result<f32, String> {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "calibration parameters are checked in binary64 before narrowing and validated by Calibration::new"
+    )]
+    let f = val as f32;
     if !f.is_finite() {
         return Err(format!("{context}: `{key}` must be finite"));
     }
@@ -262,8 +273,15 @@ fn parse_points(val: &Value) -> Result<[(Calibration, OperatingCuts); JOINT_FIEL
             .as_object()
             .ok_or_else(|| format!("{ctx} must be an object"))?;
         check_allowed_keys(item_entries, &ALLOWED_POINT_KEYS, &ctx)?;
-        let temp = req_f32(item, "temperature", &ctx)?;
-        let bias = req_f32(item, "bias", &ctx)?;
+        let temp_f64 = req_f64(item, "temperature", &ctx)?;
+        if temp_f64 < 1.0 {
+            return Err(format!(
+                "{ctx}: invalid calibration (temperature must be >= 1.0 before binary32 narrowing)"
+            ));
+        }
+        let bias_f64 = req_f64(item, "bias", &ctx)?;
+        let temp = narrow_f32(temp_f64, "temperature", &ctx)?;
+        let bias = narrow_f32(bias_f64, "bias", &ctx)?;
         let calibration = Calibration::new(temp, bias)
             .map_err(|e| format!("{ctx}: invalid calibration ({})", e.name()))?;
         let cuts = OperatingCuts {
@@ -870,15 +888,21 @@ mod tests {
                 .contains("json-duplicate-key")
         );
 
-        // 3. Temperature < 1.0 refused.
-        let cool =
-            make_spec_json(false, 32).replace("\"temperature\": 1.5", "\"temperature\": 0.5");
-        fs::write(&spec, cool).unwrap();
-        assert!(
-            seal_v4_kit(&dir, &spec, BestQ8::detect())
-                .unwrap_err()
-                .contains("invalid calibration")
-        );
+        // 3. Temperature < 1.0 refused (including values like 0.99999999 that
+        //    would round up to 1.0 if narrowed to binary32 before validation).
+        for bad_temp in ["0.5", "0.99999999"] {
+            let cool = make_spec_json(false, 32).replace(
+                "\"temperature\": 1.5",
+                &format!("\"temperature\": {bad_temp}"),
+            );
+            fs::write(&spec, cool).unwrap();
+            assert!(
+                seal_v4_kit(&dir, &spec, BestQ8::detect())
+                    .unwrap_err()
+                    .contains("invalid calibration"),
+                "temperature {bad_temp} must be refused"
+            );
+        }
 
         // 4. Orphan xray.safetensors and orphan xray.json when spec declares xray: "none".
         fs::write(&spec, make_spec_json(false, 32)).unwrap();

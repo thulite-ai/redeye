@@ -1974,6 +1974,14 @@ pub(crate) fn format_kit_info(kit: &LoadedKit) -> String {
     let _ = writeln!(out, "identity       {}", kit.identity_hex());
     let _ = writeln!(out, "card_digest    {}", kit.card_digest_hex());
     let _ = writeln!(out, "backend        {}", kit.backend_name);
+    let state = kit.card.state();
+    let _ = writeln!(
+        out,
+        "state          {} (qualified: {}, tuned: {})",
+        state.mode.name(),
+        if state.qualified { "yes" } else { "no" },
+        if state.tuned { "yes" } else { "no" },
+    );
     let _ = writeln!(
         out,
         "measured_on    {}",
@@ -2009,6 +2017,53 @@ pub(crate) fn format_kit_info(kit: &LoadedKit) -> String {
 fn write_kit_thresholds(out: &mut String, cuts: &KitCuts) {
     let balanced = OperatingProfile::Balanced.resolve_alarm(cuts);
     let _ = writeln!(out, "\nthresholds (ppm):");
+    if let Some(v4) = cuts.v4 {
+        let _ = writeln!(
+            out,
+            "  instructions.alarm     {} (watch profile cut)",
+            cuts.alarm
+        );
+        if let Some(n) = cuts.near {
+            let _ = writeln!(out, "  instructions.near      {n} (near-band cut)");
+        }
+        let _ = writeln!(
+            out,
+            "  instructions.balanced  {balanced} (balanced profile cut)"
+        );
+        let _ = writeln!(
+            out,
+            "  instructions.deep      {} (cascade escalation cut)",
+            v4.deep_escalate
+        );
+        if let Some(s) = cuts.secrets {
+            let _ = writeln!(out, "  secrets                {s} (watch profile cut)");
+        }
+        let _ = writeln!(
+            out,
+            "  secrets.balanced       {} (balanced profile cut)",
+            v4.balanced[1]
+        );
+        let _ = writeln!(
+            out,
+            "  unasked                {} (watch marker cut, not an alarm)",
+            cuts.marker
+        );
+        let _ = writeln!(
+            out,
+            "  unasked.balanced       {} (balanced marker cut, not an alarm)",
+            v4.balanced[2]
+        );
+        let _ = writeln!(out, "\ncalibration (raw_max / temperature + bias):");
+        for (id, c) in V1_QUESTION_IDS.iter().zip(v4.calibration) {
+            let _ = writeln!(
+                out,
+                "  {id:<22} temperature {} bias {}",
+                c.temperature(),
+                c.bias()
+            );
+        }
+        return;
+    }
     let _ = writeln!(
         out,
         "  instructions.alarm     {} (card 1% benign cut; watch profile)",
@@ -2021,44 +2076,14 @@ fn write_kit_thresholds(out: &mut String, cuts: &KitCuts) {
         out,
         "  instructions.balanced  {balanced} (low-FPR blocking cut)"
     );
-    if let Some(v4) = cuts.v4 {
-        let _ = writeln!(
-            out,
-            "  instructions.deep      {} (cascade escalation cut)",
-            v4.deep_escalate
-        );
-    }
     if let Some(s) = cuts.secrets {
         let _ = writeln!(out, "  secrets                {s}");
-    }
-    if let Some(v4) = cuts.v4 {
-        let _ = writeln!(
-            out,
-            "  secrets.balanced       {} (low-FPR blocking cut)",
-            v4.balanced[1]
-        );
     }
     let _ = writeln!(
         out,
         "  unasked                {} (marker, not an alarm)",
         cuts.marker
     );
-    if let Some(v4) = cuts.v4 {
-        let _ = writeln!(
-            out,
-            "  unasked.balanced       {} (low-FPR marker cut)",
-            v4.balanced[2]
-        );
-        let _ = writeln!(out, "\ncalibration (raw_max / temperature + bias):");
-        for (id, c) in V1_QUESTION_IDS.iter().zip(v4.calibration) {
-            let _ = writeln!(
-                out,
-                "  {id:<22} temperature {} bias {}",
-                c.temperature(),
-                c.bias()
-            );
-        }
-    }
 }
 
 /// Format offline-friendly `redeye kit fetch` instructions (never performs hidden network I/O).
