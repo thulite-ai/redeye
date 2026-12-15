@@ -140,6 +140,22 @@ fn quantize_one(v: f32, scale: f32) -> i8 {
     i8::try_from(rounded as i32).unwrap_or(0)
 }
 
+/// Quantize one vector into the slice `out`, as long as it, returning its
+/// scale: [`quantize_into`]'s values, into a caller's buffer.
+fn quantize_slice(values: &[f32], out: &mut [i8]) -> Result<f32, EncoderError> {
+    if out.len() != values.len() {
+        return Err(EncoderError::Shape);
+    }
+    let scale = scale_of(values);
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(EncoderError::QuantScale);
+    }
+    for (slot, v) in out.iter_mut().zip(values) {
+        *slot = quantize_one(*v, scale);
+    }
+    Ok(scale)
+}
+
 /// Quantize one vector into `out`, returning its scale.
 fn quantize_into(values: &[f32], out: &mut Vec<i8>) -> Result<f32, EncoderError> {
     let scale = scale_of(values);
@@ -950,6 +966,105 @@ pub fn f32_linear(
             Some(b) => sum + b.get(index).copied().ok_or(EncoderError::Shape)?,
             None => sum,
         };
+    }
+    if !all_finite(out) {
+        return Err(EncoderError::Nonfinite);
+    }
+    Ok(())
+}
+
+/// The buffers [`linear_rows_into`] works in, each at least as long as
+/// it says: the quantized rows (`rows * cols`), their scales (`rows`) and
+/// their integer sums (`rows * outputs`). A binary32 layer uses none.
+#[derive(Debug)]
+pub(crate) struct RowScratch<'a> {
+    /// The quantized activations.
+    pub(crate) xq: &'a mut [i8],
+    /// One scale per row.
+    pub(crate) scales: &'a mut [f32],
+    /// The exact sums.
+    pub(crate) acc: &'a mut [i32],
+}
+
+/// `rows` rows of `layer`'s input (`xs`, row-major) to `rows` rows of its
+/// output (`out`), on the calling thread, every buffer the caller's: the
+/// bits of [`LinearLayer::forward_batch_with_q8`] over the same rows (each
+/// row quantized whole, its sums from `k.q8_matmat_i32`, the profile's
+/// tail), with nothing allocated. A binary32 layer's rows are
+/// [`f32_linear`]'s.
+///
+/// # Errors
+///
+/// `Kernel` from `k.enter()`, first; `Shape` for an input, output or
+/// scratch of the wrong size, `Bound` past `Q8_COLS_MAX`, `Nonfinite` for a
+/// NaN or infinite input or output, `QuantScale` as
+/// [`quantize_activations_i8`].
+pub(crate) fn linear_rows_into<K: Q8Kernels + ?Sized>(
+    k: &K,
+    layer: &LinearLayer,
+    xs: &[f32],
+    rows: usize,
+    out: &mut [f32],
+    scratch: &mut RowScratch<'_>,
+) -> Result<(), EncoderError> {
+    k.enter()?;
+    let (cols, width) = (layer.cols(), layer.rows());
+    let expected_x = rows.checked_mul(cols).ok_or(EncoderError::Bound)?;
+    let expected_y = rows.checked_mul(width).ok_or(EncoderError::Bound)?;
+    if xs.len() != expected_x || out.len() != expected_y {
+        return Err(EncoderError::Shape);
+    }
+    if rows == 0 {
+        return Ok(());
+    }
+    if !all_finite(xs) {
+        return Err(EncoderError::Nonfinite);
+    }
+    match layer {
+        LinearLayer::F32 { matrix, bias } => {
+            for (src, dst) in xs.chunks_exact(cols).zip(out.chunks_exact_mut(width)) {
+                f32_linear(&matrix.weights, bias.as_deref(), width, cols, src, dst)?;
+            }
+        }
+        LinearLayer::Q8 { matrix, bias } => {
+            if cols > Q8_COLS_MAX {
+                return Err(EncoderError::Bound);
+            }
+            let xq = scratch
+                .xq
+                .get_mut(..expected_x)
+                .ok_or(EncoderError::Shape)?;
+            let scales = scratch.scales.get_mut(..rows).ok_or(EncoderError::Shape)?;
+            let acc = scratch
+                .acc
+                .get_mut(..expected_y)
+                .ok_or(EncoderError::Shape)?;
+            for ((src, dst), scale) in xs
+                .chunks_exact(cols)
+                .zip(xq.chunks_exact_mut(cols))
+                .zip(scales.iter_mut())
+            {
+                *scale = quantize_slice(src, dst)?;
+            }
+            k.q8_matmat_i32(matrix, xq, rows, acc)?;
+            for ((out_row, acc_row), x_scale) in out
+                .chunks_exact_mut(width)
+                .zip(acc.chunks_exact(width))
+                .zip(scales.iter())
+            {
+                for (r, (slot, (sum, w_scale))) in out_row
+                    .iter_mut()
+                    .zip(acc_row.iter().zip(&matrix.scales))
+                    .enumerate()
+                {
+                    let add = match bias {
+                        Some(b) => Some(*b.get(r).ok_or(EncoderError::Shape)?),
+                        None => None,
+                    };
+                    *slot = tail(*sum, *x_scale, *w_scale, add);
+                }
+            }
+        }
     }
     if !all_finite(out) {
         return Err(EncoderError::Nonfinite);

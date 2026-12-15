@@ -298,6 +298,9 @@ pub enum EncoderError {
     /// binary32 or `BF16` weight, a bias, or no tensor at all): an
     /// unexpected scale is refused, never ignored.
     OrphanScale,
+    /// A pass's metered scratch would pass its budget
+    /// ([`crate::scratch::ScratchMeter`]); nothing is allocated past it.
+    ScratchBudget,
 }
 
 type Result<T> = core::result::Result<T, EncoderError>;
