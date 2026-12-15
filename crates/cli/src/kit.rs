@@ -314,6 +314,35 @@ fn required_pinned_files(dir: &Path) -> [&'static str; 5] {
 /// must pin them too.
 pub(crate) const OPTIONAL_PINNED_FILES: [&str; 2] = ["xray.safetensors", "xray.json"];
 
+/// Read `path` only after verifying it is a regular file, so a FIFO,
+/// directory, socket, or device is refused immediately without blocking.
+fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut file = fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Read UTF-8 text from `path` only after verifying it is a regular file.
+fn read_regular_file_to_string(path: &Path) -> std::io::Result<String> {
+    let bytes = read_regular_file(path)?;
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// Verify every entry in `SHA256SUMS` inside `dir` (fail closed if missing,
 /// unreadable, empty, or omitting any runtime artifact the kit loads).
 ///
@@ -324,11 +353,12 @@ pub(crate) const OPTIONAL_PINNED_FILES: [&str; 2] = ["xray.safetensors", "xray.j
 /// # Errors
 ///
 /// Refuses missing/unreadable/empty `SHA256SUMS`, malformed lines, path
-/// traversal (`..` or absolute path), duplicate entries, missing required
-/// artifacts, or any SHA-256 mismatch.
+/// traversal (`..` or absolute path), duplicate entries, non-regular entries
+/// (such as directories or named pipes), missing required artifacts, or any
+/// SHA-256 mismatch.
 pub(crate) fn verify_sha256sums(dir: &Path) -> Result<usize, String> {
     let sums_path = dir.join("SHA256SUMS");
-    let text = fs::read_to_string(&sums_path)
+    let text = read_regular_file_to_string(&sums_path)
         .map_err(|e| format!("missing or unreadable SHA256SUMS: {e}"))?;
     let mut checked = 0_usize;
     let mut pinned: Vec<String> = Vec::new();
@@ -354,7 +384,7 @@ pub(crate) fn verify_sha256sums(dir: &Path) -> Result<usize, String> {
             return Err(format!("SHA256SUMS:{line_no}: unsafe relative path"));
         }
         let full = dir.join(rel_path);
-        let bytes = fs::read(&full)
+        let bytes = read_regular_file(&full)
             .map_err(|_| format!("SHA256SUMS:{line_no}: missing or unreadable file `{rel}`"))?;
         let got_hex = hex32(&sha256(&bytes));
         if !got_hex.eq_ignore_ascii_case(want_hex) {
@@ -405,7 +435,7 @@ fn verify_pinned_file_in_sha256sums(
     target_rel: &str,
     bytes: &[u8],
 ) -> Result<(), String> {
-    let text = fs::read_to_string(dir.join("SHA256SUMS"))
+    let text = read_regular_file_to_string(&dir.join("SHA256SUMS"))
         .map_err(|e| format!("cannot verify `{target_rel}` without SHA256SUMS: {e}"))?;
     let got_hex = hex32(&sha256(bytes));
     for raw_line in text.lines() {
@@ -1036,7 +1066,8 @@ pub(crate) fn read_card(dir: &Path) -> Result<CardRead, String> {
         (_, true) => CARD_V4,
         _ => CARD_V3,
     };
-    let card_bytes = fs::read(dir.join(file)).map_err(|e| format!("cannot read {file}: {e}"))?;
+    let card_bytes =
+        read_regular_file(&dir.join(file)).map_err(|e| format!("cannot read {file}: {e}"))?;
     let card = ModelCard::decode(&card_bytes)
         .map_err(|e| format!("model card decode refused: {}", e.name()))?;
     if card.encode() != card_bytes {
@@ -1142,7 +1173,7 @@ pub(crate) fn config_pin(
 ///
 /// A manifest that exists but cannot be read.
 pub(crate) fn manifest_digest(dir: &Path) -> Result<[u8; 32], String> {
-    match fs::read(dir.join("SHA256SUMS")) {
+    match read_regular_file(&dir.join("SHA256SUMS")) {
         Ok(bytes) => {
             let mut h = redeye_core::hash::blake3::Hasher::new();
             h.update(b"redeye-kit-manifest-v1\0");
@@ -1159,8 +1190,8 @@ pub(crate) fn manifest_digest(dir: &Path) -> Result<[u8; 32], String> {
 fn read_xray_thresholds(dir: &Path) -> Result<[f32; 3], String> {
     let xray_json_path = dir.join("xray.json");
     if xray_json_path.is_file() {
-        let json_bytes =
-            fs::read(&xray_json_path).map_err(|e| format!("cannot read xray.json: {e}"))?;
+        let json_bytes = read_regular_file(&xray_json_path)
+            .map_err(|e| format!("cannot read xray.json: {e}"))?;
         verify_pinned_file_in_sha256sums(dir, "xray.json", &json_bytes)?;
         parse_xray_thresholds(&json_bytes)
     } else {
@@ -1391,13 +1422,13 @@ impl LoadedKit {
         let v1 = v1_question_set().ok_or_else(|| "internal V1 question set error".to_owned())?;
         let a2 = a2_question_set().ok_or_else(|| "internal A2 question set error".to_owned())?;
 
-        let encoder_shard = fs::read(dir.join("encoder/model.q8.safetensors"))
+        let encoder_shard = read_regular_file(&dir.join("encoder/model.q8.safetensors"))
             .map_err(|e| format!("cannot read encoder/model.q8.safetensors: {e}"))?;
-        let head_shard = fs::read(dir.join("head.safetensors"))
+        let head_shard = read_regular_file(&dir.join("head.safetensors"))
             .map_err(|e| format!("cannot read head.safetensors: {e}"))?;
-        let config_bytes = fs::read(dir.join("encoder/config.json"))
+        let config_bytes = read_regular_file(&dir.join("encoder/config.json"))
             .map_err(|e| format!("cannot read encoder/config.json: {e}"))?;
-        let tokenizer_bytes = fs::read(dir.join("encoder/tokenizer.natbpe02"))
+        let tokenizer_bytes = read_regular_file(&dir.join("encoder/tokenizer.natbpe02"))
             .map_err(|e| format!("cannot read encoder/tokenizer.natbpe02: {e}"))?;
 
         let backend_name = backend.name();
@@ -1407,7 +1438,7 @@ impl LoadedKit {
             let has_xray = v4_xray_consistent(dir, description)?;
             let mut shards = vec![encoder_shard, head_shard];
             if has_xray {
-                let xray = fs::read(dir.join("xray.safetensors"))
+                let xray = read_regular_file(&dir.join("xray.safetensors"))
                     .map_err(|e| format!("cannot read xray.safetensors: {e}"))?;
                 shards.push(xray);
             }
@@ -1486,8 +1517,8 @@ impl LoadedKit {
 
         let xray_path = dir.join("xray.safetensors");
         let xray = if xray_path.is_file() {
-            let xray_bytes =
-                fs::read(&xray_path).map_err(|e| format!("cannot read xray.safetensors: {e}"))?;
+            let xray_bytes = read_regular_file(&xray_path)
+                .map_err(|e| format!("cannot read xray.safetensors: {e}"))?;
             verify_pinned_file_in_sha256sums(dir, "xray.safetensors", &xray_bytes)?;
             let head = XRaySpanHead::from_safetensors(&xray_bytes)
                 .map_err(|e| format!("xray head admission refused: {e:?}"))?;
@@ -2543,6 +2574,80 @@ mod tests {
         };
         assert_eq!((v3_sec.cut_ppm, v3_unask.cut_ppm), (420_000, 420_000));
         assert_eq!(v3_unask.badge, "MARK");
+    }
+
+    /// A named pipe (`FIFO`) at `xray.safetensors`—even when listed in
+    /// `SHA256SUMS`—must be refused immediately without blocking on both
+    /// X-Ray and no-X-Ray version 4 cards across `verify_sha256sums`,
+    /// `KitFacts::read`, and `LoadedKit::load`.
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_listed_xray_fifo_is_refused_without_blocking() {
+        use super::{KitFacts, LoadedKit};
+        use redeye_simd::BestQ8;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        fn run_bounded<F>(label: &str, f: F)
+        where
+            F: FnOnce() -> Result<(), String> + Send + 'static,
+        {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Err(_)) => {}
+                Ok(Ok(())) => panic!("{label}: expected refusal on FIFO, got Ok"),
+                Err(e) => panic!("{label}: blocked or failed waiting on FIFO ({e})"),
+            }
+        }
+
+        let dummy_line = format!("{}  xray.safetensors\n", "0".repeat(64));
+
+        for (tag, film) in [("fifo-xray", true), ("fifo-noxray", false)] {
+            let (dir, _) = crate::kit_fixture::write_v4_kit(tag, film);
+            let xray_path = dir.join("xray.safetensors");
+            let _ = fs::remove_file(&xray_path);
+            let status = Command::new("mkfifo")
+                .arg(&xray_path)
+                .status()
+                .expect("mkfifo should run on Unix");
+            assert!(status.success(), "mkfifo failed for {tag}");
+
+            let base_sums = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+            let mut sums_without_xray = base_sums
+                .lines()
+                .filter(|l| !l.ends_with("xray.safetensors"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            sums_without_xray.push('\n');
+            let sums_with_xray = format!("{sums_without_xray}{dummy_line}");
+
+            for (manifest_kind, body) in [
+                ("manifest-listed", &sums_with_xray),
+                ("unlisted", &sums_without_xray),
+            ] {
+                fs::write(dir.join("SHA256SUMS"), body).unwrap();
+                let d1 = dir.clone();
+                run_bounded(
+                    &format!("{tag}/{manifest_kind}/verify_sha256sums"),
+                    move || verify_sha256sums(&d1).map(|_| ()),
+                );
+                let d2 = dir.clone();
+                run_bounded(
+                    &format!("{tag}/{manifest_kind}/KitFacts::read"),
+                    move || KitFacts::read(&d2).map(|_| ()),
+                );
+                let d3 = dir.clone();
+                run_bounded(
+                    &format!("{tag}/{manifest_kind}/LoadedKit::load"),
+                    move || LoadedKit::load(&d3, BestQ8::detect()).map(|_| ()),
+                );
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     fn temp_kit(tag: &str) -> PathBuf {
