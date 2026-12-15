@@ -47,8 +47,10 @@
 use alloc::vec::Vec;
 
 use crate::encoder::WeightLoadMode;
-use crate::encoder::{EncoderArch, EncoderConfig, EncoderError, HEAD_NORM_EPS};
+use crate::encoder::{ConfigFault, EncoderArch, EncoderConfig, EncoderError, HEAD_NORM_EPS};
 use crate::encoder_bundle::{EncoderLayout, HeadLayout, MultiHeadLayout, NamedHeadLayout};
+use redeye_core::bounds::encoder::{ENCODER_SEQ_MAX, ENCODER_WINDOW_MAX};
+use redeye_core::bounds::runtime::{MAX_DIMENSION, MAX_LAYERS};
 use redeye_core::hash::{DigestBytes, digest};
 
 use crate::card::EncoderSets;
@@ -359,6 +361,64 @@ pub fn read_redeye_base_configuration(
     redeye_base_configuration(&Found { bytes, keys, at }, fields.profile)
 }
 
+/// The declared `redeye_base_v1` `Dual-RoPE` stride (3 local : 1 global).
+const REDEYE_BASE_GLOBAL_ATTN_EVERY: usize = 4;
+/// The declared `redeye_base_v1` global `RoPE` theta.
+const REDEYE_BASE_ROPE_THETA_GLOBAL: f32 = 160_000.0;
+/// The declared `redeye_base_v1` local `RoPE` theta.
+const REDEYE_BASE_ROPE_THETA_LOCAL: f32 = 10_000.0;
+
+/// Scalar dimensions parsed from a `redeye_base_v1` configuration file.
+#[derive(Clone, Copy)]
+struct RedeyeBaseDims {
+    vocab_size: usize,
+    hidden_size: usize,
+    num_layers: usize,
+    num_heads: usize,
+    head_dim: usize,
+    intermediate_size: usize,
+    radius: usize,
+    window: usize,
+}
+
+/// Check every scalar bound before reserving per-layer vectors.
+fn check_redeye_base_bounds(dims: RedeyeBaseDims) -> Result<(), ConfigError> {
+    if dims.num_layers == 0 || dims.num_layers > MAX_LAYERS {
+        return Err(ConfigError::Encoder(EncoderError::Config(
+            ConfigFault::LayerCount,
+        )));
+    }
+    if [dims.vocab_size, dims.hidden_size, dims.intermediate_size]
+        .iter()
+        .any(|d| *d == 0 || *d > MAX_DIMENSION)
+    {
+        return Err(ConfigError::Encoder(EncoderError::Config(
+            ConfigFault::Dimension,
+        )));
+    }
+    if dims.head_dim == 0 || !dims.head_dim.is_multiple_of(2) {
+        return Err(ConfigError::Encoder(EncoderError::Config(
+            ConfigFault::HeadDim,
+        )));
+    }
+    if dims.num_heads == 0 {
+        return Err(ConfigError::Encoder(EncoderError::Config(
+            ConfigFault::Heads,
+        )));
+    }
+    if dims.radius == 0 || dims.radius > ENCODER_WINDOW_MAX {
+        return Err(ConfigError::Encoder(EncoderError::Config(
+            ConfigFault::Windows,
+        )));
+    }
+    if dims.window == 0 || dims.window > ENCODER_SEQ_MAX {
+        return Err(ConfigError::Encoder(EncoderError::Config(
+            ConfigFault::SeqLen,
+        )));
+    }
+    Ok(())
+}
+
 /// The configuration a `redeye_base_v1` file's read keys make.
 fn redeye_base_configuration(
     file: &Found<'_>,
@@ -380,7 +440,13 @@ fn redeye_base_configuration(
     }
     let intermediate_size = file.count(ConfigKey::IntermediateSize)?;
     let norm_eps = file.positive(ConfigKey::LayerNormEps)?;
+    if norm_eps.to_bits() != HEAD_NORM_EPS.to_bits() {
+        return Err(ConfigError::Unsupported(ConfigKey::LayerNormEps));
+    }
     let every = file.count(ConfigKey::GlobalAttnEvery)?;
+    if every != REDEYE_BASE_GLOBAL_ATTN_EVERY {
+        return Err(ConfigError::Unsupported(ConfigKey::GlobalAttnEvery));
+    }
     let local_window = file.count(ConfigKey::LocalWindow)?;
     if local_window % 2 != 0 {
         return Err(ConfigError::Unsupported(ConfigKey::LocalWindow));
@@ -389,12 +455,29 @@ fn redeye_base_configuration(
         .checked_div(2)
         .ok_or(ConfigError::Unsupported(ConfigKey::LocalWindow))?;
     let global_theta = file.positive(ConfigKey::RopeThetaGlobal)?;
+    if global_theta.to_bits() != REDEYE_BASE_ROPE_THETA_GLOBAL.to_bits() {
+        return Err(ConfigError::Unsupported(ConfigKey::RopeThetaGlobal));
+    }
     let local_theta = file.positive(ConfigKey::RopeThetaLocal)?;
+    if local_theta.to_bits() != REDEYE_BASE_ROPE_THETA_LOCAL.to_bits() {
+        return Err(ConfigError::Unsupported(ConfigKey::RopeThetaLocal));
+    }
     let window = usize::try_from(profile.window)
         .map_err(|_| ConfigError::Unsupported(ConfigKey::MaxPositionEmbeddings))?;
     if file.count(ConfigKey::MaxPositionEmbeddings)? < window {
         return Err(ConfigError::Unsupported(ConfigKey::MaxPositionEmbeddings));
     }
+    // Validate dimension and layer bounds BEFORE reserving any per-layer vector.
+    check_redeye_base_bounds(RedeyeBaseDims {
+        vocab_size,
+        hidden_size,
+        num_layers,
+        num_heads,
+        head_dim,
+        intermediate_size,
+        radius,
+        window,
+    })?;
     let mut layer_window_radii = Vec::new();
     let mut layer_rope_theta = Vec::new();
     layer_window_radii
