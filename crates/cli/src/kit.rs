@@ -17,7 +17,9 @@ use redeye_model::card::{
 };
 use redeye_model::encoder_annotate::{BundleFiles, CardBoundEncoder, admit_card};
 use redeye_model::encoder_joint::{JointBoundEncoder, admit_joint_card};
-use redeye_model::encoder_text::{AdmittedTokenizer, TextError, score_ids, score_ids_joint};
+use redeye_model::encoder_text::{
+    AdmittedTokenizer, ScoredOptions, TextError, score_ids, score_ids_joint, score_options_joint,
+};
 use redeye_model::framing::{TaskMode, TaskRead};
 use redeye_model::identity::Description;
 use redeye_model::quant_i8::Q8Kernels;
@@ -1687,6 +1689,41 @@ impl LoadedKit {
             self.default_spans(),
         )
         .map(|a| a.score)
+    }
+
+    /// Score a caller-defined dynamic policy `question` with `options`
+    /// (`2..=ENCODER_OPTIONS_MAX`) on untrusted `content` (with optional `task`),
+    /// using the v4 kit's isolated `DynamicOptionHead` on [`Self::threads`] workers.
+    ///
+    /// # Errors
+    ///
+    /// Refuses v3 kits (no dynamic option head), v4 kits without a dynamic head,
+    /// invalid option counts, or tokenizer/framing/encoder refusals.
+    pub(crate) fn decide(
+        &self,
+        question: &str,
+        options: &[&str],
+        task: Option<&str>,
+        content: &str,
+    ) -> Result<ScoredOptions, String> {
+        let KitEngine::V4(bound) = &self.engine else {
+            return Err("kit does not include a v4 DynamicOptionHead".to_owned());
+        };
+        if !bound.has_dynamic() {
+            return Err("kit does not include a DynamicOptionHead".to_owned());
+        }
+        let exec = ScopedExecutor::new(self.threads);
+        score_options_joint(
+            bound,
+            &self.tokenizer,
+            question,
+            options,
+            task,
+            content,
+            TaskMode::CutAsTrained,
+            &exec,
+        )
+        .map_err(|e| format!("decide refused: {}", e.name()))
     }
 
     /// Score `content` (with optional `task`) and, as `attribution` asks,

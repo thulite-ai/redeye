@@ -386,6 +386,56 @@ impl<K: Q8Kernels> JointBoundEncoder<K> {
             &meter,
         )
     }
+
+    /// Mean-pooled backbone representation (`hidden` floats) of one token
+    /// sequence, for encoding dynamic policy questions and options passed to
+    /// [`Self::score_options`]. Sums in deterministic token order (`0..len`)
+    /// so every backend and worker count produces identical `binary32` bits.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on an empty sequence; the backbone's refusals.
+    pub fn mean_pool_window<E: Executor + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        exec: &E,
+    ) -> Result<Vec<f32>, EncoderError>
+    where
+        K: Sync,
+    {
+        if token_ids.is_empty() {
+            return Err(EncoderError::Shape);
+        }
+        let states = self
+            .encoder
+            .forward_states_with_exec(token_ids, &self.k, exec)?;
+        let hidden = self.encoder.config().hidden_size;
+        if states.len() != token_ids.len().saturating_mul(hidden) || hidden == 0 {
+            return Err(EncoderError::Shape);
+        }
+        let mut pooled = Vec::new();
+        pooled
+            .try_reserve_exact(hidden)
+            .map_err(|_| EncoderError::Resource)?;
+        pooled.resize(hidden, 0.0_f32);
+        for tok_slice in states.chunks_exact(hidden) {
+            for (dst, &val) in pooled.iter_mut().zip(tok_slice) {
+                *dst += val;
+            }
+        }
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "token_ids.len() <= ENCODER_SEQ_MAX (8192), exact in f32"
+        )]
+        let inv = 1.0_f32 / (token_ids.len() as f32);
+        for dst in &mut pooled {
+            *dst *= inv;
+            if !dst.is_finite() {
+                return Err(EncoderError::Nonfinite);
+            }
+        }
+        Ok(pooled)
+    }
 }
 
 /// Whether every question of `set` is a yes-or-no question whose cautious

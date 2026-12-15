@@ -29,7 +29,9 @@ use redeye_model::encoder::{EncoderError, Q8_SCALE_SUFFIX};
 use redeye_model::encoder_bundle::{BundleError, shard_digest};
 use redeye_model::encoder_config::ConfigError;
 use redeye_model::encoder_joint::JointBindError;
-use redeye_model::encoder_text::{AdmittedTokenizer, Settling, TextError, score_ids_joint};
+use redeye_model::encoder_text::{
+    AdmittedTokenizer, Settling, TextError, score_ids_joint, score_options_joint,
+};
 use redeye_model::exec::Serial;
 use redeye_model::framing::TaskMode;
 use redeye_model::identity::Prepass;
@@ -699,5 +701,77 @@ fn production_score_window_enforces_the_seven_mib_scratch_budget() {
     assert_eq!(
         bound.score_window(&window_1024, true, &Serial).unwrap_err(),
         EncoderError::ScratchBudget
+    );
+}
+
+#[test]
+fn score_options_joint_is_zero_ulp_across_threads_and_enforces_head_and_option_bounds() {
+    let schema_kit = Kit::new(HeadArch::JointSchemaV1, true);
+    let bound = schema_kit.admit().unwrap();
+    let tok = AdmittedTokenizer::admit_joint(&bound, schema_kit.artifact.clone()).unwrap();
+
+    let serial = score_options_joint(
+        &bound,
+        &tok,
+        "Is this safe?",
+        &["allow", "review", "block"],
+        Some("Summarize"),
+        "hello world",
+        TaskMode::CutAsTrained,
+        &Serial,
+    )
+    .unwrap();
+    let parallel = score_options_joint(
+        &bound,
+        &tok,
+        "Is this safe?",
+        &["allow", "review", "block"],
+        Some("Summarize"),
+        "hello world",
+        TaskMode::CutAsTrained,
+        &Threads(4),
+    )
+    .unwrap();
+    assert_eq!(serial.logits.len(), 3);
+    assert_eq!(serial.probabilities.len(), 3);
+    assert_eq!(serial.winner, parallel.winner);
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&serial.logits), bits(&parallel.logits));
+    assert_eq!(bits(&serial.probabilities), bits(&parallel.probabilities));
+
+    // < 2 options is refused with Shape.
+    assert_eq!(
+        score_options_joint(
+            &bound,
+            &tok,
+            "q",
+            &["only_one"],
+            None,
+            "hello",
+            TaskMode::CutAsTrained,
+            &Serial,
+        )
+        .unwrap_err(),
+        TextError::Shape
+    );
+
+    // Fixed-only kit without DynamicOptionHead is refused with Shape.
+    let fixed_kit = Kit::new(HeadArch::JointFixedV1, true);
+    let fixed_bound = fixed_kit.admit().unwrap();
+    let fixed_tok =
+        AdmittedTokenizer::admit_joint(&fixed_bound, fixed_kit.artifact.clone()).unwrap();
+    assert_eq!(
+        score_options_joint(
+            &fixed_bound,
+            &fixed_tok,
+            "q",
+            &["a", "b"],
+            None,
+            "hello",
+            TaskMode::CutAsTrained,
+            &Serial,
+        )
+        .unwrap_err(),
+        TextError::Shape
     );
 }

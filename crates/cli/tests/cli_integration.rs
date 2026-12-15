@@ -3108,3 +3108,25 @@ fn manifest_snapshot_diff_verify_cli_workflow() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn decide_cli_usage_help_and_missing_options_refusal() {
+    let help = redeye_cmd().args(["decide", "--help"]).output().unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    let help_out = String::from_utf8(help.stdout).unwrap();
+    assert!(help_out.contains("DynamicOptionHead"), "{help_out}");
+
+    // Missing --question -> usage exit 64
+    let no_q = redeye_cmd()
+        .args(["decide", "--option", "a", "--option", "b"])
+        .output()
+        .unwrap();
+    assert_eq!(no_q.status.code(), Some(64));
+
+    // Only 1 --option -> usage exit 64
+    let one_opt = redeye_cmd()
+        .args(["decide", "--question", "q", "--option", "a"])
+        .output()
+        .unwrap();
+    assert_eq!(one_opt.status.code(), Some(64));
+}

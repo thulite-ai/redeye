@@ -59,8 +59,10 @@ use core::ops::Range;
 
 use crate::encoder::EncoderError;
 use crate::exec::Executor;
+use crate::ops;
 use crate::quant_i8::Q8Kernels;
 use crate::xray::XRaySpanHead;
+use redeye_core::bounds::encoder::ENCODER_OPTIONS_MAX;
 use redeye_core::hash::{DigestBytes, digest};
 pub use redeye_text::Settling;
 use redeye_text::{EncoderBpe, Refusal};
@@ -624,6 +626,185 @@ pub fn score_ids_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
         mode,
         |window| bound.score_window(window, xray, exec),
     )
+}
+
+/// The dynamic-option answer of a version 4 joint encoder over a document's
+/// windows (`score_options_joint`): cautious-window logits, deterministic
+/// two-pass softmax probabilities, and winning option index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScoredOptions {
+    /// The windows run.
+    pub windows: usize,
+    /// The winning (cautious) window's raw option logits, one per option.
+    pub logits: Vec<f32>,
+    /// Deterministic two-pass softmax probabilities of [`Self::logits`].
+    pub probabilities: Vec<f32>,
+    /// Index of the highest-scoring option in [`Self::logits`].
+    pub winner: usize,
+    /// Whether the pre-pass settled across question, options, task, and content.
+    pub settling: Settling,
+    /// Whether the task fit within `task_max` or was cut.
+    pub task: TaskRead,
+}
+
+/// Maximum inner tokens encoded for a short dynamic question or option string
+/// (`[CLS] + ids[..=62] + [SEP]` <= 64), matching Python `encode_short_text_vecs`.
+const SHORT_POLICY_INNER_MAX: usize = 62;
+
+/// Score a caller-defined dynamic policy question and its `options` (`2..=ENCODER_OPTIONS_MAX`)
+/// against `content` (with optional `task`) through a version 4 [`JointBoundEncoder`]'s
+/// isolated [`crate::joint_head::DynamicOptionHead`].
+///
+/// Multi-window documents are joined cautiously: each window's logits pass through
+/// exact two-pass softmax (`crate::ops::softmax`), keeping the window whose option 0
+/// (the nominal/benign baseline) has the lowest probability (ties keep the earliest window).
+///
+/// # Errors
+///
+/// `TextError::Shape` when the kit lacks a dynamic option head or `options.len()` is outside
+/// `2..=ENCODER_OPTIONS_MAX`, or any tokenizer, framing, or encoder refusal.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "matches score_ids_joint plus short-policy encoding and cautious multi-window join"
+)]
+pub fn score_options_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
+    bound: &JointBoundEncoder<K>,
+    tok: &AdmittedTokenizer,
+    question: &str,
+    options: &[&str],
+    task: Option<&str>,
+    content: &str,
+    mode: TaskMode,
+    exec: &E,
+) -> Result<ScoredOptions, TextError> {
+    if !bound.has_dynamic() || options.len() < 2 || options.len() > ENCODER_OPTIONS_MAX {
+        return Err(TextError::Shape);
+    }
+    let trained = bound.trained();
+    if tok.digest != trained.tokenizer {
+        return Err(TextError::TokenizerDigest);
+    }
+    if tok.prepass != trained.prepass {
+        return Err(TextError::PrepassMismatch);
+    }
+    let vocab = bound.config().vocab_size;
+    let outside = |id: u32| !usize::try_from(id).is_ok_and(|id| id < vocab);
+    let Framing::TaskLineContentLineShortLast = trained.framing;
+
+    // 1. Encode question and each option into mean-pooled backbone vectors.
+    let (q_ids, q_set) = tok.encode(question)?;
+    check_ids(&[&q_ids], |id| tok.table.is_special(id), outside)?;
+    let mut settling = q_set;
+    let mut short_buf = Vec::new();
+    let mut encode_short = |ids: &[u32]| -> Result<Vec<f32>, TextError> {
+        short_buf.clear();
+        let take = ids.len().min(SHORT_POLICY_INNER_MAX);
+        short_buf
+            .try_reserve(take.saturating_add(2))
+            .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+        short_buf.push(tok.lines.cls);
+        if let Some(slice) = ids.get(..take) {
+            short_buf.extend_from_slice(slice);
+        }
+        short_buf.push(tok.lines.sep);
+        bound
+            .mean_pool_window(&short_buf, exec)
+            .map_err(|e| match e {
+                EncoderError::TokenOutOfRange { .. } => TextError::OutOfVocabulary,
+                other => TextError::Encoder(other),
+            })
+    };
+    let q_vec = encode_short(&q_ids)?;
+    let hidden = bound.config().hidden_size;
+    let mut o_vecs = Vec::new();
+    o_vecs
+        .try_reserve_exact(options.len().saturating_mul(hidden))
+        .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+    for opt in options {
+        let (o_ids, o_set) = tok.encode(opt)?;
+        check_ids(&[&o_ids], |id| tok.table.is_special(id), outside)?;
+        if o_set == Settling::Unsettled {
+            settling = Settling::Unsettled;
+        }
+        let ov = encode_short(&o_ids)?;
+        o_vecs.extend_from_slice(&ov);
+    }
+
+    // 2. Encode task & content and frame exact windows.
+    let (task_ids, task_set) = match task.map(|t| tok.encode(t)).transpose()? {
+        Some((ids, s)) => (Some(ids), s),
+        None => (None, Settling::Settled),
+    };
+    let (body, body_set) = tok.encode(content)?;
+    if task_set == Settling::Unsettled || body_set == Settling::Unsettled {
+        settling = Settling::Unsettled;
+    }
+    let pieces = [
+        tok.lines.task_line.as_slice(),
+        tok.lines.newline.as_slice(),
+        tok.lines.content_line.as_slice(),
+        task_ids.as_deref().unwrap_or_default(),
+        body.as_slice(),
+    ];
+    check_ids(&pieces, |id| tok.table.is_special(id), outside)?;
+    let framed = framing::frame(
+        trained.profile,
+        tok.lines.cls,
+        tok.lines.sep,
+        LineIds {
+            task_line: &tok.lines.task_line,
+            newline: &tok.lines.newline,
+            content_line: &tok.lines.content_line,
+        },
+        task_ids.as_deref(),
+        body.len(),
+        mode,
+    )
+    .map_err(TextError::Framing)?;
+
+    // 3. Score every window and keep the cautious window (lowest option-0 probability).
+    let mut best: Option<(Vec<f32>, Vec<f32>)> = None;
+    for index in 0..framed.ranges().len() {
+        let window = framed
+            .window(&body, tok.lines.sep, index)
+            .ok_or(TextError::Encoder(EncoderError::Resource))?;
+        let logits = bound
+            .score_options(&window, &q_vec, &o_vecs, options.len(), exec)
+            .map_err(|e| match e {
+                EncoderError::TokenOutOfRange { .. } => TextError::OutOfVocabulary,
+                other => TextError::Encoder(other),
+            })?;
+        if logits.len() != options.len() || logits.iter().any(|v| !v.is_finite()) {
+            return Err(TextError::Shape);
+        }
+        let mut probs = logits.clone();
+        ops::softmax(&mut probs).map_err(|_| TextError::Encoder(EncoderError::Nonfinite))?;
+        let take = match &best {
+            None => true,
+            Some((_, prev_probs)) => probs.first() < prev_probs.first(),
+        };
+        if take {
+            best = Some((logits, probs));
+        }
+    }
+    let (logits, probabilities) = best.ok_or(TextError::Shape)?;
+    let mut winner = 0_usize;
+    let mut best_logit = logits.first().copied().ok_or(TextError::Shape)?;
+    for (idx, &val) in logits.iter().enumerate().skip(1) {
+        if val > best_logit {
+            best_logit = val;
+            winner = idx;
+        }
+    }
+    Ok(ScoredOptions {
+        windows: framed.ranges().len(),
+        logits,
+        probabilities,
+        winner,
+        settling,
+        task: framed.task(),
+    })
 }
 
 /// What the windowing core reads of a bound encoder.

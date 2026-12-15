@@ -115,6 +115,7 @@ usage: redeye <command> [args]
 commands:
   scan          Inspect text from a file or stdin (DecodeV5/V6 + Q8 encoder)
   xray          Show exact raw-byte highlighted spans (X-Ray + OffsetMap)
+  decide        Zero-shot custom policy classification via v4 DynamicOptionHead
   mcp-proxy     Wrap a stdio or loopback HTTP MCP server with OpenAPPA + inspection
   manifest      Snapshot, diff, or verify MCP discovery manifests against a lockfile
   hook          Agent hooks for Claude Code, Codex CLI, and Cursor
@@ -301,6 +302,7 @@ fn run(args: &[String]) -> Exit {
         },
         "scan" => cmd_scan(rest),
         "xray" => cmd_xray(rest),
+        "decide" => cmd_decide(rest),
         "mcp-proxy" => cmd_mcp_proxy(rest),
         "manifest" => cmd_manifest(rest),
         "hook" => cmd_hook(rest),
@@ -3899,6 +3901,160 @@ fn cmd_daemon(args: &[String]) -> Exit {
         Ok(None) => Exit::Clean,
         Err(e) => refuse_err(&e),
     }
+}
+
+// ---- decide --------------------------------------------------------------
+
+const DECIDE_USAGE: &str = "\
+usage: redeye decide [FILE|-] --question TEXT --option A --option B [--option C ...] [options]
+
+Score a custom zero-shot policy question over untrusted text using a v4 kit's
+isolated DynamicOptionHead (0-ULP bit-exact across CPU backends and thread counts).
+
+options:
+  -q, --question TEXT   Policy question to evaluate (required)
+  -o, --option TEXT     Candidate option text (repeat 2..=16 times, required)
+      --task TEXT       Optional user task text for task-conditioned scoring
+      --kit DIR         Path to a v4 model kit directory (or REDEYE_KIT)
+      --threads N       Worker threads for CPU inference (default: 1)
+      --json            Emit structured JSON (winner, logits, probabilities, bits_hex)
+  -h, --help            Print this help text
+";
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "CLI flag parsing and structured JSON/human output for decide"
+)]
+fn cmd_decide(args: &[String]) -> Exit {
+    let mut file: Option<&str> = None;
+    let mut question: Option<&str> = None;
+    let mut options: Vec<&str> = Vec::new();
+    let mut task: Option<&str> = None;
+    let mut kit_arg: Option<&str> = None;
+    let mut threads: usize = 1;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => {
+                let _ = write!(io::stdout(), "{DECIDE_USAGE}");
+                return Exit::Clean;
+            }
+            "-q" | "--question" => match next_arg(args, &mut i, arg) {
+                Ok(val) => question = Some(val),
+                Err(e) => return usage_err(&e),
+            },
+            "-o" | "--option" => match next_arg(args, &mut i, arg) {
+                Ok(val) => options.push(val),
+                Err(e) => return usage_err(&e),
+            },
+            "--task" => match next_arg(args, &mut i, arg) {
+                Ok(val) => task = Some(val),
+                Err(e) => return usage_err(&e),
+            },
+            "--kit" => match next_arg(args, &mut i, arg) {
+                Ok(val) => kit_arg = Some(val),
+                Err(e) => return usage_err(&e),
+            },
+            "--threads" => match next_arg(args, &mut i, arg).and_then(exec::parse_threads) {
+                Ok(n) => threads = n,
+                Err(e) => return usage_err(&e),
+            },
+            "--json" => as_json = true,
+            flag if flag.starts_with('-') && flag != "-" => {
+                return usage_err(&format!("unknown flag for decide: `{flag}`"));
+            }
+            pos => {
+                if file.is_some() {
+                    return usage_err("decide accepts at most one FILE argument");
+                }
+                file = Some(pos);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+
+    let Some(q) = question.filter(|s| !s.is_empty()) else {
+        return usage_err("decide requires --question TEXT");
+    };
+    if options.len() < 2 || options.iter().any(|o| o.is_empty()) {
+        return usage_err("decide requires at least two non-empty --option TEXT values");
+    }
+
+    let (input_label, content) = match read_bounded_utf8_interactive(file, INPUT_BYTES) {
+        Ok(pair) => pair,
+        Err(e) => return refuse_err(&e),
+    };
+    let Some(kit_dir) = resolve_kit_dir(kit_arg) else {
+        return refuse_err("no model kit found (pass --kit DIR or set REDEYE_KIT)");
+    };
+
+    let t0 = Instant::now();
+    let loaded = match LoadedKit::load(&kit_dir, BestQ8::detect()) {
+        Ok(k) => k.with_threads(threads),
+        Err(e) => return refuse_err(&e),
+    };
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = Instant::now();
+    let scored = match loaded.decide(q, &options, task, &content) {
+        Ok(s) => s,
+        Err(e) => return refuse_err(&e),
+    };
+    let infer_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let winner_label = options.get(scored.winner).copied().unwrap_or("");
+    let settled = scored.settling == Settling::Settled;
+
+    if as_json {
+        let opts_val: Vec<Value> = options
+            .iter()
+            .enumerate()
+            .map(|(idx, opt)| {
+                let logit = scored.logits.get(idx).copied().unwrap_or(0.0);
+                let prob = scored.probabilities.get(idx).copied().unwrap_or(0.0);
+                Value::Object(vec![
+                    ("index".to_owned(), Value::Int(i64::try_from(idx).unwrap_or(0))),
+                    ("label".to_owned(), Value::Str((*opt).to_owned())),
+                    ("logit".to_owned(), Value::Float(f64::from(logit))),
+                    ("probability".to_owned(), Value::Float(f64::from(prob))),
+                    ("bits_hex".to_owned(), Value::Str(format!("{:08x}", logit.to_bits()))),
+                ])
+            })
+            .collect();
+        let doc = Value::Object(vec![
+            ("version".to_owned(), Value::Str(env!("CARGO_PKG_VERSION").to_owned())),
+            ("input".to_owned(), Value::Str(input_label)),
+            ("kit".to_owned(), Value::Str(loaded.tier.name().to_owned())),
+            ("identity".to_owned(), Value::Str(loaded.identity_hex())),
+            ("backend".to_owned(), Value::Str(loaded.backend_name.to_owned())),
+            ("windows".to_owned(), Value::Int(i64::try_from(scored.windows).unwrap_or(0))),
+            ("settled".to_owned(), Value::Bool(settled)),
+            ("load_ms".to_owned(), Value::Float(load_ms)),
+            ("infer_ms".to_owned(), Value::Float(infer_ms)),
+            ("winner_index".to_owned(), Value::Int(i64::try_from(scored.winner).unwrap_or(0))),
+            ("winner".to_owned(), Value::Str(winner_label.to_owned())),
+            ("options".to_owned(), Value::Array(opts_val)),
+        ]);
+        let _ = writeln!(io::stdout(), "{}", doc.to_json_string());
+    } else {
+        let mut out = io::stdout().lock();
+        let _ = writeln!(
+            out,
+            "redeye decide  winner={winner_label} (index={})  windows={}  infer={infer_ms:.1}ms  [{}]",
+            scored.winner,
+            scored.windows,
+            loaded.backend_name,
+        );
+        for (idx, opt) in options.iter().enumerate() {
+            let prob = scored.probabilities.get(idx).copied().unwrap_or(0.0) * 100.0;
+            let logit = scored.logits.get(idx).copied().unwrap_or(0.0);
+            let mark = if idx == scored.winner { "*" } else { " " };
+            let _ = writeln!(out, "  {mark} [{idx}] {opt}: {prob:5.1}% (logit={logit:+.4})");
+        }
+    }
+    Exit::Clean
 }
 
 // ---- manifest ------------------------------------------------------------
