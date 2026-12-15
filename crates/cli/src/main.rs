@@ -29,6 +29,9 @@ mod policy;
 mod policy_prove;
 mod render;
 
+#[cfg(test)]
+mod kit_fixture;
+
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, IsTerminal as _, Read as _, Write as _};
@@ -588,8 +591,8 @@ fn cmd_scan(args: &[String]) -> Exit {
     if cascade {
         let should_escalate = !scored.settled
             || loaded
-                .near_cut_ppm()
-                .is_some_and(|near| scored.v1_ppms[0] >= near);
+                .escalate_cut_ppm()
+                .is_some_and(|line| scored.v1_ppms[0] >= line);
         let gating = mode == ProxyMode::Enforce || fail_on_flag;
         if should_escalate {
             match resolve_sibling_kit(&dir, "redeye-e-380m-0.1").filter(|d| *d != dir) {
@@ -2905,10 +2908,11 @@ fn cmd_bench_shrink(args: &[String]) -> Exit {
             Ok(k) => k,
             Err(e) => return refuse_err(&e),
         };
+        let cuts = loaded.cuts();
         let default_cut = match question_idx {
-            0 => loaded.bound.points().alarm(),
-            1 => loaded.bound.points().secrets().unwrap_or(500_000),
-            _ => loaded.bound.points().marker(),
+            0 => cuts.alarm,
+            1 => cuts.secrets.unwrap_or(500_000),
+            _ => cuts.marker,
         };
         let predicate = match build_predicate(default_cut) {
             Ok(p) => p,
@@ -3274,11 +3278,7 @@ fn cmd_kit(args: &[String]) -> Exit {
                     loaded.card_digest_hex(),
                     loaded.backend_name,
                     sums_checked,
-                    if loaded.xray.is_some() {
-                        "OK"
-                    } else {
-                        "absent"
-                    },
+                    if loaded.has_xray() { "OK" } else { "absent" },
                 );
                 Exit::Clean
             } else {

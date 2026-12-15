@@ -916,7 +916,7 @@ pub(crate) fn run_shrink_with_kit(
     };
 
     // Optional Stage 0: extract the raw-byte hull of X-Ray highlights for this question.
-    let xray_seed = if args.use_xray_seed && kit.xray.is_some() {
+    let xray_seed = if args.use_xray_seed && kit.has_xray() {
         kit.xray_default(args.task.as_deref(), &args.content)
             .ok()
             .and_then(|spans| {

@@ -1158,12 +1158,13 @@ impl Scorer {
         }
     }
 
-    /// The card's near line for `instructions`, in ppm.
+    /// The `instructions` line at or above which the cascade escalates
+    /// ([`crate::kit::escalate_cut`]).
     #[must_use]
-    pub(crate) fn near_cut_ppm(&self) -> Option<u32> {
+    pub(crate) fn escalate_cut_ppm(&self) -> Option<u32> {
         match self {
-            Self::Local(k) => k.near_cut_ppm(),
-            Self::Remote(r) => r.facts.cuts.near,
+            Self::Local(k) => k.escalate_cut_ppm(),
+            Self::Remote(r) => crate::kit::escalate_cut(&r.facts.cuts),
         }
     }
 
@@ -1261,7 +1262,7 @@ impl Scorer {
     #[must_use]
     pub(crate) fn has_xray(&self) -> bool {
         match self {
-            Self::Local(k) => k.xray.is_some(),
+            Self::Local(k) => k.has_xray(),
             Self::Remote(r) => r.facts.xray,
         }
     }
