@@ -25,8 +25,8 @@ use b1_support::Threads;
 use redeye_model::encoder::{AffineNorm, EncoderError, HEAD_NORM_EPS};
 use redeye_model::exec::Serial;
 use redeye_model::joint_head::{
-    AttentionProjections, CrossFieldLayer, EvidenceRoute, FeedForward, JointFieldHead,
-    JointFieldParts, scratch_bound,
+    AttentionProjections, CrossFieldLayer, DynamicOptionHead, DynamicOptionParts, EvidenceRoute,
+    FeedForward, JointFieldHead, JointFieldParts, scratch_bound,
 };
 use redeye_model::quant_i8::{LinearLayer, ScalarQ8};
 use redeye_model::scratch::ScratchMeter;
@@ -131,6 +131,16 @@ impl Gen {
         })
         .unwrap()
     }
+
+    fn dynamic(&mut self, h: usize, d: usize) -> DynamicOptionHead {
+        DynamicOptionHead::new(DynamicOptionParts {
+            question_proj: self.q8(d, h),
+            option_proj: self.q8(d, h),
+            option_scorer_0: self.q8(d, 4 * d),
+            option_scorer_2: self.q8(1, d),
+        })
+        .unwrap()
+    }
 }
 
 /// One joint pass and one X-Ray pass over it, every buffer from `meter`;
@@ -205,9 +215,12 @@ fn the_released_shape_holds_at_most_seven_mib_of_scratch_measured_exactly() {
 #[test]
 fn every_shape_and_thread_count_stays_within_the_stated_bound() {
     let mut g = Gen(17);
-    for &(h, d, heads, ff, bottleneck) in
-        &[(24, 16, 4, 32, 8), (64, 32, 4, 64, 32), (40, 24, 2, 16, 48)]
-    {
+    for &(h, d, heads, ff, bottleneck) in &[
+        (64, 2, 1, 4, 2),
+        (24, 16, 4, 32, 8),
+        (64, 32, 4, 64, 32),
+        (40, 24, 2, 16, 48),
+    ] {
         let joint = g.joint(h, d, heads, ff);
         let film = g.film(h, d, bottleneck);
         for seq in [1, 5, 16, 17, 40] {
@@ -229,4 +242,86 @@ fn every_shape_and_thread_count_stays_within_the_stated_bound() {
             }
         }
     }
+}
+
+#[test]
+fn small_valid_head_runs_at_its_advertised_scratch_bound_and_meters_pass_outputs() {
+    let (seq, h, d, heads, ff, bottleneck) = (16, 64, 2, 1, 4, 2);
+    let mut g = Gen(99);
+    let joint = g.joint(h, d, heads, ff);
+    let film = g.film(h, d, bottleneck);
+    let states = g.values(seq * h);
+
+    // Every live JointPass buffer (memory, global_d, fields, logits) stays
+    // counted on the meter while the pass lives and returns to 0 on drop.
+    let pass_meter = ScratchMeter::unbounded();
+    {
+        let pass = joint
+            .forward_metered(&states, seq, &ScalarQ8, &Serial, &pass_meter)
+            .unwrap();
+        let expected_live = 4 * seq * d + 4 * d + 4 * 11 * d + 4 * 11;
+        assert_eq!(pass_meter.live(), expected_live);
+        let _ = pass.logits();
+    }
+    assert_eq!(pass_meter.live(), 0);
+
+    // Exact bound admission & one-byte-below refusal on the small head where
+    // the 3-output FiLM projection dominates `max(b, d, 3)`.
+    let bound = scratch_bound(seq, h, d, heads, ff, bottleneck, 1);
+    let at = ScratchMeter::with_budget(bound);
+    let _ = run_both(&joint, &film, &states, seq, 1, &at).unwrap();
+    assert_eq!(at.live(), 0);
+    assert_eq!(at.peak(), bound);
+
+    let under = ScratchMeter::with_budget(bound - 1);
+    assert_eq!(
+        run_both(&joint, &film, &states, seq, 1, &under).unwrap_err(),
+        EncoderError::ScratchBudget
+    );
+    assert_eq!(under.live(), 0);
+
+    // Dynamic option scoring also meters every buffer including its output
+    // vector and refuses one byte below its exact peak.
+    let dynamic = g.dynamic(h, d);
+    let q_vecs = g.values(2 * h);
+    let o_vecs = g.values(2 * 3 * h);
+    let dyn_meter = ScratchMeter::unbounded();
+    let want_dyn = {
+        let pass = joint
+            .forward_metered(&states, seq, &ScalarQ8, &Serial, &dyn_meter)
+            .unwrap();
+        dynamic
+            .score_options_metered(
+                &joint, &pass, &q_vecs, &o_vecs, 3, &ScalarQ8, &Serial, &dyn_meter,
+            )
+            .unwrap()
+    };
+    assert_eq!(dyn_meter.live(), 0);
+    let dyn_peak = dyn_meter.peak();
+    let dyn_at = ScratchMeter::with_budget(dyn_peak);
+    let got_dyn = {
+        let pass = joint
+            .forward_metered(&states, seq, &ScalarQ8, &Serial, &dyn_at)
+            .unwrap();
+        dynamic
+            .score_options_metered(
+                &joint, &pass, &q_vecs, &o_vecs, 3, &ScalarQ8, &Serial, &dyn_at,
+            )
+            .unwrap()
+    };
+    assert_eq!(dyn_at.live(), 0);
+    assert_eq!(
+        got_dyn.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        want_dyn.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    let dyn_under = ScratchMeter::with_budget(dyn_peak - 1);
+    let err = (|| -> Result<Vec<f32>, EncoderError> {
+        let pass = joint.forward_metered(&states, seq, &ScalarQ8, &Serial, &dyn_under)?;
+        dynamic.score_options_metered(
+            &joint, &pass, &q_vecs, &o_vecs, 3, &ScalarQ8, &Serial, &dyn_under,
+        )
+    })()
+    .unwrap_err();
+    assert_eq!(err, EncoderError::ScratchBudget);
+    assert_eq!(dyn_under.live(), 0);
 }

@@ -20,15 +20,27 @@
 mod b1_kit;
 mod b1_support;
 
-use redeye_model::card::{CardError, EncoderPin, MeasuredOn, calibrated_ppm, log_odds_to_ppm};
+use redeye_core::hash::digest;
+use redeye_model::card::{
+    Calibration, CardError, EncoderPin, MeasuredOn, OperatingCuts, QuestionPoint, calibrated_ppm,
+    log_odds_to_ppm,
+};
+use redeye_model::encoder::{EncoderError, Q8_SCALE_SUFFIX};
+use redeye_model::encoder_bundle::{BundleError, shard_digest};
 use redeye_model::encoder_config::ConfigError;
 use redeye_model::encoder_joint::JointBindError;
-use redeye_model::encoder_text::{AdmittedTokenizer, Settling, score_ids_joint};
+use redeye_model::encoder_text::{AdmittedTokenizer, Settling, TextError, score_ids_joint};
 use redeye_model::exec::Serial;
 use redeye_model::framing::TaskMode;
+use redeye_model::identity::Prepass;
+use redeye_model::joint_head::{CANONICAL_FIELDS, JOINT_FIELDS, V1_FIELDS};
+use redeye_model::question::QuestionSet;
+use redeye_model::safetensors::{
+    Dtype, SafetensorsError, ShardSet, TensorSpec, encode_safetensors,
+};
 use redeye_model::tier::{BackboneArch, EncoderTier, HeadArch, XRayHeadKind};
 
-use b1_kit::{CLS, Kit, SEP, VOCAB, byte_id, config_json};
+use b1_kit::{CLS, Kit, SEP, VOCAB, byte_id, config_json, noul, v1};
 use b1_support::Threads;
 
 fn bits(heads: &[Vec<f32>]) -> Vec<Vec<u32>> {
@@ -136,7 +148,7 @@ fn every_check_refuses_by_name_in_order() {
         JointBindError::CardDigest
     );
     let pinned = |bytes: &[u8]| EncoderPin {
-        card: redeye_core::hash::digest(1, bytes),
+        card: digest(1, bytes),
         tier: EncoderTier::E150M,
     };
     assert_eq!(
@@ -355,5 +367,313 @@ fn text_is_read_in_windows_and_folded_before_calibration() {
             &Serial,
         )
         .is_err()
+    );
+}
+
+/// Dequantize a single Q8 weight tensor (`weight_name` + `.q8_scale`) inside a
+/// safetensors shard into F32, preserving all other tensors identically.
+fn dequantize_one_linear(shard: &[u8], weight_name: &str) -> Vec<u8> {
+    let scale_name = format!("{weight_name}{Q8_SCALE_SUFFIX}");
+    let set = ShardSet::single(shard).unwrap();
+    let w = set.tensor(weight_name).unwrap();
+    let s = set.tensor(&scale_name).unwrap();
+    assert_eq!(w.dtype(), Dtype::I8);
+    assert_eq!(s.dtype(), Dtype::F32);
+    let [rows, cols] = *w.shape() else {
+        panic!("expected 2D weight");
+    };
+    let scales = s.to_f32().unwrap();
+    let raw = w.bytes();
+    let mut f32_bytes = Vec::with_capacity(rows * cols * 4);
+    for r in 0..rows {
+        let sc = scales[r];
+        for c in 0..cols {
+            let q = raw[r * cols + c].cast_signed();
+            let val = f32::from(q) * sc;
+            f32_bytes.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+
+    let mut owned: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+    for name in set.names() {
+        if name == scale_name {
+            continue;
+        }
+        if name == weight_name {
+            owned.push((
+                name.to_string(),
+                Dtype::F32,
+                vec![rows, cols],
+                f32_bytes.clone(),
+            ));
+        } else {
+            let t = set.tensor(name).unwrap();
+            owned.push((
+                name.to_string(),
+                t.dtype(),
+                t.shape().to_vec(),
+                t.bytes().to_vec(),
+            ));
+        }
+    }
+    owned.sort_by(|a, b| a.0.cmp(&b.0));
+    let specs: Vec<TensorSpec<'_>> = owned
+        .iter()
+        .map(|(name, dtype, shape, bytes)| TensorSpec {
+            name,
+            dtype: *dtype,
+            shape,
+            bytes,
+        })
+        .collect();
+    encode_safetensors(&specs).unwrap()
+}
+
+/// Update `kit`'s content digests, SHA-256 shard pins, and golden probe bits
+/// after replacing one of its shards.
+fn rebind_shards(kit: &mut Kit, tokens: &[u32]) {
+    kit.fields.v3.v2.backbone_weights = vec![digest(1, &kit.backbone)];
+    kit.fields.v3.v2.head = Some(digest(1, &kit.head));
+    kit.fields.xray_weights = kit.xray.as_ref().map(|x| digest(1, x));
+    let mut shards = vec![shard_digest(&kit.backbone), shard_digest(&kit.head)];
+    shards.extend(kit.xray.as_ref().map(|x| shard_digest(x)));
+    kit.pins.shards = shards;
+    kit.probe(tokens);
+}
+
+#[test]
+fn redeye_q8_admission_refuses_float_weights_in_backbone_and_every_head() {
+    let tokens = Kit::new(HeadArch::JointSchemaV1, true).pins.probe.tokens;
+
+    // 1. Mixed-precision F32 projection inside the RedeyeBaseV1 backbone.
+    let mut mixed_backbone = Kit::new(HeadArch::JointFixedV1, true);
+    mixed_backbone.backbone =
+        dequantize_one_linear(&mixed_backbone.backbone, "layers.0.qkv.weight");
+    rebind_shards(&mut mixed_backbone, &tokens);
+    assert_eq!(
+        mixed_backbone.admit().unwrap_err(),
+        JointBindError::Admission(BundleError::Encoder(EncoderError::Safetensors(
+            SafetensorsError::WrongDtype
+        )))
+    );
+
+    // 2. Float linear inside the joint field head.
+    let mut mixed_joint = Kit::new(HeadArch::JointFixedV1, true);
+    mixed_joint.head = dequantize_one_linear(&mixed_joint.head, "mem_proj.weight");
+    rebind_shards(&mut mixed_joint, &tokens);
+    assert_eq!(
+        mixed_joint.admit().unwrap_err(),
+        JointBindError::HeadFile(EncoderError::Safetensors(SafetensorsError::WrongDtype))
+    );
+
+    // 3. Float linear inside the dynamic option head of a JointSchemaV1 file.
+    let mut mixed_dynamic = Kit::new(HeadArch::JointSchemaV1, true);
+    mixed_dynamic.head = dequantize_one_linear(&mixed_dynamic.head, "question_proj.weight");
+    rebind_shards(&mut mixed_dynamic, &tokens);
+    assert_eq!(
+        mixed_dynamic.admit().unwrap_err(),
+        JointBindError::HeadFile(EncoderError::Safetensors(SafetensorsError::WrongDtype))
+    );
+
+    // 4. Float linear inside the FiLM X-Ray head.
+    let mut mixed_film = Kit::new(HeadArch::JointFixedV1, true);
+    mixed_film.xray = Some(dequantize_one_linear(
+        mixed_film.xray.as_ref().unwrap(),
+        "h_fc1.weight",
+    ));
+    rebind_shards(&mut mixed_film, &tokens);
+    assert_eq!(
+        mixed_film.admit().unwrap_err(),
+        JointBindError::HeadFile(EncoderError::Safetensors(SafetensorsError::WrongDtype))
+    );
+}
+
+#[test]
+fn fixed_field_identity_requires_canonical_a2_order_and_exactly_eleven_points() {
+    // Reordering A2 questions (swapping `writes` and `deletes`) must be refused
+    // even when card digests and probe pins match the reordered set.
+    let mut swapped_ids: Vec<&str> = CANONICAL_FIELDS[V1_FIELDS..].to_vec();
+    swapped_ids.swap(0, 2);
+    let swapped_a2 = QuestionSet::new(
+        "reordered a2",
+        swapped_ids.iter().map(|id| noul(id)).collect(),
+    )
+    .unwrap();
+    let reordered = Kit::with_sets(HeadArch::JointFixedV1, false, v1(), swapped_a2);
+    assert_eq!(reordered.admit().unwrap_err(), JointBindError::Questions);
+
+    // Renaming an A2 question must be refused.
+    let mut renamed_ids: Vec<&str> = CANONICAL_FIELDS[V1_FIELDS..].to_vec();
+    renamed_ids[0] = "mutates";
+    let renamed_a2 = QuestionSet::new(
+        "renamed a2",
+        renamed_ids.iter().map(|id| noul(id)).collect(),
+    )
+    .unwrap();
+    let renamed = Kit::with_sets(HeadArch::JointFixedV1, false, v1(), renamed_a2);
+    assert_eq!(renamed.admit().unwrap_err(), JointBindError::Questions);
+
+    // An extra 12th calibration point on an otherwise valid card must be refused.
+    let mut extra_point = Kit::new(HeadArch::JointFixedV1, false);
+    extra_point.parts.points.push(QuestionPoint {
+        set: extra_point.a2.digest(),
+        question: 8,
+        calibration: Calibration::IDENTITY,
+        cuts: OperatingCuts {
+            balanced: 900_000,
+            watch: 700_000,
+            near: 500_000,
+            deep_escalate: 300_000,
+        },
+    });
+    assert_eq!(
+        extra_point.admit().unwrap_err(),
+        JointBindError::Points {
+            field: JOINT_FIELDS
+        }
+    );
+}
+
+#[test]
+fn score_ids_joint_refuses_an_admitted_tokenizer_with_another_prepass() {
+    let kit_boundary = Kit::new(HeadArch::JointFixedV1, false);
+    let mut kit_v5 = kit_boundary.clone();
+    kit_v5.fields.v3.prepass = Prepass::DecodeV5;
+
+    let bound_boundary = kit_boundary.admit().unwrap();
+    let bound_v5 = kit_v5.admit().unwrap();
+    let tok_v5 = AdmittedTokenizer::admit_joint(&bound_v5, kit_v5.artifact.clone()).unwrap();
+    assert_eq!(
+        score_ids_joint(
+            &bound_boundary,
+            &tok_v5,
+            None,
+            &ids("ab"),
+            Settling::Settled,
+            TaskMode::Refuse,
+            false,
+            &Serial,
+        )
+        .unwrap_err(),
+        TextError::PrepassMismatch
+    );
+}
+
+/// Build a Q8 `FiLMHybridStage3XRayHead` safetensors shard with bottleneck `bn`
+/// (matching micro `H=64, D=32`).
+fn wide_film_shard(hidden: usize, width: usize, bn: usize) -> Vec<u8> {
+    let q8_zero = |rows: usize, cols: usize| -> (Vec<u8>, Vec<u8>) {
+        let w = vec![0_u8; rows * cols];
+        let mut s = Vec::with_capacity(rows * 4);
+        for _ in 0..rows {
+            s.extend_from_slice(&1.0_f32.to_le_bytes());
+        }
+        (w, s)
+    };
+    let f32_fill = |len: usize, val: f32| -> Vec<u8> {
+        let mut b = Vec::with_capacity(len * 4);
+        for _ in 0..len {
+            b.extend_from_slice(&val.to_le_bytes());
+        }
+        b
+    };
+
+    let (fc1_w, fc1_s) = q8_zero(bn, hidden);
+    let (fc2_w, fc2_s) = q8_zero(3, bn);
+    let (tb_w, tb_s) = q8_zero(width, width);
+    let mut owned: Vec<(&str, Dtype, Vec<usize>, Vec<u8>)> = vec![
+        ("doc_b", Dtype::F32, vec![3], f32_fill(3, 0.0)),
+        ("doc_gate", Dtype::F32, vec![3], f32_fill(3, 0.0)),
+        (
+            "doc_w",
+            Dtype::F32,
+            vec![3, width],
+            f32_fill(3 * width, 0.0),
+        ),
+        ("fld_gate", Dtype::F32, vec![3], f32_fill(3, 0.0)),
+        (
+            "fld_norm.bias",
+            Dtype::F32,
+            vec![width],
+            f32_fill(width, 0.0),
+        ),
+        (
+            "fld_norm.weight",
+            Dtype::F32,
+            vec![width],
+            f32_fill(width, 1.0),
+        ),
+        ("h_fc1.bias", Dtype::F32, vec![bn], f32_fill(bn, 0.0)),
+        ("h_fc1.weight", Dtype::I8, vec![bn, hidden], fc1_w),
+        ("h_fc1.weight.q8_scale", Dtype::F32, vec![bn], fc1_s),
+        ("h_fc2.bias", Dtype::F32, vec![3], f32_fill(3, 0.0)),
+        ("h_fc2.weight", Dtype::I8, vec![3, bn], fc2_w),
+        ("h_fc2.weight.q8_scale", Dtype::F32, vec![3], fc2_s),
+        (
+            "h_norm.bias",
+            Dtype::F32,
+            vec![hidden],
+            f32_fill(hidden, 0.0),
+        ),
+        (
+            "h_norm.weight",
+            Dtype::F32,
+            vec![hidden],
+            f32_fill(hidden, 1.0),
+        ),
+        ("m_norm.bias", Dtype::F32, vec![width], f32_fill(width, 0.0)),
+        (
+            "m_norm.weight",
+            Dtype::F32,
+            vec![width],
+            f32_fill(width, 1.0),
+        ),
+        ("scale_b", Dtype::F32, vec![3], f32_fill(3, 0.0)),
+        (
+            "scale_w",
+            Dtype::F32,
+            vec![3, width],
+            f32_fill(3 * width, 0.0),
+        ),
+        (
+            "tok_bilin.bias",
+            Dtype::F32,
+            vec![width],
+            f32_fill(width, 0.0),
+        ),
+        ("tok_bilin.weight", Dtype::I8, vec![width, width], tb_w),
+        ("tok_bilin.weight.q8_scale", Dtype::F32, vec![width], tb_s),
+    ];
+    owned.sort_by(|a, b| a.0.cmp(b.0));
+    let specs: Vec<TensorSpec<'_>> = owned
+        .iter()
+        .map(|(name, dtype, shape, bytes)| TensorSpec {
+            name,
+            dtype: *dtype,
+            shape,
+            bytes,
+        })
+        .collect();
+    encode_safetensors(&specs).unwrap()
+}
+
+#[test]
+fn production_score_window_enforces_the_seven_mib_scratch_budget() {
+    // Bottleneck 52_000 on H=64, D=32:
+    // - 7-token probe (~3.3 MiB) admits cleanly under the 7 MiB ceiling;
+    // - 16-token scoring window with X-Ray on needs ~7.5 MiB and must fail
+    //   closed with `EncoderError::ScratchBudget` on 1 worker;
+    // - the same 16-token window with X-Ray off stays well within budget.
+    let mut kit = Kit::new(HeadArch::JointFixedV1, true);
+    kit.xray = Some(wide_film_shard(64, 32, 52_000));
+    let short_probe = [CLS, 19, 0, 18, 10, 52, SEP];
+    rebind_shards(&mut kit, &short_probe);
+    let bound = kit.admit().unwrap();
+
+    let window_16 = [CLS, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, SEP];
+    assert!(bound.score_window(&window_16, false, &Serial).is_ok());
+    assert_eq!(
+        bound.score_window(&window_16, true, &Serial).unwrap_err(),
+        EncoderError::ScratchBudget
     );
 }

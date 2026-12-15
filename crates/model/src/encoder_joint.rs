@@ -41,7 +41,6 @@
 //! never write it: the eleven fixed logits a window gives are the same bits
 //! with either head run or not.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use redeye_core::hash::{DigestBytes, digest};
@@ -58,10 +57,14 @@ use crate::encoder_config::{ConfigError, probe_floor, read_redeye_base_configura
 use crate::encoder_runner::V1_QUESTIONS;
 use crate::exec::{Executor, Serial};
 use crate::identity::Description;
-use crate::joint_head::{DynamicOptionHead, JOINT_FIELDS, JOINT_HEADS, JointFieldHead, V1_FIELDS};
+use crate::joint_head::{
+    CANONICAL_FIELDS, DynamicOptionHead, JOINT_FIELDS, JOINT_HEADS, JOINT_SCRATCH_BUDGET,
+    JointFieldHead, V1_FIELDS,
+};
 use crate::quant_i8::Q8Kernels;
 use crate::question::{Caution, QuestionSet, Shape};
 use crate::safetensors::ShardSet;
+use crate::scratch::ScratchMeter;
 use crate::tier::{BackboneArch, HeadArch, ModelTier, XRayHeadKind};
 use crate::xray::FiLMHybridStage3XRayHead;
 
@@ -316,21 +319,30 @@ impl<K: Q8Kernels> JointBoundEncoder<K> {
         let states = self
             .encoder
             .forward_states_with_exec(token_ids, &self.k, exec)?;
+        let meter = ScratchMeter::with_budget(JOINT_SCRATCH_BUDGET);
         let pass = self
             .joint
-            .forward_with_exec(&states, token_ids.len(), &self.k, exec)?;
-        let heads = vec![pass.v1_logits().to_vec(), pass.a2_logits().to_vec()];
+            .forward_metered(&states, token_ids.len(), &self.k, exec, &meter)?;
         let tokens = match (&self.film, xray) {
-            (Some(film), true) => Some(film.score_tokens_with_exec(
-                &states,
-                token_ids.len(),
-                pass.memory(),
-                pass.v1_fields(),
-                &self.k,
-                exec,
-            )?),
+            (Some(film), true) => {
+                Some(film.score_pass_metered(&states, &pass, &self.k, exec, &meter)?)
+            }
             _ => None,
         };
+        let mut v1 = Vec::new();
+        v1.try_reserve_exact(V1_FIELDS)
+            .map_err(|_| EncoderError::Resource)?;
+        v1.extend_from_slice(pass.v1_logits());
+        let mut a2 = Vec::new();
+        a2.try_reserve_exact(A2_FIELDS)
+            .map_err(|_| EncoderError::Resource)?;
+        a2.extend_from_slice(pass.a2_logits());
+        let mut heads = Vec::new();
+        heads
+            .try_reserve_exact(2)
+            .map_err(|_| EncoderError::Resource)?;
+        heads.push(v1);
+        heads.push(a2);
         Ok((heads, tokens))
     }
 
@@ -359,10 +371,11 @@ impl<K: Q8Kernels> JointBoundEncoder<K> {
         let states = self
             .encoder
             .forward_states_with_exec(token_ids, &self.k, exec)?;
+        let meter = ScratchMeter::with_budget(JOINT_SCRATCH_BUDGET);
         let pass = self
             .joint
-            .forward_with_exec(&states, token_ids.len(), &self.k, exec)?;
-        dynamic.score_options_with_exec(
+            .forward_metered(&states, token_ids.len(), &self.k, exec, &meter)?;
+        dynamic.score_options_metered(
             &self.joint,
             &pass,
             question_vecs,
@@ -370,6 +383,7 @@ impl<K: Q8Kernels> JointBoundEncoder<K> {
             options,
             &self.k,
             exec,
+            &meter,
         )
     }
 }
@@ -411,7 +425,7 @@ pub fn admit_joint_card<K: Q8Kernels + Sync>(
         return Err(JointBindError::CardDigest);
     }
     let card = ModelCard::decode(card_bytes).map_err(JointBindError::CardBytes)?;
-    let (Description::V4(description), Some(pins), Some(_)) =
+    let (Description::V4(description), Some(pins), Some(v4_parts)) =
         (card.description(), card.pins(), card.v4_parts())
     else {
         return Err(JointBindError::Version);
@@ -442,13 +456,17 @@ pub fn admit_joint_card<K: Q8Kernels + Sync>(
     {
         return Err(JointBindError::QuestionSet);
     }
-    let ids = sets
+    let v1_ids = sets
         .v1
         .questions()
         .iter()
         .map(|question| question.id.as_str());
-    if !ids.eq(V1_QUESTIONS)
-        || a2_set.questions().len() != A2_FIELDS
+    let a2_ids = a2_set
+        .questions()
+        .iter()
+        .map(|question| question.id.as_str());
+    if !v1_ids.eq(V1_QUESTIONS)
+        || !a2_ids.eq(CANONICAL_FIELDS.iter().skip(V1_FIELDS).copied())
         || !cautious_nouls(sets.v1)
         || !cautious_nouls(a2_set)
     {
@@ -467,6 +485,11 @@ pub fn admit_joint_card<K: Q8Kernels + Sync>(
             .and_then(|question| card.point(&set, question))
             .ok_or(JointBindError::Points { field })?;
         points.push(*point);
+    }
+    if v4_parts.points.len() != JOINT_FIELDS {
+        return Err(JointBindError::Points {
+            field: JOINT_FIELDS,
+        });
     }
 
     let film = fields.xray == XRayHeadKind::FiLMHybridStage3;
@@ -524,21 +547,29 @@ pub fn admit_joint_card<K: Q8Kernels + Sync>(
     let set = ShardSet::parse(&refs).map_err(|error| {
         JointBindError::Admission(BundleError::Encoder(EncoderError::Safetensors(error)))
     })?;
-    let layout = EncoderLayout::redeye_base(configuration.encoder, WeightLoadMode::Auto);
+    let layout = EncoderLayout::redeye_base(configuration.encoder, WeightLoadMode::Q8Only);
     let encoder = load_redeye_base(&set, &layout).map_err(JointBindError::Admission)?;
     let (joint, dynamic) = if fields.head == HeadArch::JointSchemaV1 {
-        let (joint, dynamic) =
-            JointFieldHead::with_dynamic_from_safetensors(head_file, JOINT_HEADS)
-                .map_err(JointBindError::HeadFile)?;
+        let (joint, dynamic) = JointFieldHead::with_dynamic_from_safetensors_with_mode(
+            head_file,
+            JOINT_HEADS,
+            WeightLoadMode::Q8Only,
+        )
+        .map_err(JointBindError::HeadFile)?;
         (joint, Some(dynamic))
     } else {
-        let joint = JointFieldHead::from_safetensors(head_file, JOINT_HEADS)
-            .map_err(JointBindError::HeadFile)?;
+        let joint = JointFieldHead::from_safetensors_with_mode(
+            head_file,
+            JOINT_HEADS,
+            WeightLoadMode::Q8Only,
+        )
+        .map_err(JointBindError::HeadFile)?;
         (joint, None)
     };
     let film = match (film, xray_file.first()) {
         (true, Some(bytes)) => Some(
-            FiLMHybridStage3XRayHead::from_safetensors(bytes).map_err(JointBindError::HeadFile)?,
+            FiLMHybridStage3XRayHead::from_safetensors_with_mode(bytes, WeightLoadMode::Q8Only)
+                .map_err(JointBindError::HeadFile)?,
         ),
         (false, None) => None,
         _ => return Err(JointBindError::Shards),

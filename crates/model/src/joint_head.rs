@@ -123,6 +123,10 @@ pub const CROSS_FIELD_LAYERS: usize = 2;
 /// cross-field layers'. A checkpoint does not say it, so a loader is told.
 pub const JOINT_HEADS: usize = 4;
 
+/// Production scratch ceiling in bytes for one joint pass plus its downstream
+/// `FiLM` X-Ray or dynamic option pass (`7 MiB`).
+pub const JOINT_SCRATCH_BUDGET: usize = 7 * 1024 * 1024;
+
 /// The tokens a worker normalizes and projects at once: what bounds its
 /// scratch.
 pub(crate) const ROW_BLOCK: usize = 16;
@@ -415,14 +419,14 @@ pub struct JointFieldHead {
 }
 
 /// One fixed pass's results: the eleven logits, the memory, the normalized
-/// fields and `global_d`. The memory stays counted by the pass's meter while
-/// the pass lives, so a downstream head run with it is measured with it.
+/// fields and `global_d`. Every buffer stays counted by the pass's meter
+/// while the pass lives, so a downstream head run with it is measured with it.
 #[derive(Debug)]
 pub struct JointPass<'m> {
-    logits: Vec<f32>,
+    logits: Metered<'m, f32>,
     memory: Metered<'m, f32>,
-    fields: Vec<f32>,
-    global_d: Vec<f32>,
+    fields: Metered<'m, f32>,
+    global_d: Metered<'m, f32>,
     seq_len: usize,
     width: usize,
 }
@@ -501,8 +505,9 @@ impl JointPass<'_> {
 ///   `4D + 8QD + 4LS`, and each worker's probabilities, `4L`;
 /// * the field stage and `global_d`'s: buffers of the eleven fields and of
 ///   one token (`small` below);
-/// * the X-Ray head: its fields and its output, `12D + 12L`, and each
-///   worker's block, `B (4H + 4b + 8D + max(H, b, D) + 4 max(b, D) + 16)`.
+/// * the X-Ray head: the live pass outputs (`4D + 4QD + 4Q`), its fields and
+///   output (`12D + 12L`), and each worker's block,
+///   `B (4H + 4b + 8D + max(H, b, D) + 4 max(b, D, 3) + 16)`.
 ///
 /// With one worker the largest phase is what a pass holds at its peak, and
 /// a [`ScratchMeter`] measures exactly this figure at the released shape
@@ -551,17 +556,21 @@ pub fn scratch_bound(
         .max()
         .unwrap_or(0),
     );
+    let pass_held = a(a(m(d, 4), m(qd, 4)), m(q, 4));
     let xray_worker = [
         m(h, 4),
         m(b, 4),
         m(d, 8),
         h.max(b).max(d),
-        m(b.max(d), 4),
+        m(b.max(d).max(V1_FIELDS), 4),
         16,
     ]
     .into_iter()
     .fold(0, a);
-    let xray = a(a(m(d, 12), m(l, 12)), m(t, m(block, xray_worker)));
+    let xray = a(
+        pass_held,
+        a(a(m(d, 12), m(l, 12)), m(t, m(block, xray_worker))),
+    );
     let phases = [memory_pass, routing, weighted, small, xray];
     a(memory, phases.into_iter().max().unwrap_or(0))
 }
@@ -636,9 +645,24 @@ impl JointFieldHead {
     /// read (`Layout`); the pairing's refusals ([`check_q8_pairs`]); `Shape`
     /// for a tensor of the wrong shape; as [`JointFieldHead::new`].
     pub fn from_safetensors(bytes: &[u8], heads: usize) -> Result<JointFieldHead> {
+        JointFieldHead::from_safetensors_with_mode(bytes, heads, WeightLoadMode::Auto)
+    }
+
+    /// [`JointFieldHead::from_safetensors`] enforcing `mode`
+    /// (`WeightLoadMode::Q8Only` during `RedeyeQ8` card admission).
+    ///
+    /// # Errors
+    ///
+    /// As [`JointFieldHead::from_safetensors`], plus float linear weights
+    /// refused under `Q8Only`.
+    pub fn from_safetensors_with_mode(
+        bytes: &[u8],
+        heads: usize,
+        mode: WeightLoadMode,
+    ) -> Result<JointFieldHead> {
         let set = ShardSet::single(bytes).map_err(EncoderError::Safetensors)?;
         check_q8_pairs(&set)?;
-        let mut r = HeadReader::new(&set);
+        let mut r = HeadReader::with_mode(&set, mode);
         let head = r.joint(heads)?;
         r.finish()?;
         Ok(head)
@@ -657,9 +681,24 @@ impl JointFieldHead {
         bytes: &[u8],
         heads: usize,
     ) -> Result<(JointFieldHead, DynamicOptionHead)> {
+        JointFieldHead::with_dynamic_from_safetensors_with_mode(bytes, heads, WeightLoadMode::Auto)
+    }
+
+    /// [`JointFieldHead::with_dynamic_from_safetensors`] enforcing `mode`
+    /// (`WeightLoadMode::Q8Only` during `RedeyeQ8` card admission).
+    ///
+    /// # Errors
+    ///
+    /// As [`JointFieldHead::with_dynamic_from_safetensors`], plus float linear
+    /// weights refused under `Q8Only`.
+    pub fn with_dynamic_from_safetensors_with_mode(
+        bytes: &[u8],
+        heads: usize,
+        mode: WeightLoadMode,
+    ) -> Result<(JointFieldHead, DynamicOptionHead)> {
         let set = ShardSet::single(bytes).map_err(EncoderError::Safetensors)?;
         check_q8_pairs(&set)?;
-        let mut r = HeadReader::new(&set);
+        let mut r = HeadReader::with_mode(&set, mode);
         let joint = r.joint(heads)?;
         let dynamic = r.dynamic()?;
         r.finish()?;
@@ -856,20 +895,17 @@ impl JointFieldHead {
         drop(queries);
 
         // 8: the readout.
-        let mut logits = Vec::new();
-        logits
-            .try_reserve_exact(JOINT_FIELDS)
-            .map_err(|_| EncoderError::Resource)?;
-        for q in 0..JOINT_FIELDS {
+        let mut logits = meter.take(JOINT_FIELDS, 0.0_f32)?;
+        for (q, slot) in logits.iter_mut().enumerate() {
             let bias = *p.readout_bias.get(q).ok_or(EncoderError::Shape)?;
-            logits.push(ops::dot(row(&fields, q, d)?, row(&p.readout_weight, q, d)?) + bias);
+            *slot = ops::dot(row(&fields, q, d)?, row(&p.readout_weight, q, d)?) + bias;
         }
         finite(&logits)?;
         Ok(JointPass {
             logits,
             memory,
-            fields: copy_out(&fields)?,
-            global_d: copy_out(&global_d)?,
+            fields,
+            global_d,
             seq_len,
             width: d,
         })
@@ -1046,15 +1082,6 @@ impl JointFieldHead {
     }
 }
 
-/// A metered buffer's values as the caller's own.
-fn copy_out(values: &[f32]) -> Result<Vec<f32>> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(values.len())
-        .map_err(|_| EncoderError::Resource)?;
-    out.extend_from_slice(values);
-    Ok(out)
-}
-
 /// The isolated dynamic option head's parameters.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DynamicOptionParts {
@@ -1109,9 +1136,22 @@ impl DynamicOptionHead {
     ///
     /// As [`JointFieldHead::from_safetensors`] and [`DynamicOptionHead::new`].
     pub fn from_safetensors(bytes: &[u8]) -> Result<DynamicOptionHead> {
+        DynamicOptionHead::from_safetensors_with_mode(bytes, WeightLoadMode::Auto)
+    }
+
+    /// [`DynamicOptionHead::from_safetensors`] enforcing `mode`.
+    ///
+    /// # Errors
+    ///
+    /// As [`DynamicOptionHead::from_safetensors`], plus float linear weights
+    /// refused under `Q8Only`.
+    pub fn from_safetensors_with_mode(
+        bytes: &[u8],
+        mode: WeightLoadMode,
+    ) -> Result<DynamicOptionHead> {
         let set = ShardSet::single(bytes).map_err(EncoderError::Safetensors)?;
         check_q8_pairs(&set)?;
-        let mut r = HeadReader::new(&set);
+        let mut r = HeadReader::with_mode(&set, mode);
         let head = r.dynamic()?;
         r.finish()?;
         Ok(head)
@@ -1202,6 +1242,40 @@ impl DynamicOptionHead {
         )
     }
 
+    /// [`DynamicOptionHead::score_options_with_exec`], every buffer taken from
+    /// `meter` alongside `pass`.
+    ///
+    /// # Errors
+    ///
+    /// As [`DynamicOptionHead::score_options_with_exec`]; `ScratchBudget` past
+    /// `meter`'s budget.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the fixed head and its pass, the questions, the options, the backend, the executor and the meter"
+    )]
+    pub fn score_options_metered<K: Q8Kernels + Sync + ?Sized, E: Executor + ?Sized>(
+        &self,
+        joint: &JointFieldHead,
+        pass: &JointPass<'_>,
+        question_vecs: &[f32],
+        option_vecs: &[f32],
+        options: usize,
+        k: &K,
+        exec: &E,
+        meter: &ScratchMeter,
+    ) -> Result<Vec<f32>> {
+        self.score_lanes(
+            joint,
+            pass,
+            question_vecs,
+            option_vecs,
+            options,
+            k,
+            &Spread(exec),
+            meter,
+        )
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "the fixed head and its pass, the questions, the options, the backend, its lanes and the meter"
@@ -1255,10 +1329,7 @@ impl DynamicOptionHead {
             pass.seq_len(),
         )?;
         drop(q_dyn);
-        let mut scores = Vec::new();
-        scores
-            .try_reserve_exact(mul(questions, options)?)
-            .map_err(|_| EncoderError::Resource)?;
+        let mut scores = meter.take(mul(questions, options)?, 0.0_f32)?;
         let four = mul(d, 4)?;
         for q in 0..questions {
             let field = row(&fields, q, d)?;
@@ -1283,23 +1354,25 @@ impl DynamicOptionHead {
             drop(inter);
             gelu_all(&mut mid)?;
             let out = linear(k, meter, &parts.option_scorer_2, &mid, options)?;
-            scores.extend_from_slice(&out);
+            row_mut(&mut scores, q, options)?.copy_from_slice(&out);
         }
         finite(&scores)?;
-        Ok(scores)
+        Ok(scores.into_vec())
     }
 }
 
 /// Reads a head's tensors by name from one shard, every tensor read once.
 pub(crate) struct HeadReader<'s, 'a> {
     set: &'s ShardSet<'a>,
+    mode: WeightLoadMode,
     read: Vec<String>,
 }
 
 impl<'s, 'a> HeadReader<'s, 'a> {
-    pub(crate) fn new(set: &'s ShardSet<'a>) -> HeadReader<'s, 'a> {
+    pub(crate) fn with_mode(set: &'s ShardSet<'a>, mode: WeightLoadMode) -> HeadReader<'s, 'a> {
         HeadReader {
             set,
+            mode,
             read: Vec::new(),
         }
     }
@@ -1378,14 +1451,7 @@ impl<'s, 'a> HeadReader<'s, 'a> {
         if self.shape(&bias, &[Dtype::F32])? != [rows] {
             return Err(EncoderError::Shape);
         }
-        let layer = load_linear_as(
-            self.set,
-            WeightLoadMode::Auto,
-            &weight,
-            Some(&bias),
-            rows,
-            cols,
-        )?;
+        let layer = load_linear_as(self.set, self.mode, &weight, Some(&bias), rows, cols)?;
         if layer.is_q8() {
             self.note(name(&[&weight, crate::encoder::Q8_SCALE_SUFFIX])?)?;
         }

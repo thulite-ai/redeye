@@ -826,9 +826,26 @@ impl FiLMHybridStage3XRayHead {
     /// refusals; `Shape` for a tensor of the wrong shape; as
     /// [`FiLMHybridStage3XRayHead::new`].
     pub fn from_safetensors(bytes: &[u8]) -> Result<FiLMHybridStage3XRayHead> {
+        FiLMHybridStage3XRayHead::from_safetensors_with_mode(
+            bytes,
+            crate::encoder::WeightLoadMode::Auto,
+        )
+    }
+
+    /// [`FiLMHybridStage3XRayHead::from_safetensors`] enforcing `mode`
+    /// (`WeightLoadMode::Q8Only` during `RedeyeQ8` card admission).
+    ///
+    /// # Errors
+    ///
+    /// As [`FiLMHybridStage3XRayHead::from_safetensors`], plus float weights
+    /// refused under `Q8Only`.
+    pub fn from_safetensors_with_mode(
+        bytes: &[u8],
+        mode: crate::encoder::WeightLoadMode,
+    ) -> Result<FiLMHybridStage3XRayHead> {
         let set = ShardSet::single(bytes).map_err(EncoderError::Safetensors)?;
         check_q8_pairs(&set)?;
-        let mut r = HeadReader::new(&set);
+        let mut r = HeadReader::with_mode(&set, mode);
         let hidden = r.norm_width("h_norm")?;
         let width = r.norm_width("m_norm")?;
         let q = V1_FIELDS;
