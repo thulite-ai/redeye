@@ -11,6 +11,7 @@ measured-on	2	lab-q8-mirror
 measured-on	3	redeye-q8
 format	2	encoder-multi-head
 format	3	encoder-dynamic-option
+tier	9	redeye-e-25m
 tier	10	redeye-e-140m
 tier	11	redeye-e-150m
 tier	12	redeye-e-308m

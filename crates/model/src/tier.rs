@@ -107,6 +107,8 @@ impl ModelFormat {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum EncoderTier {
+    /// An encoder of about 25 million parameters (fast cascade prefilter).
+    E25M = 9,
     /// An encoder of about 140 million parameters.
     E140M = 10,
     /// An encoder of about 150 million parameters.
@@ -119,7 +121,8 @@ pub enum EncoderTier {
 
 impl EncoderTier {
     /// Every encoder size, smallest first, which is the order of its byte.
-    pub const ALL: [EncoderTier; 4] = [
+    pub const ALL: [EncoderTier; 5] = [
+        EncoderTier::E25M,
         EncoderTier::E140M,
         EncoderTier::E150M,
         EncoderTier::E308M,
@@ -144,6 +147,7 @@ impl EncoderTier {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            EncoderTier::E25M => "redeye-e-25m",
             EncoderTier::E140M => "redeye-e-140m",
             EncoderTier::E150M => "redeye-e-150m",
             EncoderTier::E308M => "redeye-e-308m",
@@ -163,9 +167,10 @@ pub enum ModelTier {
 
 impl ModelTier {
     /// Every size, in the order of its byte.
-    pub const ALL: [ModelTier; 6] = [
+    pub const ALL: [ModelTier; 7] = [
         ModelTier::Decoder(Tier::S),
         ModelTier::Decoder(Tier::M),
+        ModelTier::Encoder(EncoderTier::E25M),
         ModelTier::Encoder(EncoderTier::E140M),
         ModelTier::Encoder(EncoderTier::E150M),
         ModelTier::Encoder(EncoderTier::E308M),

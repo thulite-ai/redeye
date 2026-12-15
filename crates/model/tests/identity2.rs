@@ -324,22 +324,24 @@ fn every_format_and_size_has_one_byte_and_one_name() {
             "encoder-dynamic-option"
         ]
     );
-    assert_eq!(EncoderTier::ALL.map(EncoderTier::byte), [10, 11, 12, 13]);
+    assert_eq!(EncoderTier::ALL.map(EncoderTier::byte), [9, 10, 11, 12, 13]);
     assert_eq!(
         EncoderTier::ALL.map(EncoderTier::name),
         [
+            "redeye-e-25m",
             "redeye-e-140m",
             "redeye-e-150m",
             "redeye-e-308m",
             "redeye-e-380m"
         ]
     );
-    assert_eq!(ModelTier::ALL.map(ModelTier::byte), [1, 2, 10, 11, 12, 13]);
+    assert_eq!(ModelTier::ALL.map(ModelTier::byte), [1, 2, 9, 10, 11, 12, 13]);
     assert_eq!(
         ModelTier::ALL.map(ModelTier::name),
         [
             "redeye-s",
             "redeye-m",
+            "redeye-e-25m",
             "redeye-e-140m",
             "redeye-e-150m",
             "redeye-e-308m",
@@ -354,12 +356,12 @@ fn every_format_and_size_has_one_byte_and_one_name() {
         );
         assert_eq!(
             ModelTier::from_byte(byte).is_some(),
-            [1, 2, 10, 11, 12, 13].contains(&byte),
+            [1, 2, 9, 10, 11, 12, 13].contains(&byte),
             "tier byte {byte}"
         );
         assert_eq!(
             EncoderTier::from_byte(byte).is_some(),
-            (10..=13).contains(&byte),
+            (9..=13).contains(&byte),
             "encoder byte {byte}"
         );
     }
@@ -865,7 +867,7 @@ fn a_v2_description_read_from_bytes_refuses_each_rule_by_name() {
         read_raw(&encoder, |raw| raw.format = Vec::new()),
         IdentityError::Field
     );
-    for tier in [0, 3, 9, 14, u8::MAX] {
+    for tier in [0, 3, 8, 14, u8::MAX] {
         assert_eq!(
             read_raw(&encoder, |raw| raw.tier = vec![tier]),
             IdentityError::Tier

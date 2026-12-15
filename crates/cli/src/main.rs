@@ -325,6 +325,7 @@ fn run(args: &[String]) -> Exit {
 fn cmd_scan(args: &[String]) -> Exit {
     let mut file: Option<&str> = None;
     let mut kit_arg: Option<&str> = None;
+    let mut deep_kit_arg: Option<&str> = None;
     let mut deep = false;
     let mut cascade = false;
     let mut task: Option<&str> = None;
@@ -354,7 +355,8 @@ fn cmd_scan(args: &[String]) -> Exit {
                         "options:\n",
                         "  --kit DIR              Explicit model kit directory (else auto-discovered)\n",
                         "  --deep                 Prefer the 380M kit when auto-discovering\n",
-                        "  --cascade              Escalate 150M near-line hits to sibling 380M kit\n",
+                        "  --cascade              Escalate near-line hits to a larger kit (25M->150M or 150M->380M)\n",
+                        "  --deep-kit DIR         Explicit deeper kit directory for --cascade escalation\n",
                         "  --no-model             Run DecodeV5 pre-pass only (does not classify)\n",
                         "  --prepass v5|v6        Pre-pass: v5 (default; what 0.1.0 kits pin) or v6 (nested\n",
                         "                         carriers); with a kit pinned to v5, v6 runs as a supplemental\n",
@@ -384,6 +386,13 @@ fn cmd_scan(args: &[String]) -> Exit {
             },
             "--deep" => deep = true,
             "--cascade" => cascade = true,
+            "--deep-kit" => match next_arg(args, &mut i, arg) {
+                Ok(v) => {
+                    deep_kit_arg = Some(v);
+                    cascade = true;
+                }
+                Err(e) => return usage_err(&e),
+            },
             "--daemon" => match next_arg(args, &mut i, arg).and_then(DaemonMode::parse) {
                 Ok(m) => daemon_mode = m,
                 Err(e) => return usage_err(&e),
@@ -586,10 +595,11 @@ fn cmd_scan(args: &[String]) -> Exit {
     };
     let mut infer_dur = t_infer.elapsed();
 
-    // Optional 150M -> 380M cascade escalation at the card near line. An
-    // escalation that is due but cannot run fails closed when the verdict
-    // gates (`--mode enforce` or `--fail-on-flag`), and is never silent;
-    // the deeper tier keeps every earlier `secrets` / unsettled veto.
+    // Optional fast -> deep cascade escalation at the card near line
+    // (25M -> 150M/380M or 150M -> 380M). An escalation that is due but cannot
+    // run fails closed when the verdict gates (`--mode enforce` or
+    // `--fail-on-flag`), and is never silent; the deeper tier keeps every
+    // earlier `secrets` / unsettled veto.
     let mut cascaded = false;
     let mut cascade_note: Option<&str> = None;
     if cascade {
@@ -599,17 +609,28 @@ fn cmd_scan(args: &[String]) -> Exit {
                 .is_some_and(|line| scored.v1_ppms[0] >= line);
         let gating = mode == ProxyMode::Enforce || fail_on_flag;
         if should_escalate {
-            match resolve_sibling_kit(&dir, "redeye-e-380m-0.1").filter(|d| *d != dir) {
+            let fast_tier = loaded.tier();
+            let deep_dir_opt = if let Some(explicit) = deep_kit_arg {
+                Some(PathBuf::from(explicit)).filter(|d| *d != dir)
+            } else if fast_tier == redeye_model::tier::EncoderTier::E25M {
+                resolve_sibling_kit(&dir, "redeye-e-150m-0.2")
+                    .or_else(|| resolve_sibling_kit(&dir, "redeye-e-150m-0.1"))
+                    .or_else(|| resolve_sibling_kit(&dir, "redeye-e-380m-0.1"))
+                    .filter(|d| *d != dir)
+            } else {
+                resolve_sibling_kit(&dir, "redeye-e-380m-0.1").filter(|d| *d != dir)
+            };
+            match deep_dir_opt {
                 None if gating => {
                     return refuse_err(
-                        "--cascade escalation is due but the 380M deep kit is not installed (fail closed); run `redeye kit fetch 380m`",
+                        "--cascade escalation is due but the deeper kit is not installed (fail closed); pass --deep-kit DIR or install a larger sibling kit",
                     );
                 }
                 None => {
-                    cascade_note = Some("escalation due but the 380M deep kit is unavailable");
+                    cascade_note = Some("escalation due but the deeper kit is unavailable");
                     let _ = writeln!(
                         io::stderr().lock(),
-                        "redeye: warning: --cascade escalation is due but the 380M deep kit is not installed; reporting the first tier's verdict"
+                        "redeye: warning: --cascade escalation is due but no larger sibling kit is installed; reporting the first tier's verdict"
                     );
                 }
                 Some(deep_dir) => {
@@ -617,7 +638,7 @@ fn cmd_scan(args: &[String]) -> Exit {
                         return refuse_err(why);
                     }
                     let t_load2 = Instant::now();
-                    let deep_kit = match admit_deep_kit(&deep_dir, backend, threads) {
+                    let deep_kit = match admit_deep_kit_for(fast_tier, &deep_dir, backend, threads) {
                         Ok(k) => k,
                         Err(e) => return refuse_err(&e),
                     };
@@ -4065,32 +4086,61 @@ fn deep_escalation_refusal(daemon_mode: DaemonMode) -> Option<&'static str> {
     )
 }
 
-/// Whether an admitted card's tier is the cascade's deep tier.
+/// Whether an admitted card's tier is a valid deeper tier for `fast_tier`.
+///
+/// `E25M` (`Redeye-Tiny-25M`) may escalate to `E150M` (`Redeye-Base-150M`),
+/// `E308M`, or `E380M`; any larger fast tier requires `CASCADE_DEEP_TIER`
+/// (`E380M`).
 ///
 /// # Errors
 ///
-/// Any other tier, named.
-fn check_deep_tier(tier: redeye_model::tier::EncoderTier) -> Result<(), String> {
-    if tier == CASCADE_DEEP_TIER {
+/// Any tier that is not strictly deeper as permitted above.
+fn check_deep_tier_for(
+    fast_tier: redeye_model::tier::EncoderTier,
+    deep_tier: redeye_model::tier::EncoderTier,
+) -> Result<(), String> {
+    use redeye_model::tier::EncoderTier;
+    let allowed = match fast_tier {
+        EncoderTier::E25M => {
+            matches!(
+                deep_tier,
+                EncoderTier::E150M | EncoderTier::E308M | EncoderTier::E380M
+            )
+        }
+        _ => deep_tier == CASCADE_DEEP_TIER,
+    };
+    if allowed {
         Ok(())
     } else {
-        Err(format!(
-            "cascade deep kit refused: its admitted model card is the {} tier, not the {} deep tier (fail closed)",
-            tier.name(),
+        let expected = if fast_tier == EncoderTier::E25M {
+            "redeye-e-150m (or larger)"
+        } else {
             CASCADE_DEEP_TIER.name()
+        };
+        Err(format!(
+            "cascade deep kit refused: its admitted model card is the {} tier, not the {} deep tier for {} (fail closed)",
+            deep_tier.name(),
+            expected,
+            fast_tier.name()
         ))
     }
 }
 
+/// Legacy single-tier check preserved for unit tests (`150M -> 380M`).
+#[cfg(test)]
+fn check_deep_tier(tier: redeye_model::tier::EncoderTier) -> Result<(), String> {
+    check_deep_tier_for(redeye_model::tier::EncoderTier::E150M, tier)
+}
+
 /// Admit the cascade's deep kit at `deep_dir` (card, pins and golden
 /// self-test, as any kit) and check, from its own admitted card, that it is
-/// the deep tier: a kit of another size at the deep kit's place never
-/// decides an escalated verdict.
+/// a valid deeper tier for `fast_tier`.
 ///
 /// # Errors
 ///
-/// An admission refusal, or a card of another tier.
-fn admit_deep_kit(
+/// An admission refusal, or a card of an invalid tier.
+fn admit_deep_kit_for(
+    fast_tier: redeye_model::tier::EncoderTier,
     deep_dir: &std::path::Path,
     backend: BestQ8,
     threads: usize,
@@ -4098,7 +4148,7 @@ fn admit_deep_kit(
     let kit = LoadedKit::load(deep_dir, backend)
         .map_err(|e| format!("cascade deep kit refused: {e}"))?
         .with_threads(threads);
-    check_deep_tier(kit.tier)?;
+    check_deep_tier_for(fast_tier, kit.tier)?;
     Ok(kit)
 }
 
@@ -4119,7 +4169,12 @@ mod tests {
     fn only_the_deep_tier_decides_an_escalation_and_require_never_runs_it_locally() {
         use redeye_model::tier::EncoderTier;
         assert_eq!(check_deep_tier(CASCADE_DEEP_TIER), Ok(()));
-        for other in [EncoderTier::E140M, EncoderTier::E150M, EncoderTier::E308M] {
+        for other in [
+            EncoderTier::E25M,
+            EncoderTier::E140M,
+            EncoderTier::E150M,
+            EncoderTier::E308M,
+        ] {
             let refused = check_deep_tier(other);
             assert!(
                 refused
@@ -4128,6 +4183,17 @@ mod tests {
                 "{refused:?}"
             );
         }
+        // E25M (Tiny-25M) may escalate to E150M / E308M / E380M, never to E25M or E140M.
+        assert_eq!(
+            super::check_deep_tier_for(EncoderTier::E25M, EncoderTier::E150M),
+            Ok(())
+        );
+        assert_eq!(
+            super::check_deep_tier_for(EncoderTier::E25M, EncoderTier::E380M),
+            Ok(())
+        );
+        assert!(super::check_deep_tier_for(EncoderTier::E25M, EncoderTier::E25M).is_err());
+        assert!(super::check_deep_tier_for(EncoderTier::E25M, EncoderTier::E140M).is_err());
         assert!(
             deep_escalation_refusal(DaemonMode::Require)
                 .is_some_and(|why| why.contains("fail closed"))

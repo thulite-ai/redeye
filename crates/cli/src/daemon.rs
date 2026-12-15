@@ -1169,6 +1169,15 @@ impl Scorer {
         }
     }
 
+    /// The admitted encoder tier served by this scorer.
+    #[must_use]
+    pub(crate) fn tier(&self) -> redeye_model::tier::EncoderTier {
+        match self {
+            Self::Local(k) => k.tier,
+            Self::Remote(r) => r.facts.cuts.tier,
+        }
+    }
+
     /// See [`LoadedKit::analyze`]. The daemon cuts spans at the kit's own
     /// thresholds and cap only.
     ///
