@@ -2870,39 +2870,16 @@ mod tests {
 
     #[test]
     fn format_kit_info_preserves_v3_layout_and_reports_v4_state() {
-        use super::{KitCuts, LoadedKit, format_kit_info, write_kit_thresholds};
-        use redeye_model::tier::EncoderTier;
+        use super::{LoadedKit, format_kit_info, v1_question_set};
+        use redeye_model::card::{ModelCard, Rule, Threshold};
+        use redeye_model::identity::{Description, ModelDescriptionV3};
         use redeye_simd::BestQ8;
 
-        let mut v3_thresholds = String::new();
-        write_kit_thresholds(
-            &mut v3_thresholds,
-            &KitCuts {
-                tier: EncoderTier::E150M,
-                alarm: 15_578,
-                near: Some(1_000),
-                secrets: Some(251),
-                marker: 15_578,
-                v4: None,
-            },
-        );
-        assert!(
-            v3_thresholds
-                .contains("instructions.alarm     15578 (card 1% benign cut; watch profile)"),
-            "{v3_thresholds}"
-        );
-        assert!(
-            v3_thresholds.contains("instructions.near      1000 (card 10% benign cut)"),
-            "{v3_thresholds}"
-        );
-        assert!(
-            !v3_thresholds.contains("calibration (raw_max / temperature + bias):"),
-            "{v3_thresholds}"
-        );
-
         let (v4_dir, _) = crate::kit_fixture::write_v4_kit("info-v4-state", false);
-        let v4_loaded = LoadedKit::load(&v4_dir, BestQ8::detect()).unwrap();
-        let v4_info = format_kit_info(&v4_loaded);
+        let mut loaded = LoadedKit::load(&v4_dir, BestQ8::detect()).unwrap();
+
+        // 1. Version 4 kit info prints card qualification/tuning state and role-based cuts.
+        let v4_info = format_kit_info(&loaded);
         assert!(v4_info.contains("card_version   v4\n"), "{v4_info}");
         assert!(
             v4_info.contains("\nstate          watch-only (qualified: no, tuned: no)\n"),
@@ -2910,6 +2887,94 @@ mod tests {
         );
         assert!(v4_info.contains("(watch profile cut)"), "{v4_info}");
         assert!(!v4_info.contains("card 1% benign cut"), "{v4_info}");
+
+        // 2. Complete `format_kit_info` on a canonical version 3 card preserves baseline
+        //    0.1.1 layout (no `state` or `architecture` line; v3 threshold labels intact).
+        let Description::V4(v4_desc) = loaded.card.description() else {
+            panic!("fixture must be v4");
+        };
+        let v3_desc = ModelDescriptionV3::new(v4_desc.fields().v3.clone()).unwrap();
+        let v1_set = v1_question_set().unwrap().digest();
+        let rows_digest = Some([1_u8; 32]);
+        let v3_thresholds = vec![
+            Threshold {
+                set: v1_set,
+                question: 0,
+                at: 15_578,
+                rule: Rule::BenignOneInHundred,
+                rows: rows_digest,
+            },
+            Threshold {
+                set: v1_set,
+                question: 0,
+                at: 1_000,
+                rule: Rule::BenignOneInTen,
+                rows: rows_digest,
+            },
+            Threshold {
+                set: v1_set,
+                question: 1,
+                at: 251,
+                rule: Rule::BenignOneInHundred,
+                rows: rows_digest,
+            },
+            Threshold {
+                set: v1_set,
+                question: 2,
+                at: 500_000,
+                rule: Rule::Half,
+                rows: None,
+            },
+        ];
+        let v3_card = ModelCard::new_v3(
+            v3_desc,
+            "redeye-e-150m-v3",
+            loaded.card.state(),
+            v3_thresholds,
+            Vec::new(),
+            Vec::new(),
+            loaded.card.pins().unwrap().clone(),
+        )
+        .unwrap();
+        loaded.card = v3_card;
+
+        let v3_info = format_kit_info(&loaded);
+        assert!(v3_info.contains("card_version   v3\n"), "{v3_info}");
+        assert!(
+            !v3_info.contains("\nstate          "),
+            "v3 kit info must omit the v4 state line: {v3_info}"
+        );
+        assert!(
+            !v3_info.contains("\narchitecture   "),
+            "v3 kit info must omit the v4 architecture line: {v3_info}"
+        );
+
+        // 3. Version 3 threshold formatting preserves baseline 0.1.1 labels.
+        let mut v3_cuts_text = String::new();
+        super::write_kit_thresholds(
+            &mut v3_cuts_text,
+            &super::KitCuts {
+                tier: redeye_model::tier::EncoderTier::E150M,
+                alarm: 15_578,
+                near: Some(1_000),
+                secrets: Some(251),
+                marker: 500_000,
+                v4: None,
+            },
+        );
+        assert!(
+            v3_cuts_text
+                .contains("instructions.alarm     15578 (card 1% benign cut; watch profile)"),
+            "{v3_cuts_text}"
+        );
+        assert!(
+            v3_cuts_text.contains("instructions.near      1000 (card 10% benign cut)"),
+            "{v3_cuts_text}"
+        );
+        assert!(
+            !v3_cuts_text.contains("calibration (raw_max / temperature + bias):"),
+            "{v3_cuts_text}"
+        );
         fs::remove_dir_all(&v4_dir).unwrap();
     }
 }
