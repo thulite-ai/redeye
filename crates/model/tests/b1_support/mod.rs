@@ -17,9 +17,10 @@ use std::path::{Path, PathBuf};
 use redeye_model::encoder::EncoderError;
 use redeye_model::exec::Executor;
 
-/// The vendored micro fixtures.
+/// The vendored micro fixtures, beside the model crate's tests (so a
+/// test of another crate of the workspace reads them too).
 pub(crate) fn vendored_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/b1_fixtures")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../model/tests/b1_fixtures")
 }
 
 /// The directory `REDEYE_B1_FIXTURES_DIR` names, if set and non-empty.
