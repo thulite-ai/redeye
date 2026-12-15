@@ -195,6 +195,9 @@ pub enum TextError {
     Untrained,
     /// The artifact's content digest is not the description's tokenizer.
     TokenizerDigest,
+    /// The admitted tokenizer's preprocessing profile does not match the
+    /// encoder's trained pre-pass.
+    PrepassMismatch,
     /// The tokenizer refused its artifact.
     TokenizerArtifact,
     /// The artifact names no CLS or no SEP id, they are equal, or one is
@@ -223,6 +226,7 @@ impl TextError {
         match self {
             TextError::Untrained => "redeye-model-text-untrained",
             TextError::TokenizerDigest => "redeye-model-text-tokenizer-digest",
+            TextError::PrepassMismatch => "redeye-model-text-prepass-mismatch",
             TextError::TokenizerArtifact => "redeye-model-text-tokenizer-artifact",
             TextError::FramingIds => "redeye-model-text-framing-ids",
             TextError::TextTooLarge => "redeye-model-text-too-large",
@@ -545,6 +549,9 @@ pub fn score_ids<K: Q8Kernels + Sync, E: Executor + ?Sized>(
     if tok.digest != trained.tokenizer {
         return Err(TextError::TokenizerDigest);
     }
+    if tok.prepass != trained.prepass {
+        return Err(TextError::PrepassMismatch);
+    }
     let (task_ids, task_settling) = match task.map(|t| tok.encode(t)).transpose()? {
         Some((ids, settling)) => (Some(ids), settling),
         None => (None, Settling::Settled),
@@ -594,6 +601,9 @@ pub fn score_ids_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
     let trained = bound.trained();
     if tok.digest != trained.tokenizer {
         return Err(TextError::TokenizerDigest);
+    }
+    if tok.prepass != trained.prepass {
+        return Err(TextError::PrepassMismatch);
     }
     let (task_ids, task_settling) = match task.map(|t| tok.encode(t)).transpose()? {
         Some((ids, settling)) => (Some(ids), settling),

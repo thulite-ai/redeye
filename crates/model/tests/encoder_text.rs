@@ -574,10 +574,40 @@ fn a_head_that_leaves_the_body_no_more_than_the_overlap_is_refused() {
 }
 
 #[test]
+fn score_ids_refuses_an_admitted_tokenizer_with_another_prepass() {
+    let w = world();
+    let mut boundary = w.parts();
+    boundary.fields.prepass = Prepass::Boundary;
+    let mut v5 = w.parts();
+    v5.fields.prepass = Prepass::DecodeV5;
+
+    let bound_boundary = w.admit(&boundary).unwrap();
+    let bound_v5 = w.admit(&v5).unwrap();
+    let tok_v5 =
+        redeye_model::encoder_text::AdmittedTokenizer::admit(&bound_v5, v5.artifact).unwrap();
+    let (ids, settling) = tok_v5.encode("A").unwrap();
+    assert_eq!(
+        redeye_model::encoder_text::score_ids(
+            &bound_boundary,
+            &tok_v5,
+            None,
+            &ids,
+            settling,
+            redeye_model::framing::TaskMode::Refuse,
+            None,
+            &redeye_model::exec::Serial,
+        )
+        .unwrap_err(),
+        TextError::PrepassMismatch
+    );
+}
+
+#[test]
 fn every_text_refusal_has_its_own_name() {
     let names = [
         TextError::Untrained.name(),
         TextError::TokenizerDigest.name(),
+        TextError::PrepassMismatch.name(),
         TextError::TokenizerArtifact.name(),
         TextError::FramingIds.name(),
         TextError::TextTooLarge.name(),
