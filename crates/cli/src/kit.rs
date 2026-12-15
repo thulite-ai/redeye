@@ -363,6 +363,12 @@ pub(crate) fn verify_sha256sums(dir: &Path) -> Result<usize, String> {
             missing.join(", ")
         ));
     }
+    if dir.join(CARD_V4).is_file() {
+        let card = read_card(dir)?;
+        if let Description::V4(description) = card.card.description() {
+            v4_xray_consistent(dir, description)?;
+        }
+    }
     Ok(checked)
 }
 
@@ -1219,6 +1225,27 @@ pub(crate) struct KitFacts {
     pub pin: [u8; 32],
 }
 
+/// Check that a version 4 card's declared `X-Ray` head agrees with whether
+/// `xray.safetensors` is present on disk, so `kit verify`, daemon startup and
+/// daemon clients accept and refuse the exact same directories.
+fn v4_xray_consistent(
+    dir: &Path,
+    description: &redeye_model::identity::ModelDescriptionV4,
+) -> Result<bool, String> {
+    let card_has_xray = description.fields().xray != XRayHeadKind::None;
+    let path = dir.join("xray.safetensors");
+    let file_present = path.exists() || path.is_symlink();
+    match (card_has_xray, file_present) {
+        (true, false) => {
+            Err("model card pins an X-Ray head, but xray.safetensors is missing".to_owned())
+        }
+        (false, true) => {
+            Err("model card declares no X-Ray head, but xray.safetensors is present".to_owned())
+        }
+        (has_xray, _) => Ok(has_xray),
+    }
+}
+
 impl KitFacts {
     /// Read `dir`'s card, manifest and `X-Ray` thresholds.
     ///
@@ -1236,7 +1263,12 @@ impl KitFacts {
         } = read_card(dir)?;
         let cuts = card_cuts(&card, tier)?;
         let manifest = manifest_digest(dir)?;
-        let xray = dir.join("xray.safetensors").is_file();
+        let xray = match card.description() {
+            Description::V4(description) => v4_xray_consistent(dir, description)?,
+            Description::V1(_) | Description::V2(_) | Description::V3(_) => {
+                dir.join("xray.safetensors").is_file()
+            }
+        };
         let xray_thresholds = read_xray_thresholds(dir)?;
         let pin = config_pin(
             &card_digest,
@@ -1312,9 +1344,11 @@ impl LoadedKit {
 
         let backend_name = backend.name();
         if let Description::V4(description) = card.description() {
-            // A version 4 card pins its X-Ray head's file among its shards.
+            // A version 4 card pins its X-Ray head's file among its shards,
+            // and must agree with `xray.safetensors` on disk.
+            let has_xray = v4_xray_consistent(dir, description)?;
             let mut shards = vec![encoder_shard, head_shard];
-            if description.fields().xray != XRayHeadKind::None {
+            if has_xray {
                 let xray = fs::read(dir.join("xray.safetensors"))
                     .map_err(|e| format!("cannot read xray.safetensors: {e}"))?;
                 shards.push(xray);
@@ -2198,6 +2232,74 @@ mod tests {
             refused.as_ref().err()
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `verify_sha256sums`, `KitFacts::read` (daemon clients), and
+    /// `LoadedKit::load` (daemon / local) all agree on whether a version 4
+    /// kit carries `xray.safetensors`.
+    #[test]
+    fn a_version_4_kit_refuses_orphan_or_missing_xray_consistently() {
+        use super::{KitFacts, LoadedKit};
+        use redeye_simd::BestQ8;
+
+        // 1. Clean no-X-Ray kit: all three paths agree (`xray == false`, same pin).
+        let (dir, _) = crate::kit_fixture::write_v4_kit("xray-agree-none", false);
+        assert_eq!(verify_sha256sums(&dir).unwrap(), 5);
+        let facts = KitFacts::read(&dir).unwrap();
+        let loaded = LoadedKit::load(&dir, BestQ8::detect()).unwrap();
+        assert!(!facts.xray);
+        assert!(!loaded.has_xray());
+        assert_eq!(facts.pin, loaded.pin);
+
+        // Add an orphan `xray.safetensors` AND pin it in SHA256SUMS: all three
+        // entry points must refuse consistently.
+        fs::write(dir.join("xray.safetensors"), b"orphan xray shard").unwrap();
+        let mut sums = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+        sums.push_str(&manifest_line(&dir, "xray.safetensors"));
+        fs::write(dir.join("SHA256SUMS"), &sums).unwrap();
+
+        assert!(
+            verify_sha256sums(&dir).is_err_and(|e| e.contains("declares no X-Ray head")),
+            "verify_sha256sums must refuse orphan xray.safetensors"
+        );
+        assert!(
+            KitFacts::read(&dir).is_err_and(|e| e.contains("declares no X-Ray head")),
+            "KitFacts::read must refuse orphan xray.safetensors"
+        );
+        assert!(
+            LoadedKit::load(&dir, BestQ8::detect())
+                .is_err_and(|e| e.contains("declares no X-Ray head")),
+            "LoadedKit::load must refuse orphan xray.safetensors"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+
+        // 2. X-Ray kit with `xray.safetensors` removed (even if removed from
+        // SHA256SUMS): all three entry points must refuse consistently.
+        let (dir_x, _) = crate::kit_fixture::write_v4_kit("xray-agree-missing", true);
+        fs::remove_file(dir_x.join("xray.safetensors")).unwrap();
+        let sums_x = fs::read_to_string(dir_x.join("SHA256SUMS")).unwrap();
+        let mut without_xray = sums_x
+            .lines()
+            .filter(|l| !l.ends_with("xray.safetensors"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        without_xray.push('\n');
+        fs::write(dir_x.join("SHA256SUMS"), &without_xray).unwrap();
+
+        assert!(
+            verify_sha256sums(&dir_x).is_err_and(|e| e.contains("xray.safetensors is missing")),
+            "verify_sha256sums must refuse missing xray.safetensors"
+        );
+        assert!(
+            KitFacts::read(&dir_x).is_err_and(|e| e.contains("xray.safetensors is missing")),
+            "KitFacts::read must refuse missing xray.safetensors"
+        );
+        assert!(
+            LoadedKit::load(&dir_x, BestQ8::detect())
+                .is_err_and(|e| e.contains("xray.safetensors is missing")),
+            "LoadedKit::load must refuse missing xray.safetensors"
+        );
+        fs::remove_dir_all(&dir_x).unwrap();
     }
 
     fn temp_kit(tag: &str) -> PathBuf {
