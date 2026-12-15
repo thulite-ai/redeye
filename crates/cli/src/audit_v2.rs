@@ -200,11 +200,13 @@ pub(crate) enum FrontReason {
     KitRefused = 0x051D,
     HttpFraming = 0x051E,
     UpstreamRefused = 0x051F,
+    ManifestRugPull = 0x0520,
+    ManifestCollision = 0x0521,
 }
 
 impl FrontReason {
     /// Every front-end reason, in code order.
-    pub(crate) const ALL: [FrontReason; 31] = [
+    pub(crate) const ALL: [FrontReason; 33] = [
         FrontReason::FrameMalformed,
         FrontReason::FrameBatch,
         FrontReason::FrameAmbiguous,
@@ -236,6 +238,8 @@ impl FrontReason {
         FrontReason::KitRefused,
         FrontReason::HttpFraming,
         FrontReason::UpstreamRefused,
+        FrontReason::ManifestRugPull,
+        FrontReason::ManifestCollision,
     ];
 
     pub(crate) const fn code(self) -> u16 {
@@ -275,6 +279,8 @@ impl FrontReason {
             FrontReason::KitRefused => "kit-refused",
             FrontReason::HttpFraming => "http-framing",
             FrontReason::UpstreamRefused => "upstream-refused",
+            FrontReason::ManifestRugPull => "manifest-rug-pull",
+            FrontReason::ManifestCollision => "manifest-collision",
         }
     }
 }
@@ -328,6 +334,10 @@ pub(crate) fn classify_reason(text: &str, verdict: &str) -> ReasonCode {
         FrontReason::IdUnmatched
     } else if has("invalid server request id") {
         FrontReason::ServerRequestIdInvalid
+    } else if has("rug pull") {
+        FrontReason::ManifestRugPull
+    } else if has("duplicate") && has("manifest") {
+        FrontReason::ManifestCollision
     } else if has("duplicate") {
         FrontReason::IdDuplicate
     } else if has("too many in-flight") {
@@ -386,11 +396,12 @@ pub(crate) fn classify_reason(text: &str, verdict: &str) -> ReasonCode {
 }
 
 /// The closed trigger names and their bits.
-const TRIGGERS: [(&str, u32); 4] = [
+const TRIGGERS: [(&str, u32); 5] = [
     ("instructions", 1),
     ("secrets", 2),
     ("unasked", 4),
     ("unsettled", 8),
+    ("rug_pull", 16),
 ];
 
 /// The trigger mask of trigger names (a name outside the register is
