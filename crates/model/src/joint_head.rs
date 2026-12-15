@@ -644,6 +644,31 @@ impl JointFieldHead {
         Ok(head)
     }
 
+    /// The joint head and the dynamic option head of one checkpoint that
+    /// holds both (a `JointSchemaV1` head file), every tensor of the file
+    /// read by one or the other, as [`JointFieldHead::from_safetensors`]
+    /// and [`DynamicOptionHead::from_safetensors`] read them.
+    ///
+    /// # Errors
+    ///
+    /// As those two, and `Shape` for a dynamic head whose widths are not
+    /// the joint head's.
+    pub fn with_dynamic_from_safetensors(
+        bytes: &[u8],
+        heads: usize,
+    ) -> Result<(JointFieldHead, DynamicOptionHead)> {
+        let set = ShardSet::single(bytes).map_err(EncoderError::Safetensors)?;
+        check_q8_pairs(&set)?;
+        let mut r = HeadReader::new(&set);
+        let joint = r.joint(heads)?;
+        let dynamic = r.dynamic()?;
+        r.finish()?;
+        if dynamic.hidden() != joint.hidden() || dynamic.width() != joint.width() {
+            return Err(EncoderError::Shape);
+        }
+        Ok((joint, dynamic))
+    }
+
     /// The width of a state it reads.
     #[must_use]
     pub const fn hidden(&self) -> usize {

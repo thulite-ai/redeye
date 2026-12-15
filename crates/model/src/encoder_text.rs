@@ -65,7 +65,8 @@ use redeye_core::hash::{DigestBytes, digest};
 pub use redeye_text::Settling;
 use redeye_text::{EncoderBpe, Refusal};
 
-use crate::encoder_annotate::CardBoundEncoder;
+use crate::encoder_annotate::{CardBoundEncoder, Trained};
+use crate::encoder_joint::JointBoundEncoder;
 use crate::encoder_runner::{RunnerError, fold_window};
 use crate::framing::{self, FramingError, LineIds, TaskMode, TaskRead};
 use crate::identity::{Framing, Prepass};
@@ -391,11 +392,33 @@ impl AdmittedTokenizer {
         artifact: Vec<u8>,
     ) -> Result<AdmittedTokenizer, TextError> {
         let trained = bound.trained().ok_or(TextError::Untrained)?;
+        AdmittedTokenizer::admit_trained(trained, bound.encoder().config().vocab_size, artifact)
+    }
+
+    /// Admit `artifact` for a version 4 card's encoder `bound`, as
+    /// [`AdmittedTokenizer::admit`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`AdmittedTokenizer::admit`], but for [`TextError::Untrained`]:
+    /// a version 4 encoder always says what it reads its text by.
+    pub fn admit_joint<K: Q8Kernels>(
+        bound: &JointBoundEncoder<K>,
+        artifact: Vec<u8>,
+    ) -> Result<AdmittedTokenizer, TextError> {
+        AdmittedTokenizer::admit_trained(bound.trained(), bound.config().vocab_size, artifact)
+    }
+
+    fn admit_trained(
+        trained: &Trained,
+        vocab_size: usize,
+        artifact: Vec<u8>,
+    ) -> Result<AdmittedTokenizer, TextError> {
         if digest(1, &artifact) != trained.tokenizer {
             return Err(TextError::TokenizerDigest);
         }
         let table = EncoderBpe::new_owned(artifact).map_err(|_| TextError::TokenizerArtifact)?;
-        let lines = lines_of(&table, bound.encoder().config().vocab_size)?;
+        let lines = lines_of(&table, vocab_size)?;
         Ok(AdmittedTokenizer {
             table,
             digest: trained.tokenizer,
@@ -528,7 +551,11 @@ pub fn score_ids<K: Q8Kernels + Sync, E: Executor + ?Sized>(
     };
     let encoder = bound.encoder();
     core_windows(
-        bound,
+        &Bound {
+            trained,
+            vocab: encoder.config().vocab_size,
+            widths: &head_widths(bound),
+        },
         &tok.table,
         &tok.lines,
         task_ids.as_deref(),
@@ -538,6 +565,70 @@ pub fn score_ids<K: Q8Kernels + Sync, E: Executor + ?Sized>(
         mode,
         |window| encoder.score_with_xray(window, xray, exec),
     )
+}
+
+/// [`score_ids`] for a version 4 card's encoder: the same framing, the
+/// same windows and the same fold of each question's largest raw logit
+/// over the windows, the heads `V1` and then `A2` from the joint head, and,
+/// when `xray` is asked for and the encoder has the `FiLM` X-Ray head, each
+/// window's token scores. Calibration is the caller's, after this fold
+/// (`crate::card::calibrated_ppm`).
+///
+/// # Errors
+///
+/// As [`score_ids`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "score_ids's arguments, the X-Ray head a flag of the bound encoder's own"
+)]
+pub fn score_ids_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
+    bound: &JointBoundEncoder<K>,
+    tok: &AdmittedTokenizer,
+    task: Option<&str>,
+    body: &[u32],
+    body_settling: Settling,
+    mode: TaskMode,
+    xray: bool,
+    exec: &E,
+) -> Result<ScoredIds, TextError> {
+    let trained = bound.trained();
+    if tok.digest != trained.tokenizer {
+        return Err(TextError::TokenizerDigest);
+    }
+    let (task_ids, task_settling) = match task.map(|t| tok.encode(t)).transpose()? {
+        Some((ids, settling)) => (Some(ids), settling),
+        None => (None, Settling::Settled),
+    };
+    core_windows(
+        &Bound {
+            trained,
+            vocab: bound.config().vocab_size,
+            widths: &bound.head_widths(),
+        },
+        &tok.table,
+        &tok.lines,
+        task_ids.as_deref(),
+        task_settling,
+        body,
+        body_settling,
+        mode,
+        |window| bound.score_window(window, xray, exec),
+    )
+}
+
+/// What the windowing core reads of a bound encoder.
+struct Bound<'a> {
+    trained: &'a Trained,
+    vocab: usize,
+    widths: &'a [usize],
+}
+
+/// Each head's count of logits, in the encoder's order.
+fn head_widths<K: Q8Kernels>(bound: &CardBoundEncoder<K>) -> Vec<usize> {
+    let encoder = bound.encoder();
+    (0..encoder.head_count())
+        .filter_map(|index| encoder.head(index).map(|(_, n)| n))
+        .collect()
 }
 
 fn run<K: Q8Kernels>(
@@ -553,7 +644,8 @@ fn run<K: Q8Kernels>(
     }
     let tokenizer = EncoderBpe::new(artifact).map_err(|_| TextError::TokenizerArtifact)?;
     let encoder = bound.encoder();
-    let lines = lines_of(&tokenizer, encoder.config().vocab_size)?;
+    let vocab = encoder.config().vocab_size;
+    let lines = lines_of(&tokenizer, vocab)?;
     let (task_ids, task_settling) = match task
         .map(|t| encode_piece(&tokenizer, trained.prepass, t))
         .transpose()?
@@ -563,7 +655,11 @@ fn run<K: Q8Kernels>(
     };
     let (body, content_settling) = encode_piece(&tokenizer, trained.prepass, content)?;
     let scored = core_windows(
-        bound,
+        &Bound {
+            trained,
+            vocab,
+            widths: &head_widths(bound),
+        },
         &tokenizer,
         &lines,
         task_ids.as_deref(),
@@ -589,8 +685,8 @@ fn run<K: Q8Kernels>(
     clippy::too_many_arguments,
     reason = "the shared core of the text and the id entry points"
 )]
-fn core_windows<K: Q8Kernels, S>(
-    bound: &CardBoundEncoder<K>,
+fn core_windows<S>(
+    bound: &Bound<'_>,
     tokenizer: &EncoderBpe<'_>,
     lines: &Lines,
     task_ids: Option<&[u32]>,
@@ -603,9 +699,8 @@ fn core_windows<K: Q8Kernels, S>(
 where
     S: FnMut(&[u32]) -> Result<(Vec<Vec<f32>>, Option<Vec<f32>>), EncoderError>,
 {
-    let trained = bound.trained().ok_or(TextError::Untrained)?;
-    let encoder = bound.encoder();
-    let vocab = encoder.config().vocab_size;
+    let trained = bound.trained;
+    let vocab = bound.vocab;
     let outside = |id: u32| !usize::try_from(id).is_ok_and(|id| id < vocab);
     // The one framing this build cuts; another is a new variant, and so a
     // compile error here before it is a wrong window.
@@ -661,11 +756,11 @@ where
         }
     }
     let heads = best.ok_or(TextError::Shape)?;
-    if heads.len() != encoder.head_count()
+    if heads.len() != bound.widths.len()
         || heads
             .iter()
-            .enumerate()
-            .any(|(index, logits)| encoder.head(index).map(|(_, n)| n) != Some(logits.len()))
+            .zip(bound.widths)
+            .any(|(logits, width)| logits.len() != *width)
     {
         return Err(TextError::Shape);
     }

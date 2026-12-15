@@ -19,6 +19,7 @@ pub mod encoder;
 pub mod encoder_annotate;
 pub mod encoder_bundle;
 pub mod encoder_config;
+pub mod encoder_joint;
 pub mod encoder_runner;
 pub mod encoder_text;
 pub mod exec;

@@ -1,0 +1,614 @@
+//! A version 4 card's encoder, admitted whole from the card's own bytes:
+//! the `RedeyeBaseV1` backbone, the joint field head and, where the
+//! description names them, the dynamic option head and the `FiLM` X-Ray
+//! head.
+//!
+//! # What admission proves
+//!
+//! [`admit_joint_card`] takes the card's bytes, the placement's pin, the two
+//! question sets, the files and a backend, and nothing else. In order:
+//!
+//! 1. The bytes' content digest is the pinned card's, before any is parsed.
+//! 2. The bytes are a canonical version 4 card, measured on Redeye's own
+//!    8-bit runtime, of the pinned encoder size.
+//! 3. The description names an architecture this build runs: the
+//!    `RedeyeBaseV1` backbone, a joint head, and no X-Ray head or the `FiLM`
+//!    one.
+//! 4. Its question sets are exactly `V1` and `A2`, `V1`'s questions are
+//!    `instructions`, `secrets` and `unasked`, `A2` holds the eight the joint
+//!    head answers, and every question is a yes-or-no question whose
+//!    cautious side is high: a document's score is its windows' largest
+//!    logit, which is cautious only for those.
+//! 5. The card holds a point (calibration and cuts) for each of the eleven.
+//! 6. The files are the description's, by their content digests (the
+//!    backbone's weights files, the head's file, then the X-Ray head's), and
+//!    the card's pins, by their SHA-256.
+//! 7. The configuration file is the one the description pins, read as a
+//!    `redeye_base_v1` file.
+//! 8. The golden probe is at least `min(window, 2 * radius + 3)` ids, `radius`
+//!    a local layer's, so a wrong attention window shows.
+//! 9. Every part loads with every tensor read, the widths agree, and the
+//!    golden probe run through the backend gives the card's bits exactly:
+//!    the eleven fixed logits, and the `FiLM` head's scores at the pinned
+//!    positions.
+//!
+//! Nothing is returned in part, and every refusal is by name
+//! ([`JointBindError`]).
+//!
+//! # The fixed logits stand alone
+//!
+//! The dynamic option head and the X-Ray head read the joint head's pass and
+//! never write it: the eleven fixed logits a window gives are the same bits
+//! with either head run or not.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use redeye_core::hash::{DigestBytes, digest};
+use redeye_core::name::Name;
+use redeye_core::wire::ModelIdentity;
+
+use crate::card::{
+    CardError, EncoderPin, EncoderSets, MeasuredOn, ModelCard, QuestionPoint, XRAY_PROBE_QUESTIONS,
+};
+use crate::encoder::{EncoderError, EncoderModel, WeightLoadMode};
+use crate::encoder_annotate::{BundleFiles, Trained};
+use crate::encoder_bundle::{BundleError, EncoderLayout, load_redeye_base, shard_digest};
+use crate::encoder_config::{ConfigError, probe_floor, read_redeye_base_configuration};
+use crate::encoder_runner::V1_QUESTIONS;
+use crate::exec::{Executor, Serial};
+use crate::identity::Description;
+use crate::joint_head::{DynamicOptionHead, JOINT_FIELDS, JOINT_HEADS, JointFieldHead, V1_FIELDS};
+use crate::quant_i8::Q8Kernels;
+use crate::question::{Caution, QuestionSet, Shape};
+use crate::safetensors::ShardSet;
+use crate::tier::{BackboneArch, HeadArch, ModelTier, XRayHeadKind};
+use crate::xray::FiLMHybridStage3XRayHead;
+
+/// The questions of `A2` the joint head answers.
+pub const A2_FIELDS: usize = JOINT_FIELDS - V1_FIELDS;
+
+/// Why a version 4 card's encoder was not admitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JointBindError {
+    /// The card's content digest is not the pinned one.
+    CardDigest,
+    /// The card's bytes were refused.
+    CardBytes(CardError),
+    /// Not a version 4 card.
+    Version,
+    /// The card's numbers were not measured on Redeye's own 8-bit runtime.
+    MeasuredOn,
+    /// An encoder of another size than the pinned one.
+    Tier,
+    /// A backbone architecture this build does not run under version 4.
+    Backbone,
+    /// A head that is not the joint field head.
+    Head,
+    /// An X-Ray head this build does not run under version 4: the span
+    /// head, whose kits are version 3's.
+    XRayKind,
+    /// The description's question sets are not exactly `V1` and `A2`.
+    QuestionSet,
+    /// `V1`'s questions are not `instructions`, `secrets` and `unasked`,
+    /// `A2` is not as many as the joint head answers, or a question is not
+    /// a yes-or-no question whose cautious side is high.
+    Questions,
+    /// No point for this question, in the joint head's order (`V1`, then
+    /// `A2`).
+    Points {
+        /// The question's place.
+        field: usize,
+    },
+    /// Not as many files as the description names.
+    Shards,
+    /// The file at this position is not the description's, by its content
+    /// digest.
+    Weights {
+        /// Its position, from zero.
+        shard: usize,
+    },
+    /// The file at this position is not the bytes whose SHA-256 the card
+    /// pins.
+    ShardDigest {
+        /// Its position, from zero.
+        shard: usize,
+    },
+    /// The configuration file was refused.
+    Configuration(ConfigError),
+    /// A probe of fewer ids than its floor.
+    ProbeFloor {
+        /// The probe's ids.
+        tokens: usize,
+        /// The floor.
+        floor: usize,
+    },
+    /// A probe head's scores are not as many as its set's questions.
+    ProbeWidth,
+    /// The backbone's files were refused.
+    Admission(BundleError),
+    /// A head's file was refused.
+    HeadFile(EncoderError),
+    /// The heads' widths do not agree with the backbone's or each other's.
+    Widths,
+    /// The golden probe ran into a refusal.
+    Probe(EncoderError),
+    /// A fixed logit's bits are not the card's: its place among the eleven.
+    ProbeBits {
+        /// The place.
+        index: usize,
+    },
+    /// An X-Ray score's bits are not the card's: its place among the
+    /// probe's X-Ray scores.
+    XRayBits {
+        /// The place.
+        index: usize,
+    },
+}
+
+impl JointBindError {
+    /// A short stable name. A refused card or configuration keeps its own.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            JointBindError::CardDigest => "redeye-model-joint-card-digest",
+            JointBindError::CardBytes(error) => error.name(),
+            JointBindError::Version => "redeye-model-joint-version",
+            JointBindError::MeasuredOn => "redeye-model-joint-measured-on",
+            JointBindError::Tier => "redeye-model-joint-tier",
+            JointBindError::Backbone => "redeye-model-joint-backbone",
+            JointBindError::Head => "redeye-model-joint-head",
+            JointBindError::XRayKind => "redeye-model-joint-xray-kind",
+            JointBindError::QuestionSet => "redeye-model-joint-question-set",
+            JointBindError::Questions => "redeye-model-joint-questions",
+            JointBindError::Points { .. } => "redeye-model-joint-points",
+            JointBindError::Shards => "redeye-model-joint-shards",
+            JointBindError::Weights { .. } => "redeye-model-joint-weights",
+            JointBindError::ShardDigest { .. } => "redeye-model-joint-shard-digest",
+            JointBindError::Configuration(error) => error.name(),
+            JointBindError::ProbeFloor { .. } => "redeye-model-joint-probe-floor",
+            JointBindError::ProbeWidth => "redeye-model-joint-probe-width",
+            JointBindError::Admission(_) => "redeye-model-joint-admission",
+            JointBindError::HeadFile(_) => "redeye-model-joint-head-file",
+            JointBindError::Widths => "redeye-model-joint-widths",
+            JointBindError::Probe(_) => "redeye-model-joint-probe",
+            JointBindError::ProbeBits { .. } => "redeye-model-joint-probe-bits",
+            JointBindError::XRayBits { .. } => "redeye-model-joint-xray-bits",
+        }
+    }
+}
+
+/// Each of the eleven questions' calibration and cuts, as the card gives
+/// them, in the joint head's order: `V1`'s three, then `A2`'s eight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JointPoints {
+    v1: DigestBytes,
+    a2: DigestBytes,
+    points: Vec<QuestionPoint>,
+}
+
+impl JointPoints {
+    /// `V1`'s digest.
+    #[must_use]
+    pub const fn v1(&self) -> &DigestBytes {
+        &self.v1
+    }
+
+    /// `A2`'s digest.
+    #[must_use]
+    pub const fn a2(&self) -> &DigestBytes {
+        &self.a2
+    }
+
+    /// The point of the question at `field` in the joint head's order.
+    #[must_use]
+    pub fn point(&self, field: usize) -> Option<&QuestionPoint> {
+        self.points.get(field)
+    }
+
+    /// All eleven, in the joint head's order.
+    #[must_use]
+    pub fn all(&self) -> &[QuestionPoint] {
+        &self.points
+    }
+}
+
+/// One window's fixed logits, `V1`'s then `A2`'s, and, where asked for and
+/// the encoder has its head, every token's X-Ray scores.
+pub type JointWindow = (Vec<Vec<f32>>, Option<Vec<f32>>);
+
+/// A version 4 card's encoder admitted whole. Sealed: [`admit_joint_card`]
+/// is its only constructor.
+#[derive(Debug)]
+pub struct JointBoundEncoder<K: Q8Kernels> {
+    encoder: EncoderModel,
+    joint: JointFieldHead,
+    dynamic: Option<DynamicOptionHead>,
+    film: Option<FiLMHybridStage3XRayHead>,
+    k: K,
+    points: JointPoints,
+    identity: ModelIdentity,
+    trained: Trained,
+    a2_names: Vec<Name>,
+    shard_sha256: Vec<[u8; 32]>,
+}
+
+impl<K: Q8Kernels> JointBoundEncoder<K> {
+    /// The backbone's configuration.
+    #[must_use]
+    pub fn config(&self) -> &crate::encoder::EncoderConfig {
+        self.encoder.config()
+    }
+
+    /// The card's calibrations and cuts.
+    #[must_use]
+    pub const fn points(&self) -> &JointPoints {
+        &self.points
+    }
+
+    /// The model's identity, recomputed from the card's description.
+    #[must_use]
+    pub const fn identity(&self) -> ModelIdentity {
+        self.identity
+    }
+
+    /// What the description says the model reads its text by.
+    #[must_use]
+    pub const fn trained(&self) -> &Trained {
+        &self.trained
+    }
+
+    /// Whether the encoder has the `FiLM` X-Ray head.
+    #[must_use]
+    pub const fn has_xray(&self) -> bool {
+        self.film.is_some()
+    }
+
+    /// Whether the encoder has the dynamic option head.
+    #[must_use]
+    pub const fn has_dynamic(&self) -> bool {
+        self.dynamic.is_some()
+    }
+
+    /// `A2`'s questions' names, in order.
+    #[must_use]
+    pub fn a2_names(&self) -> &[Name] {
+        &self.a2_names
+    }
+
+    /// The backend every pass runs through.
+    #[must_use]
+    pub const fn backend(&self) -> &K {
+        &self.k
+    }
+
+    /// The SHA-256 of each file admitted, in order.
+    #[must_use]
+    pub fn shard_digests(&self) -> &[[u8; 32]] {
+        &self.shard_sha256
+    }
+
+    /// The widths of the fixed heads' logits: `V1`'s three and `A2`'s
+    /// eight.
+    #[must_use]
+    pub const fn head_widths(&self) -> [usize; 2] {
+        [V1_FIELDS, A2_FIELDS]
+    }
+
+    /// One window's fixed logits (`V1`'s, then `A2`'s) and, when `xray` is
+    /// asked for and the encoder has the `FiLM` head, every token's three
+    /// X-Ray scores, from one backbone pass and one joint pass, every part
+    /// on `exec`'s workers. The fixed logits are the same bits with `xray`
+    /// on or off and at any worker count.
+    ///
+    /// # Errors
+    ///
+    /// The backbone's, the joint head's and the X-Ray head's refusals.
+    pub fn score_window<E: Executor + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        xray: bool,
+        exec: &E,
+    ) -> Result<JointWindow, EncoderError>
+    where
+        K: Sync,
+    {
+        let states = self
+            .encoder
+            .forward_states_with_exec(token_ids, &self.k, exec)?;
+        let pass = self
+            .joint
+            .forward_with_exec(&states, token_ids.len(), &self.k, exec)?;
+        let heads = vec![pass.v1_logits().to_vec(), pass.a2_logits().to_vec()];
+        let tokens = match (&self.film, xray) {
+            (Some(film), true) => Some(film.score_tokens_with_exec(
+                &states,
+                token_ids.len(),
+                pass.memory(),
+                pass.v1_fields(),
+                &self.k,
+                exec,
+            )?),
+            _ => None,
+        };
+        Ok((heads, tokens))
+    }
+
+    /// Schema questions scored over one window by the dynamic option head:
+    /// for each of the questions (`question_vecs`, one `hidden`-wide vector
+    /// each) a score for each of its `options` options (`option_vecs`, in
+    /// question-major order). The fixed logits are not computed again and
+    /// are not touched.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` for an encoder without the dynamic head; the backbone's,
+    /// the joint head's and the dynamic head's refusals.
+    pub fn score_options<E: Executor + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        question_vecs: &[f32],
+        option_vecs: &[f32],
+        options: usize,
+        exec: &E,
+    ) -> Result<Vec<f32>, EncoderError>
+    where
+        K: Sync,
+    {
+        let dynamic = self.dynamic.as_ref().ok_or(EncoderError::Shape)?;
+        let states = self
+            .encoder
+            .forward_states_with_exec(token_ids, &self.k, exec)?;
+        let pass = self
+            .joint
+            .forward_with_exec(&states, token_ids.len(), &self.k, exec)?;
+        dynamic.score_options_with_exec(
+            &self.joint,
+            &pass,
+            question_vecs,
+            option_vecs,
+            options,
+            &self.k,
+            exec,
+        )
+    }
+}
+
+/// Whether every question of `set` is a yes-or-no question whose cautious
+/// side is high.
+fn cautious_nouls(set: &QuestionSet) -> bool {
+    set.questions()
+        .iter()
+        .all(|question| question.shape == Shape::Noul && question.caution == Some(Caution::High))
+}
+
+/// Admit the encoder a version 4 card describes, from the card's own bytes,
+/// as `pin` pins it, whose questions are `sets` (`A2` required), from
+/// `files` (the description's backbone weights files, its head's file and
+/// its X-Ray head's file where it names one, then the configuration file),
+/// under the backend `k`. The module's "What admission proves" is the
+/// order of its checks.
+///
+/// # Errors
+///
+/// Each check's refusal by name, in the module's order.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one admission, its checks in the documented order"
+)]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the files are taken, not borrowed: no other handle can change them between their digest and their load"
+)]
+pub fn admit_joint_card<K: Q8Kernels + Sync>(
+    card_bytes: &[u8],
+    pin: &EncoderPin,
+    sets: EncoderSets<'_>,
+    files: BundleFiles,
+    k: K,
+) -> Result<JointBoundEncoder<K>, JointBindError> {
+    if digest(1, card_bytes) != pin.card {
+        return Err(JointBindError::CardDigest);
+    }
+    let card = ModelCard::decode(card_bytes).map_err(JointBindError::CardBytes)?;
+    let (Description::V4(description), Some(pins), Some(_)) =
+        (card.description(), card.pins(), card.v4_parts())
+    else {
+        return Err(JointBindError::Version);
+    };
+    if pins.measured_on != MeasuredOn::RedeyeQ8 {
+        return Err(JointBindError::MeasuredOn);
+    }
+    let fields = description.fields();
+    let v2 = &fields.v3.v2;
+    if v2.tier != ModelTier::Encoder(pin.tier) {
+        return Err(JointBindError::Tier);
+    }
+    if fields.backbone != BackboneArch::RedeyeBaseV1 {
+        return Err(JointBindError::Backbone);
+    }
+    if !fields.head.is_joint() {
+        return Err(JointBindError::Head);
+    }
+    if fields.xray == XRayHeadKind::SpanV21 {
+        return Err(JointBindError::XRayKind);
+    }
+
+    let a2_set = sets.a2.ok_or(JointBindError::QuestionSet)?;
+    let (v1, a2) = (sets.v1.digest(), a2_set.digest());
+    if v2.question_sets.len() != 2
+        || !v2.question_sets.contains(&v1)
+        || !v2.question_sets.contains(&a2)
+    {
+        return Err(JointBindError::QuestionSet);
+    }
+    let ids = sets
+        .v1
+        .questions()
+        .iter()
+        .map(|question| question.id.as_str());
+    if !ids.eq(V1_QUESTIONS)
+        || a2_set.questions().len() != A2_FIELDS
+        || !cautious_nouls(sets.v1)
+        || !cautious_nouls(a2_set)
+    {
+        return Err(JointBindError::Questions);
+    }
+    let order = (0..V1_FIELDS)
+        .map(|question| (v1, question))
+        .chain((0..A2_FIELDS).map(|question| (a2, question)));
+    let mut points = Vec::new();
+    points
+        .try_reserve_exact(JOINT_FIELDS)
+        .map_err(|_| JointBindError::Probe(EncoderError::Resource))?;
+    for (field, (set, question)) in order.enumerate() {
+        let point = u16::try_from(question)
+            .ok()
+            .and_then(|question| card.point(&set, question))
+            .ok_or(JointBindError::Points { field })?;
+        points.push(*point);
+    }
+
+    let film = fields.xray == XRayHeadKind::FiLMHybridStage3;
+    let named: Vec<&DigestBytes> = v2
+        .backbone_weights
+        .iter()
+        .chain(v2.head.as_ref())
+        .chain(fields.xray_weights.as_ref())
+        .collect();
+    if files.shards.len() != named.len() || pins.shards.len() != named.len() || v2.head.is_none() {
+        return Err(JointBindError::Shards);
+    }
+    for (shard, (bytes, want)) in files.shards.iter().zip(&named).enumerate() {
+        if digest(1, bytes) != **want {
+            return Err(JointBindError::Weights { shard });
+        }
+    }
+    for (shard, (bytes, want)) in files.shards.iter().zip(&pins.shards).enumerate() {
+        if shard_digest(bytes) != *want {
+            return Err(JointBindError::ShardDigest { shard });
+        }
+    }
+
+    let configuration = read_redeye_base_configuration(&files.configuration, &fields.v3)
+        .map_err(JointBindError::Configuration)?;
+    let floor = probe_floor(fields.v3.profile, configuration.sliding_window);
+    if pins.probe.tokens.len() < floor {
+        return Err(JointBindError::ProbeFloor {
+            tokens: pins.probe.tokens.len(),
+            floor,
+        });
+    }
+    let probe_bits = |set: &DigestBytes, width: usize| {
+        pins.probe
+            .heads
+            .iter()
+            .find(|head| head.set == *set)
+            .map(|head| head.bits.as_slice())
+            .filter(|bits| bits.len() == width)
+            .ok_or(JointBindError::ProbeWidth)
+    };
+    let expected: Vec<u32> = probe_bits(&v1, V1_FIELDS)?
+        .iter()
+        .chain(probe_bits(&a2, A2_FIELDS)?)
+        .copied()
+        .collect();
+
+    let backbone_files = v2.backbone_weights.len();
+    let (backbone, rest) = files
+        .shards
+        .split_at_checked(backbone_files)
+        .ok_or(JointBindError::Shards)?;
+    let (head_file, xray_file) = rest.split_first().ok_or(JointBindError::Shards)?;
+    let refs: Vec<&[u8]> = backbone.iter().map(Vec::as_slice).collect();
+    let set = ShardSet::parse(&refs).map_err(|error| {
+        JointBindError::Admission(BundleError::Encoder(EncoderError::Safetensors(error)))
+    })?;
+    let layout = EncoderLayout::redeye_base(configuration.encoder, WeightLoadMode::Auto);
+    let encoder = load_redeye_base(&set, &layout).map_err(JointBindError::Admission)?;
+    let (joint, dynamic) = if fields.head == HeadArch::JointSchemaV1 {
+        let (joint, dynamic) =
+            JointFieldHead::with_dynamic_from_safetensors(head_file, JOINT_HEADS)
+                .map_err(JointBindError::HeadFile)?;
+        (joint, Some(dynamic))
+    } else {
+        let joint = JointFieldHead::from_safetensors(head_file, JOINT_HEADS)
+            .map_err(JointBindError::HeadFile)?;
+        (joint, None)
+    };
+    let film = match (film, xray_file.first()) {
+        (true, Some(bytes)) => Some(
+            FiLMHybridStage3XRayHead::from_safetensors(bytes).map_err(JointBindError::HeadFile)?,
+        ),
+        (false, None) => None,
+        _ => return Err(JointBindError::Shards),
+    };
+    let hidden = encoder.config().hidden_size;
+    let width = joint.width();
+    if joint.hidden() != hidden
+        || film
+            .as_ref()
+            .is_some_and(|head| head.hidden() != hidden || head.width() != width)
+    {
+        return Err(JointBindError::Widths);
+    }
+
+    let a2_names = a2_set.questions().iter().map(|q| q.id.clone()).collect();
+    let bound = JointBoundEncoder {
+        encoder,
+        joint,
+        dynamic,
+        film,
+        k,
+        points: JointPoints { v1, a2, points },
+        identity: card.identity(),
+        trained: Trained {
+            tokenizer: v2.backbone_tokenizer,
+            prepass: fields.v3.prepass,
+            profile: fields.v3.profile,
+            framing: fields.v3.framing,
+        },
+        a2_names,
+        shard_sha256: pins.shards.clone(),
+    };
+
+    let (heads, tokens) = bound
+        .score_window(&pins.probe.tokens, bound.has_xray(), &Serial)
+        .map_err(JointBindError::Probe)?;
+    let got = heads.iter().flatten().map(|value| value.to_bits());
+    if let Some(index) = got
+        .clone()
+        .zip(&expected)
+        .position(|(got, want)| got != *want)
+    {
+        return Err(JointBindError::ProbeBits { index });
+    }
+    if got.count() != expected.len() {
+        return Err(JointBindError::ProbeBits {
+            index: expected.len(),
+        });
+    }
+    if let (Some(probe), Some(tokens)) = (
+        card.v4_parts().and_then(|parts| parts.xray_probe.as_ref()),
+        tokens.as_ref(),
+    ) {
+        let mut index = 0_usize;
+        for position in &probe.positions {
+            let at = usize::try_from(*position)
+                .ok()
+                .and_then(|at| at.checked_mul(XRAY_PROBE_QUESTIONS))
+                .ok_or(JointBindError::XRayBits { index })?;
+            for question in 0..XRAY_PROBE_QUESTIONS {
+                let got = at
+                    .checked_add(question)
+                    .and_then(|place| tokens.get(place))
+                    .map(|value| value.to_bits());
+                if got.is_none() || got != probe.bits.get(index).copied() {
+                    return Err(JointBindError::XRayBits { index });
+                }
+                index = index.saturating_add(1);
+            }
+        }
+    }
+    Ok(bound)
+}
