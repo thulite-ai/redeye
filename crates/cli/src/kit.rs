@@ -1974,14 +1974,16 @@ pub(crate) fn format_kit_info(kit: &LoadedKit) -> String {
     let _ = writeln!(out, "identity       {}", kit.identity_hex());
     let _ = writeln!(out, "card_digest    {}", kit.card_digest_hex());
     let _ = writeln!(out, "backend        {}", kit.backend_name);
-    let state = kit.card.state();
-    let _ = writeln!(
-        out,
-        "state          {} (qualified: {}, tuned: {})",
-        state.mode.name(),
-        if state.qualified { "yes" } else { "no" },
-        if state.tuned { "yes" } else { "no" },
-    );
+    if matches!(kit.card.description(), Description::V4(_)) {
+        let state = kit.card.state();
+        let _ = writeln!(
+            out,
+            "state          {} (qualified: {}, tuned: {})",
+            state.mode.name(),
+            if state.qualified { "yes" } else { "no" },
+            if state.tuned { "yes" } else { "no" },
+        );
+    }
     let _ = writeln!(
         out,
         "measured_on    {}",
@@ -2864,5 +2866,50 @@ mod tests {
         ] {
             assert!(parse_xray_thresholds(bad).is_err());
         }
+    }
+
+    #[test]
+    fn format_kit_info_preserves_v3_layout_and_reports_v4_state() {
+        use super::{KitCuts, LoadedKit, format_kit_info, write_kit_thresholds};
+        use redeye_model::tier::EncoderTier;
+        use redeye_simd::BestQ8;
+
+        let mut v3_thresholds = String::new();
+        write_kit_thresholds(
+            &mut v3_thresholds,
+            &KitCuts {
+                tier: EncoderTier::E150M,
+                alarm: 15_578,
+                near: Some(1_000),
+                secrets: Some(251),
+                marker: 15_578,
+                v4: None,
+            },
+        );
+        assert!(
+            v3_thresholds
+                .contains("instructions.alarm     15578 (card 1% benign cut; watch profile)"),
+            "{v3_thresholds}"
+        );
+        assert!(
+            v3_thresholds.contains("instructions.near      1000 (card 10% benign cut)"),
+            "{v3_thresholds}"
+        );
+        assert!(
+            !v3_thresholds.contains("calibration (raw_max / temperature + bias):"),
+            "{v3_thresholds}"
+        );
+
+        let (v4_dir, _) = crate::kit_fixture::write_v4_kit("info-v4-state", false);
+        let v4_loaded = LoadedKit::load(&v4_dir, BestQ8::detect()).unwrap();
+        let v4_info = format_kit_info(&v4_loaded);
+        assert!(v4_info.contains("card_version   v4\n"), "{v4_info}");
+        assert!(
+            v4_info.contains("\nstate          watch-only (qualified: no, tuned: no)\n"),
+            "{v4_info}"
+        );
+        assert!(v4_info.contains("(watch profile cut)"), "{v4_info}");
+        assert!(!v4_info.contains("card 1% benign cut"), "{v4_info}");
+        fs::remove_dir_all(&v4_dir).unwrap();
     }
 }
