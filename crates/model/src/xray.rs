@@ -45,7 +45,7 @@
 //! alone, never a host `libm`: `1` at and past 10, `-1` at and below -10,
 //! and otherwise `(1 - e) / (1 + e)` with `e = exp(-2x)` for `x >= 0` and
 //! `(e - 1) / (e + 1)` with `e = exp(2x)` below, so `exp` never overflows.
-//! The head streams its tokens a block at a time ([`ROW_BLOCK`] tokens a
+//! The head streams its tokens a block at a time (`ROW_BLOCK`, 16 tokens a
 //! worker), so its scratch does not grow with the window past its output.
 //!
 //! `no_std` plus `alloc`, no `unsafe`, every allocation fallible, every refusal
