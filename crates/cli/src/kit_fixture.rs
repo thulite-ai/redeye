@@ -85,10 +85,13 @@ fn fixture(name: &str) -> Vec<u8> {
     fs::read(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
 
-/// A table of single bytes (`A`-`Z` 0-25, `a`-`z` 26-51, line feed 52,
-/// space 53, full stop 54, comma 55), no merge, the framing ids special.
+/// A table covering every printable ASCII byte plus `\t`, `\n`, `\r` (preserving
+/// `A`-`Z` 0-25, `a`-`z` 26-51, `\n` 52, ` ` 53, `.` 54, `,` 55, and special
+/// framing IDs 61-63), so `bench --verify`, `daemon`, and CLI integration tests
+/// can encode realistic ASCII tool traffic and Base64 payloads.
 fn artifact() -> Vec<u8> {
     let mut base = [None; 256];
+    let mut next_extra = 64_u32;
     for (byte, slot) in (0..=255_u8).zip(base.iter_mut()) {
         *slot = match byte {
             b'A'..=b'Z' => Some(u32::from(byte - b'A')),
@@ -97,6 +100,11 @@ fn artifact() -> Vec<u8> {
             b' ' => Some(53),
             b'.' => Some(54),
             b',' => Some(55),
+            b'\t' | b'\r' | 0x21..=0x7e => {
+                let id = next_extra;
+                next_extra += 1;
+                Some(id)
+            }
             _ => None,
         };
     }

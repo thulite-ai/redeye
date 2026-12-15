@@ -1248,4 +1248,19 @@ mod tests {
         let (clean, deny) = bench_outbound_dlp(3).unwrap();
         assert!(clean >= 0.0 && deny >= 0.0);
     }
+
+    #[test]
+    fn verify_matrix_passes_zero_ulp_on_v4_film_kit() {
+        let (dir, _) = crate::kit_fixture::write_v4_kit("bench-verify", true);
+        let backends = super::available_backends();
+        let report = super::verify_matrix(&dir, &backends, 2).unwrap();
+        assert!(
+            report.all_exact,
+            "v4 FiLM verify_matrix mismatch: {:?}",
+            report.first_mismatch
+        );
+        assert!(!report.rows.is_empty());
+        assert!(report.rows.iter().all(|r| r.exact && r.xray_tokens > 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
