@@ -363,6 +363,10 @@ pub fn read_redeye_base_configuration(
 
 /// The declared `redeye_base_v1` `Dual-RoPE` stride (3 local : 1 global).
 const REDEYE_BASE_GLOBAL_ATTN_EVERY: usize = 4;
+/// The declared `redeye_base_v1` local attention window (`radius = 64`).
+const REDEYE_BASE_LOCAL_WINDOW: usize = 128;
+/// The declared `redeye_base_v1` one-sided local attention radius (`local_window / 2`).
+const REDEYE_BASE_LOCAL_RADIUS: usize = 64;
 /// The declared `redeye_base_v1` global `RoPE` theta.
 const REDEYE_BASE_ROPE_THETA_GLOBAL: f32 = 160_000.0;
 /// The declared `redeye_base_v1` local `RoPE` theta.
@@ -448,12 +452,10 @@ fn redeye_base_configuration(
         return Err(ConfigError::Unsupported(ConfigKey::GlobalAttnEvery));
     }
     let local_window = file.count(ConfigKey::LocalWindow)?;
-    if local_window % 2 != 0 {
+    if local_window != REDEYE_BASE_LOCAL_WINDOW {
         return Err(ConfigError::Unsupported(ConfigKey::LocalWindow));
     }
-    let radius = local_window
-        .checked_div(2)
-        .ok_or(ConfigError::Unsupported(ConfigKey::LocalWindow))?;
+    let radius = REDEYE_BASE_LOCAL_RADIUS;
     let global_theta = file.positive(ConfigKey::RopeThetaGlobal)?;
     if global_theta.to_bits() != REDEYE_BASE_ROPE_THETA_GLOBAL.to_bits() {
         return Err(ConfigError::Unsupported(ConfigKey::RopeThetaGlobal));

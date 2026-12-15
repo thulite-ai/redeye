@@ -227,7 +227,7 @@ fn a_version_4_card_round_trips_and_holds_its_parts_to_their_rules() {
         CardError::XRayPositions
     );
     assert_eq!(
-        refused(&|k| k.parts.xray_probe.as_mut().unwrap().positions[2] = 12),
+        refused(&|k| k.parts.xray_probe.as_mut().unwrap().positions[2] = 32),
         CardError::XRayPositions
     );
     assert_eq!(
@@ -396,11 +396,11 @@ fn the_redeye_base_configuration_is_read_by_its_own_closed_list() {
         (128, 64, 2, 4, 16, 128, 32)
     );
     assert_eq!(config.norm_eps, 1e-5);
-    // Layer 0 is global, layer 1 local, reading half the local window on
-    // each side.
-    assert_eq!(config.layer_window_radii, vec![None, Some(2)]);
+    // Layer 0 is global, layer 1 local, reading half the declared 128-token
+    // local window (radius 64) on each side.
+    assert_eq!(config.layer_window_radii, vec![None, Some(64)]);
     assert_eq!(config.layer_rope_theta, vec![160_000.0, 10_000.0]);
-    assert_eq!(read.sliding_window, 2);
+    assert_eq!(read.sliding_window, 64);
 
     let refused = |changes: &[(&str, Option<&str>)]| {
         let bytes = config_json(changes);
@@ -423,7 +423,11 @@ fn the_redeye_base_configuration_is_read_by_its_own_closed_list() {
         ("layer_norm_eps", "1e-06", ConfigKey::LayerNormEps),
         ("global_attn_every", "1", ConfigKey::GlobalAttnEvery),
         ("global_attn_every", "2", ConfigKey::GlobalAttnEvery),
+        ("local_window", "2", ConfigKey::LocalWindow),
+        ("local_window", "4", ConfigKey::LocalWindow),
         ("local_window", "5", ConfigKey::LocalWindow),
+        ("local_window", "64", ConfigKey::LocalWindow),
+        ("local_window", "256", ConfigKey::LocalWindow),
         ("rope_theta_global", "10000.0", ConfigKey::RopeThetaGlobal),
         ("rope_theta_local", "-1.0", ConfigKey::RopeThetaLocal),
         ("rope_theta_local", "160000.0", ConfigKey::RopeThetaLocal),
@@ -445,6 +449,25 @@ fn the_redeye_base_configuration_is_read_by_its_own_closed_list() {
     assert_eq!(
         refused(&[("num_hidden_layers", Some("1000000000"))]),
         ConfigError::Encoder(EncoderError::Config(ConfigFault::LayerCount))
+    );
+    // Full-size E150M configuration with an off-profile local_window=2 is
+    // refused so no checkpoint can shrink the golden probe floor below 131.
+    let mut e150m_fields = fields.clone();
+    e150m_fields.profile.window = 2048;
+    let e150m_bad = config_json(&[
+        ("vocab_size", Some("32768")),
+        ("hidden_size", Some("768")),
+        ("num_hidden_layers", Some("24")),
+        ("num_attention_heads", Some("12")),
+        ("head_dim", Some("64")),
+        ("intermediate_size", Some("1280")),
+        ("local_window", Some("2")),
+        ("max_position_embeddings", Some("2048")),
+    ]);
+    e150m_fields.v2.backbone_configuration = digest(1, &e150m_bad);
+    assert_eq!(
+        read_redeye_base_configuration(&e150m_bad, &e150m_fields).unwrap_err(),
+        ConfigError::Unsupported(ConfigKey::LocalWindow)
     );
     assert_eq!(
         refused(&[("qk_norm", None)]),

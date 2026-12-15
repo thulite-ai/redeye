@@ -234,14 +234,14 @@ fn every_check_refuses_by_name_in_order() {
     );
 
     // A probe too short to see a wrong window: the floor is
-    // min(32, 2 * 2 + 3) = 7 ids.
+    // min(32, 2 * 64 + 3) = 32 ids.
     let mut short = kit.clone();
     short.probe(&[CLS, 3, 4, 5, 6, SEP]);
     assert_eq!(
         short.admit().unwrap_err(),
         JointBindError::ProbeFloor {
             tokens: 6,
-            floor: 7
+            floor: 32
         }
     );
 
@@ -659,21 +659,45 @@ fn wide_film_shard(hidden: usize, width: usize, bn: usize) -> Vec<u8> {
 
 #[test]
 fn production_score_window_enforces_the_seven_mib_scratch_budget() {
-    // Bottleneck 52_000 on H=64, D=32:
-    // - 7-token probe (~3.3 MiB) admits cleanly under the 7 MiB ceiling;
-    // - 16-token scoring window with X-Ray on needs ~7.5 MiB and must fail
-    //   closed with `EncoderError::ScratchBudget` on 1 worker;
-    // - the same 16-token window with X-Ray off stays well within budget.
+    // 1. An oversized FiLM bottleneck (52_000 on H=64, D=32) already exceeds
+    //    7 MiB on a single worker during the golden probe (~7.5 MiB) and is
+    //    refused at admission.
+    let mut too_wide = Kit::new(HeadArch::JointFixedV1, true);
+    too_wide.xray = Some(wide_film_shard(64, 32, 52_000));
+    let tokens_32 = too_wide.pins.probe.tokens.clone();
+    rebind_shards(&mut too_wide, &tokens_32);
+    assert_eq!(
+        too_wide.admit().unwrap_err(),
+        JointBindError::Probe(EncoderError::ScratchBudget)
+    );
+
+    // 2. A borderline FiLM bottleneck (50_200 on H=64, D=32, window=1024):
+    //    - 131-token probe (`probe_floor(1024, 64) == 131`, ~7.26 MiB) admits
+    //      cleanly under the 7 MiB ceiling on 1 worker;
+    //    - a 1024-token scoring window with X-Ray on needs ~7.38 MiB and fails
+    //      closed in production `score_window` with `EncoderError::ScratchBudget`;
+    //    - the same 1024-token window with X-Ray off succeeds cleanly.
     let mut kit = Kit::new(HeadArch::JointFixedV1, true);
-    kit.xray = Some(wide_film_shard(64, 32, 52_000));
-    let short_probe = [CLS, 19, 0, 18, 10, 52, SEP];
-    rebind_shards(&mut kit, &short_probe);
+    kit.fields.v3.profile.window = 1024;
+    kit.config = config_json(&[("max_position_embeddings", Some("1024"))]);
+    kit.fields.v3.v2.backbone_configuration = digest(1, &kit.config);
+    kit.xray = Some(wide_film_shard(64, 32, 50_200));
+    let mut probe_131 = vec![CLS];
+    for i in 0..129_u32 {
+        probe_131.push(i % 56);
+    }
+    probe_131.push(SEP);
+    rebind_shards(&mut kit, &probe_131);
     let bound = kit.admit().unwrap();
 
-    let window_16 = [CLS, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, SEP];
-    assert!(bound.score_window(&window_16, false, &Serial).is_ok());
+    let mut window_1024 = vec![CLS];
+    for i in 0..1022_u32 {
+        window_1024.push(i % 56);
+    }
+    window_1024.push(SEP);
+    assert!(bound.score_window(&window_1024, false, &Serial).is_ok());
     assert_eq!(
-        bound.score_window(&window_16, true, &Serial).unwrap_err(),
+        bound.score_window(&window_1024, true, &Serial).unwrap_err(),
         EncoderError::ScratchBudget
     );
 }

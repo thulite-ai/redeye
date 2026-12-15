@@ -46,8 +46,11 @@ pub(crate) const PROFILE: TrainedProfile = TrainedProfile {
     task_max: 4,
 };
 
-/// The golden probe: one short window.
-pub(crate) const PROBE_TOKENS: [u32; 12] = [CLS, 19, 0, 18, 10, 52, SEP, 2, 14, 40, 99, SEP];
+/// The golden probe: one full window (`probe_floor(32, 64) == 32`).
+pub(crate) const PROBE_TOKENS: [u32; 32] = [
+    CLS, 19, 0, 18, 10, 52, SEP, 2, 14, 40, 99, 7, 11, 23, 31, 45, 5, 8, 13, 21, 34, 55, 1, 3, 4,
+    6, 9, 12, 15, 16, 17, SEP,
+];
 
 /// The X-Ray probe's positions.
 pub(crate) const XRAY_POSITIONS: [u32; 3] = [0, 4, 11];
@@ -101,7 +104,7 @@ pub(crate) fn config_json(changes: &[(&str, Option<&str>)]) -> Vec<u8> {
         ("hidden_size", "64"),
         ("intermediate_size", "128"),
         ("layer_norm_eps", "1e-05"),
-        ("local_window", "4"),
+        ("local_window", "128"),
         ("max_position_embeddings", "64"),
         ("mlp_bias", "false"),
         ("model_type", r#""redeye_base_v1""#),
