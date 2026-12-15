@@ -24,6 +24,7 @@ mod ipc;
 mod json;
 mod kit;
 mod kit_seal;
+mod manifest;
 mod mcp_proxy;
 mod packs;
 mod policy;
@@ -115,6 +116,7 @@ commands:
   scan          Inspect text from a file or stdin (DecodeV5/V6 + Q8 encoder)
   xray          Show exact raw-byte highlighted spans (X-Ray + OffsetMap)
   mcp-proxy     Wrap a stdio or loopback HTTP MCP server with OpenAPPA + inspection
+  manifest      Snapshot, diff, or verify MCP discovery manifests against a lockfile
   hook          Agent hooks for Claude Code, Codex CLI, and Cursor
   bench         Hardware latency, 0-ULP --verify, shrink, replay, compare
   kit           Verify, inspect, or print download commands for model kits
@@ -300,6 +302,7 @@ fn run(args: &[String]) -> Exit {
         "scan" => cmd_scan(rest),
         "xray" => cmd_xray(rest),
         "mcp-proxy" => cmd_mcp_proxy(rest),
+        "manifest" => cmd_manifest(rest),
         "hook" => cmd_hook(rest),
         "bench" => cmd_bench(rest),
         "kit" => cmd_kit(rest),
@@ -1098,6 +1101,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     let mut audit_text = false;
     let mut audit_schema = audit_v2::AuditSchema::V2;
     let mut require_audit = false;
+    let mut manifest_lock_path: Option<PathBuf> = None;
     let mut child_cmd: Option<&str> = None;
     let mut transport = "stdio";
     let mut listen: Option<&str> = None;
@@ -1152,7 +1156,9 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                         "  --audit-text           Include raw text/decoded spans in audit JSONL (opt-in;\n",
                         "                         needs --audit-schema v1)\n",
                         "  --require-audit        Refuse (never forward) any frame whose audit record cannot\n",
-                        "                         be written and synced (needs --audit)\n\n",
+                        "                         be written and synced (needs --audit)\n",
+                        "  --manifest-lock FILE   Pin MCP discovery responses against an operator-approved\n",
+                        "                         manifest lockfile created by `redeye manifest snapshot`\n\n",
                         "Discovery responses (initialize, tools/list, prompts/list, resources/list) are\n",
                         "inspected as one document of their prose (titles, descriptions, instructions);\n",
                         "schema keywords and plain identifiers are skipped, malformed ones are not.\n\n",
@@ -1218,6 +1224,10 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                 }
             }
             "--require-audit" => require_audit = true,
+            "--manifest-lock" => match next_arg(args, &mut i, arg) {
+                Ok(v) => manifest_lock_path = Some(PathBuf::from(v)),
+                Err(e) => return usage_err(&e),
+            },
             "--transport" => match next_arg(args, &mut i, arg) {
                 Ok(v @ ("stdio" | "http")) => transport = v,
                 Ok(v) => return usage_err(&format!("--transport `{v}` (expected stdio|http)")),
@@ -1402,12 +1412,23 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
         )
     };
 
+    let manifest_lock = match manifest_lock_path.as_deref() {
+        Some(path) => match manifest::ManifestLock::read_file(path) {
+            Ok(lock) => Some(lock.to_pin_map()),
+            Err(e) => return refuse_err(&e),
+        },
+        None => None,
+    };
+
     let audit_desc = audit_path
         .as_ref()
         .map_or_else(|| "off".to_owned(), |p| p.display().to_string());
+    let lock_desc = manifest_lock
+        .as_ref()
+        .map_or_else(|| "session-pin".to_owned(), |m| format!("locked({})", m.len()));
     let _ = writeln!(
         io::stderr().lock(),
-        "redeye mcp-proxy: server={server_name} mode={} policy={policy_label} inspector={inspector_label} audit={audit_desc}",
+        "redeye mcp-proxy: server={server_name} mode={} policy={policy_label} inspector={inspector_label} audit={audit_desc} manifest={lock_desc}",
         mode.name(),
     );
 
@@ -1431,6 +1452,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
             v2.kit_digest = kit_digest;
             v2
         }),
+        manifest_lock,
     };
 
     if let Some((listen, upstream)) = http_addrs {
@@ -2092,6 +2114,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         session_tag: Some(hook::hook_session_tag(session_id)),
                         seq_start: hook_seq_start.saturating_add(2),
                     }),
+                    manifest_lock: None,
                 };
                 // A second call under an id still pending is refused before
                 // it is judged: one PostToolUse must settle one call.
@@ -3855,6 +3878,141 @@ fn cmd_daemon(args: &[String]) -> Exit {
         Ok(None) => Exit::Clean,
         Err(e) => refuse_err(&e),
     }
+}
+
+// ---- manifest ------------------------------------------------------------
+
+const MANIFEST_USAGE: &str = "\
+usage: redeye manifest <snapshot|diff|verify> [options]
+
+Snapshot, diff, and verify MCP discovery manifests (tools/list, prompts/list,
+resources/list, resources/templates/list) against a canonical BLAKE3 lockfile
+without storing raw prose or secrets.
+
+subcommands:
+  snapshot  Compute a deterministic lockfile from captured MCP discovery JSON
+            options: [--input FILE|-] [--method METHOD] [--out FILE]
+  diff      Show added, modified (rug-pull), and removed manifest entries
+            options: --lock FILE [--input FILE|-] [--method METHOD]
+                     [--allow-removed] [--all-locked-methods] [--json]
+  verify    Exit 0 if manifest matches lockfile cleanly, 1 on drift, 2 on error
+            options: --lock FILE [--input FILE|-] [--method METHOD]
+                     [--allow-removed] [--all-locked-methods] [--json]
+";
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "CLI flag parsing for manifest snapshot/diff/verify subcommands"
+)]
+fn cmd_manifest(args: &[String]) -> Exit {
+    let Some((action, rest)) = args.split_first() else {
+        let _ = write!(io::stderr().lock(), "{MANIFEST_USAGE}");
+        return Exit::Usage;
+    };
+    if matches!(action.as_str(), "-h" | "--help" | "help") {
+        let _ = write!(io::stdout(), "{MANIFEST_USAGE}");
+        return Exit::Clean;
+    }
+    if !matches!(action.as_str(), "snapshot" | "diff" | "verify") {
+        return usage_err(&format!(
+            "unknown manifest subcommand `{action}` (expected snapshot|diff|verify)"
+        ));
+    }
+
+    let mut input_path: Option<&str> = None;
+    let mut lock_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut method_hint: Option<&str> = None;
+    let mut allow_removed = false;
+    let mut all_locked_methods = false;
+    let mut as_json = false;
+
+    let mut i = 0_usize;
+    while let Some(arg) = rest.get(i).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => {
+                let _ = write!(io::stdout(), "{MANIFEST_USAGE}");
+                return Exit::Clean;
+            }
+            "--input" | "-i" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => input_path = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--lock" | "-l" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => lock_path = Some(PathBuf::from(v)),
+                Err(e) => return usage_err(&e),
+            },
+            "--out" | "-o" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => out_path = Some(PathBuf::from(v)),
+                Err(e) => return usage_err(&e),
+            },
+            "--method" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => method_hint = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--allow-removed" => allow_removed = true,
+            "--all-locked-methods" => all_locked_methods = true,
+            "--json" => as_json = true,
+            other if !other.starts_with('-') && input_path.is_none() => {
+                input_path = Some(other);
+            }
+            other => return usage_err(&format!("unknown manifest flag `{other}`")),
+        }
+        i = i.saturating_add(1);
+    }
+
+    let (_, raw_input) = match read_bounded_utf8_interactive(input_path, json::MAX_BYTES) {
+        Ok(v) => v,
+        Err(e) => return refuse_err(&e),
+    };
+    let actual = match manifest::ManifestLock::from_discovery_json(&raw_input, method_hint) {
+        Ok(m) => m,
+        Err(e) => return refuse_err(&e),
+    };
+
+    if action == "snapshot" {
+        if lock_path.is_some() {
+            return usage_err("`manifest snapshot` does not take `--lock` (use `--out`)");
+        }
+        let content = actual.to_pretty_json();
+        if let Some(dest) = out_path {
+            match fsutil::write_atomic(&dest, &content) {
+                Ok(_) => {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "redeye manifest: wrote {} pinned entries -> {}",
+                        actual.entry_count(),
+                        dest.display()
+                    );
+                    return Exit::Clean;
+                }
+                Err(e) => return refuse_err(&e),
+            }
+        }
+        let _ = write!(io::stdout(), "{content}");
+        return Exit::Clean;
+    }
+
+    if out_path.is_some() {
+        return usage_err("`--out` is only valid with `manifest snapshot`");
+    }
+    let Some(lock_file) = lock_path else {
+        return usage_err(&format!("`manifest {action}` requires `--lock FILE`"));
+    };
+    let lock = match manifest::ManifestLock::read_file(&lock_file) {
+        Ok(l) => l,
+        Err(e) => return refuse_err(&e),
+    };
+    let diff = manifest::ManifestDiff::compute(&lock, &actual, all_locked_methods);
+    let clean = diff.is_clean(allow_removed);
+
+    if as_json {
+        let _ = writeln!(io::stdout(), "{}", diff.to_json(allow_removed).to_json_string());
+    } else {
+        let _ = write!(io::stdout(), "{}", diff.format_human(allow_removed));
+    }
+
+    if clean { Exit::Clean } else { Exit::Flagged }
 }
 
 fn usage_err(msg: &str) -> Exit {
