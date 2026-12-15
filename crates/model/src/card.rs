@@ -94,6 +94,32 @@
 //! its identity over its description, the pre-pass, the profile and the
 //! framing among them.
 //!
+//! # Version 4
+//!
+//! A version 4 card holds a version 4 description ([`ModelDescriptionV4`]:
+//! version 3's fields, then the backbone's, the head's and the X-Ray head's
+//! architectures), then every part a version 3 card holds, as version 3
+//! writes it (its shards are the description's weights files, its head's
+//! file, then its X-Ray head's file where it names one), then:
+//!
+//! | Part | Bytes |
+//! |---|---|
+//! | X-Ray probe | 1: 0, or 1 and then a two-byte count of positions (1 to the probe's ids), each position (4), strictly ascending and inside the probe, then for each position its three token scores' binary32 bits (4 each), in `V1`'s question order |
+//! | points | a two-byte count, then each: the question set's place in the description (2), the question's place in its set (2), the temperature's binary32 bits (4), the bias's binary32 bits (4), then the cuts in parts per million: balanced (4), watch (4), near (4), deep escalate (4) |
+//!
+//! The X-Ray probe is present exactly when the description names the `FiLM`
+//! X-Ray head: what that head gives the golden probe's ids at those
+//! positions. Points ascend by question set, then question, none twice.
+//! A point's temperature is finite and at least one, so calibration never
+//! sharpens a logit; its bias is finite and never negative zero; and its
+//! cuts stand `0 < deep escalate < near < watch < balanced <= 1_000_000`.
+//!
+//! A point calibrates a document's score after its windows are folded and
+//! before the score becomes parts per million ([`calibrated_ppm`]): the
+//! runner keeps the largest raw logit of a question over the windows, then
+//! `calibrated = raw_max / temperature + bias`, each operation binary32's
+//! own, then [`log_odds_to_ppm`]. The fold is never of calibrated logits.
+//!
 //! # An encoder's operating points
 //!
 //! A placement pins the card it serves by the card's content digest
@@ -129,10 +155,11 @@ use redeye_core::wire::{In, ModelIdentity, Out, WireError};
 use crate::encoder_runner::V1_QUESTIONS;
 use crate::identity::{
     Description, IdentityError, MODEL_IDENTITY_VERSION_V2, MODEL_IDENTITY_VERSION_V3,
-    ModelDescription, ModelDescriptionV2, ModelDescriptionV3,
+    MODEL_IDENTITY_VERSION_V4, ModelDescription, ModelDescriptionV2, ModelDescriptionV3,
+    ModelDescriptionV4,
 };
 use crate::question::{Caution, QuestionSet, Shape};
-use crate::tier::{EncoderTier, ModelFormat, ModelTier};
+use crate::tier::{EncoderTier, ModelFormat, ModelTier, XRayHeadKind};
 
 /// The canonical encoding's version: a card's first byte.
 pub const MODEL_CARD_VERSION: u8 = 1;
@@ -148,11 +175,33 @@ pub const MODEL_CARD_VERSION_V2: u8 = 2;
 /// pins ([`CheckpointPins`]) follow them.
 pub const MODEL_CARD_VERSION_V3: u8 = 3;
 
+/// The version of a card that holds a version 4 description
+/// ([`ModelDescriptionV4`]): its first byte. Every part of version 3 but
+/// the description's bytes is as version 3 writes it, and the X-Ray probe
+/// and the questions' points ([`CardV4Parts`]) follow them.
+pub const MODEL_CARD_VERSION_V4: u8 = 4;
+
+/// The questions a `V1` X-Ray probe position scores: `instructions`,
+/// `secrets` and `unasked`.
+pub const XRAY_PROBE_QUESTIONS: usize = 3;
+
 /// The most shards a version 3 card lists: a description's most weights
 /// files ([`MODEL_WEIGHT_SHARDS_MAX`]) and its head's file. A card lists
 /// exactly its description's files, so this is the count no description
 /// can pass.
 pub const CARD_SHARDS_MAX: usize = MODEL_WEIGHT_SHARDS_MAX.saturating_add(1);
+
+/// The most shards a version 4 card lists: [`CARD_SHARDS_MAX`] and its
+/// X-Ray head's file.
+pub const CARD_SHARDS_MAX_V4: usize = CARD_SHARDS_MAX.saturating_add(1);
+
+/// The most shards a card of `description`'s version lists.
+const fn shards_max(description: &Description) -> usize {
+    match description {
+        Description::V4(_) => CARD_SHARDS_MAX_V4,
+        Description::V1(_) | Description::V2(_) | Description::V3(_) => CARD_SHARDS_MAX,
+    }
+}
 
 /// The most token ids a version 3 card's golden probe runs: its
 /// description's trained window, and none for a description of another
@@ -166,9 +215,9 @@ pub const CARD_SHARDS_MAX: usize = MODEL_WEIGHT_SHARDS_MAX.saturating_add(1);
 #[must_use]
 pub fn probe_tokens_max(description: &Description) -> usize {
     match description {
-        Description::V3(description) => {
-            usize::try_from(description.fields().profile.window).unwrap_or(usize::MAX)
-        }
+        Description::V3(_) | Description::V4(_) => description.v3_fields().map_or(0, |fields| {
+            usize::try_from(fields.profile.window).unwrap_or(usize::MAX)
+        }),
         Description::V1(_) | Description::V2(_) => 0,
     }
 }
@@ -486,6 +535,153 @@ pub struct CheckpointPins {
     pub measured_on: MeasuredOn,
 }
 
+/// The X-Ray head's scores a version 4 card pins: what the `FiLM` X-Ray
+/// head gives the golden probe's ids at some of its positions.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct XRayProbe {
+    /// The positions, strictly ascending, each inside the probe.
+    pub positions: Vec<u32>,
+    /// For each position, its [`XRAY_PROBE_QUESTIONS`] scores' binary32
+    /// bits, in `V1`'s question order.
+    pub bits: Vec<u32>,
+}
+
+/// A question's post-fold calibration: `raw_max / temperature + bias`.
+/// Equal by its bits; both values are finite, so that is equal by value
+/// but for the bias's sign of zero, which a card never holds negative.
+#[derive(Clone, Copy, Debug)]
+pub struct Calibration {
+    temperature: f32,
+    bias: f32,
+}
+
+impl PartialEq for Calibration {
+    fn eq(&self, other: &Calibration) -> bool {
+        self.temperature.to_bits() == other.temperature.to_bits()
+            && self.bias.to_bits() == other.bias.to_bits()
+    }
+}
+
+impl Eq for Calibration {}
+
+impl core::hash::Hash for Calibration {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.temperature.to_bits().hash(state);
+        self.bias.to_bits().hash(state);
+    }
+}
+
+impl Calibration {
+    /// No calibration: temperature one and bias zero, under which a
+    /// calibrated logit is its raw one, bit for bit.
+    pub const IDENTITY: Calibration = Calibration {
+        temperature: 1.0,
+        bias: 0.0,
+    };
+
+    /// A calibration of `temperature` and `bias`.
+    ///
+    /// # Errors
+    ///
+    /// [`CardError::Calibration`] for a temperature that is not finite or
+    /// is below one (calibration never sharpens a logit), and for a bias
+    /// that is not finite or is negative zero.
+    pub fn new(temperature: f32, bias: f32) -> Result<Calibration, CardError> {
+        if !temperature.is_finite()
+            || temperature < 1.0
+            || !bias.is_finite()
+            || bias.to_bits() == (-0.0_f32).to_bits()
+        {
+            return Err(CardError::Calibration);
+        }
+        Ok(Calibration { temperature, bias })
+    }
+
+    /// The temperature, at least one.
+    #[must_use]
+    pub const fn temperature(self) -> f32 {
+        self.temperature
+    }
+
+    /// The bias.
+    #[must_use]
+    pub const fn bias(self) -> f32 {
+        self.bias
+    }
+
+    /// `raw_max / temperature + bias`, each operation binary32's own,
+    /// rounded to nearest: the calibrated log-odds of a question's largest
+    /// raw logit over a document's windows.
+    #[must_use]
+    pub fn calibrate(self, raw_max: f32) -> f32 {
+        raw_max / self.temperature + self.bias
+    }
+}
+
+/// A question's cuts, in parts per million: `0 < deep_escalate < near <
+/// watch < balanced <= 1_000_000`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OperatingCuts {
+    /// The blocking cut a balanced profile judges at.
+    pub balanced: u32,
+    /// The cut a watch profile judges at.
+    pub watch: u32,
+    /// The near line: at or above it and below the active cut, a near miss.
+    pub near: u32,
+    /// At or above it, a document is passed to a deeper model.
+    pub deep_escalate: u32,
+}
+
+impl OperatingCuts {
+    /// Whether the cuts stand in their order and inside the scale.
+    #[must_use]
+    pub const fn ordered(&self) -> bool {
+        0 < self.deep_escalate
+            && self.deep_escalate < self.near
+            && self.near < self.watch
+            && self.watch < self.balanced
+            && self.balanced <= PROBABILITY_SCALE
+    }
+}
+
+/// One question's calibration and cuts, as a version 4 card holds them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QuestionPoint {
+    /// The question set, by its digest: one the description names.
+    pub set: DigestBytes,
+    /// The question, by its place in that set.
+    pub question: u16,
+    /// Its post-fold calibration.
+    pub calibration: Calibration,
+    /// Its cuts.
+    pub cuts: OperatingCuts,
+}
+
+/// What a version 4 card holds past version 3's parts.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CardV4Parts {
+    /// The `FiLM` X-Ray head's pinned scores: present exactly when the
+    /// description names that head.
+    pub xray_probe: Option<XRayProbe>,
+    /// Each question's calibration and cuts.
+    pub points: Vec<QuestionPoint>,
+}
+
+/// The most points a version 4 card holds: one for every question of every
+/// question set a description can name.
+const POINTS_MAX: usize = MODEL_QUESTION_SETS_MAX.saturating_mul(QUESTIONS_MAX);
+
+/// A question's largest raw logit over a document's windows, calibrated by
+/// `calibration` and then read as parts per million: [`Calibration::calibrate`]
+/// and then [`log_odds_to_ppm`]. The fold comes first and is of raw logits.
+///
+/// # Errors
+///
+/// As [`log_odds_to_ppm`] of the calibrated logit.
+pub fn calibrated_ppm(raw_max: f32, calibration: Calibration) -> Result<u32, LogOddsError> {
+    log_odds_to_ppm(calibration.calibrate(raw_max))
+}
+
 /// Why a card was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CardError {
@@ -578,6 +774,31 @@ pub enum CardError {
     NearOnHalf,
     /// Version 3: a near line not strictly below its question's threshold.
     NearNotBelow,
+    /// Version 4: an X-Ray probe without the `FiLM` X-Ray head, or that
+    /// head without its probe.
+    XRayProbe,
+    /// Version 4: an X-Ray probe of no position, of more positions than the
+    /// probe's ids, or whose positions do not ascend strictly inside the
+    /// probe.
+    XRayPositions,
+    /// Version 4: an X-Ray probe whose scores are not
+    /// [`XRAY_PROBE_QUESTIONS`] for each position.
+    XRayScores,
+    /// Version 4: more points than every question of every set.
+    Points,
+    /// Version 4: a point for a question set the description does not
+    /// name.
+    PointSet,
+    /// Version 4: a point for a question past the last a set can hold.
+    PointQuestion,
+    /// Version 4: two points for one question.
+    DuplicatePoint,
+    /// Version 4: a temperature not finite or below one, or a bias not
+    /// finite or negative zero.
+    Calibration,
+    /// Version 4: cuts that do not stand
+    /// `0 < deep_escalate < near < watch < balanced <= 1_000_000`.
+    Cuts,
 }
 
 impl CardError {
@@ -619,6 +840,15 @@ impl CardError {
             CardError::NearAlone => "redeye-model-card-near-alone",
             CardError::NearOnHalf => "redeye-model-card-near-on-half",
             CardError::NearNotBelow => "redeye-model-card-near-not-below",
+            CardError::XRayProbe => "redeye-model-card-xray-probe",
+            CardError::XRayPositions => "redeye-model-card-xray-positions",
+            CardError::XRayScores => "redeye-model-card-xray-scores",
+            CardError::Points => "redeye-model-card-points",
+            CardError::PointSet => "redeye-model-card-point-set",
+            CardError::PointQuestion => "redeye-model-card-point-question",
+            CardError::DuplicatePoint => "redeye-model-card-duplicate-point",
+            CardError::Calibration => "redeye-model-card-calibration",
+            CardError::Cuts => "redeye-model-card-cuts",
         }
     }
 }
@@ -668,7 +898,7 @@ const THRESHOLDS_MAX_V2: usize = MODEL_QUESTION_SETS_MAX.saturating_mul(QUESTION
 const fn rules(description: &Description) -> &'static [Rule] {
     match description {
         Description::V1(_) | Description::V2(_) => &Rule::ALL,
-        Description::V3(_) => &Rule::ALL_V3,
+        Description::V3(_) | Description::V4(_) => &Rule::ALL_V3,
     }
 }
 
@@ -760,6 +990,7 @@ pub struct ModelCard {
     measured: Vec<Total>,
     limits: Vec<Limit>,
     pins: Option<CheckpointPins>,
+    v4: Option<CardV4Parts>,
 }
 
 impl ModelCard {
@@ -797,6 +1028,7 @@ impl ModelCard {
             thresholds,
             measured,
             limits,
+            None,
             None,
         )
     }
@@ -839,11 +1071,58 @@ impl ModelCard {
             measured,
             limits,
             Some(pins),
+            None,
         )
     }
 
-    /// Every rule of a card of any version: a version 3 description comes
-    /// with pins and no other does.
+    /// A version 4 card for the model `description` describes: every part
+    /// of [`ModelCard::new_v3`], then `parts`. The points are put in their
+    /// canonical order (ascending by question set, then question).
+    ///
+    /// # Errors
+    ///
+    /// Each of [`ModelCard::new_v3`]'s refusals, the pins' shards counting
+    /// the X-Ray head's file where the description names one; then
+    /// [`CardError::XRayProbe`] for an X-Ray probe given exactly when the
+    /// description names no `FiLM` X-Ray head, [`CardError::XRayPositions`]
+    /// and [`CardError::XRayScores`] for its positions and scores;
+    /// [`CardError::Points`], [`CardError::PointSet`],
+    /// [`CardError::PointQuestion`], [`CardError::Cuts`] and
+    /// [`CardError::DuplicatePoint`] for the points; and the encoded card
+    /// past [`MODEL_CARD_BYTES_MAX`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a card's parts, each its own rule; version 3's constructor takes the first seven"
+    )]
+    pub fn new_v4(
+        description: ModelDescriptionV4,
+        name: &str,
+        state: State,
+        thresholds: Vec<Threshold>,
+        measured: Vec<Total>,
+        limits: Vec<Limit>,
+        pins: CheckpointPins,
+        parts: CardV4Parts,
+    ) -> Result<ModelCard, CardError> {
+        ModelCard::build(
+            Description::V4(description),
+            name,
+            state,
+            thresholds,
+            measured,
+            limits,
+            Some(pins),
+            Some(parts),
+        )
+    }
+
+    /// Every rule of a card of any version: a version 3 or 4 description
+    /// comes with pins and no other does, and a version 4 description with
+    /// its parts and no other does.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "every part of a card of any version, checked in one place"
+    )]
     fn build(
         description: Description,
         name: &str,
@@ -852,8 +1131,11 @@ impl ModelCard {
         mut measured: Vec<Total>,
         mut limits: Vec<Limit>,
         pins: Option<CheckpointPins>,
+        v4: Option<CardV4Parts>,
     ) -> Result<ModelCard, CardError> {
-        if matches!(description, Description::V3(_)) != pins.is_some() {
+        let pinned = matches!(description, Description::V3(_) | Description::V4(_));
+        let fourth = matches!(description, Description::V4(_));
+        if pinned != pins.is_some() || fourth != v4.is_some() {
             return Err(CardError::Version);
         }
         let name = short_name(name)?;
@@ -902,6 +1184,10 @@ impl ModelCard {
             Some(pins) => Some(checkpoint_pins(&description, pins)?),
             None => None,
         };
+        let v4 = match (v4, pins.as_ref()) {
+            (Some(parts), Some(pins)) => Some(v4_parts(&description, pins, parts)?),
+            _ => None,
+        };
         let card = ModelCard {
             description,
             name,
@@ -910,6 +1196,7 @@ impl ModelCard {
             measured,
             limits,
             pins,
+            v4,
         };
         if card.encode().len() > MODEL_CARD_BYTES_MAX {
             return Err(CardError::TooLarge);
@@ -930,11 +1217,30 @@ impl ModelCard {
             Description::V1(_) => MODEL_CARD_VERSION,
             Description::V2(_) => MODEL_CARD_VERSION_V2,
             Description::V3(_) => MODEL_CARD_VERSION_V3,
+            Description::V4(_) => MODEL_CARD_VERSION_V4,
         }
     }
 
-    /// What a version 3 card pins of its checkpoint: none for a card of an
-    /// earlier version.
+    /// What a version 4 card holds past version 3's parts: none for a card
+    /// of an earlier version.
+    #[must_use]
+    pub const fn v4_parts(&self) -> Option<&CardV4Parts> {
+        self.v4.as_ref()
+    }
+
+    /// The point for question `question` of the set whose digest is `set`,
+    /// if a version 4 card holds one.
+    #[must_use]
+    pub fn point(&self, set: &DigestBytes, question: u16) -> Option<&QuestionPoint> {
+        let points = &self.v4.as_ref()?.points;
+        points
+            .binary_search_by(|held| (&held.set, held.question).cmp(&(set, question)))
+            .ok()
+            .and_then(|index| points.get(index))
+    }
+
+    /// What a version 3 or 4 card pins of its checkpoint: none for a card
+    /// of an earlier version.
     #[must_use]
     pub const fn pins(&self) -> Option<&CheckpointPins> {
         self.pins.as_ref()
@@ -1084,6 +1390,36 @@ impl ModelCard {
             }
             out.u8(pins.measured_on.byte());
         }
+        if let Some(parts) = &self.v4 {
+            match &parts.xray_probe {
+                None => {
+                    out.u8(0);
+                }
+                Some(probe) => {
+                    out.u8(1).count(probe.positions.len());
+                    for position in &probe.positions {
+                        out.u32(*position);
+                    }
+                    for bits in &probe.bits {
+                        out.u32(*bits);
+                    }
+                }
+            }
+            out.count(parts.points.len());
+            for point in &parts.points {
+                // A card is only made with points for sets its description
+                // names; a place past the count is never written.
+                let place = sets.iter().position(|set| *set == point.set);
+                out.count(place.unwrap_or(usize::MAX))
+                    .u16(point.question)
+                    .u32(point.calibration.temperature.to_bits())
+                    .u32(point.calibration.bias.to_bits())
+                    .u32(point.cuts.balanced)
+                    .u32(point.cuts.watch)
+                    .u32(point.cuts.near)
+                    .u32(point.cuts.deep_escalate);
+            }
+        }
         out.into_vec()
     }
 
@@ -1098,6 +1434,10 @@ impl ModelCard {
     /// [`ModelCard::new`]'s refusals, and [`CardError::NotCanonical`] for
     /// bytes that are not what [`ModelCard::encode`] writes for what they
     /// say.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one reader for every version's parts, in the module's order"
+    )]
     pub fn decode(bytes: &[u8]) -> Result<ModelCard, CardError> {
         if bytes.len() > MODEL_CARD_BYTES_MAX {
             return Err(CardError::TooLarge);
@@ -1107,6 +1447,7 @@ impl ModelCard {
         if version != MODEL_CARD_VERSION
             && version != MODEL_CARD_VERSION_V2
             && version != MODEL_CARD_VERSION_V3
+            && version != MODEL_CARD_VERSION_V4
         {
             return Err(CardError::Version);
         }
@@ -1125,7 +1466,7 @@ impl ModelCard {
                 return Err(CardError::Version);
             }
             Description::V2(ModelDescriptionV2::decode(held).map_err(CardError::Identity)?)
-        } else {
+        } else if version == MODEL_CARD_VERSION_V3 {
             // A version 3 card holds a version 3 description and nothing
             // else, by the same rule.
             if held
@@ -1135,6 +1476,16 @@ impl ModelCard {
                 return Err(CardError::Version);
             }
             Description::V3(ModelDescriptionV3::decode(held).map_err(CardError::Identity)?)
+        } else {
+            // A version 4 card holds a version 4 description and nothing
+            // else, by the same rule.
+            if held
+                .first()
+                .is_some_and(|first| *first != MODEL_IDENTITY_VERSION_V4)
+            {
+                return Err(CardError::Version);
+            }
+            Description::V4(ModelDescriptionV4::decode(held).map_err(CardError::Identity)?)
         };
         let length = usize::from(input.u16().map_err(torn)?);
         if length > MODEL_NAME_BYTES_MAX {
@@ -1176,13 +1527,26 @@ impl ModelCard {
                     .ok_or(CardError::Limit)?,
             );
         }
-        let pins = if version == MODEL_CARD_VERSION_V3 {
+        let pins = if version == MODEL_CARD_VERSION_V3 || version == MODEL_CARD_VERSION_V4 {
             Some(read_pins(&mut input, &description)?)
         } else {
             None
         };
+        let v4 = match (&pins, version == MODEL_CARD_VERSION_V4) {
+            (Some(pins), true) => Some(read_v4_parts(&mut input, &description, pins)?),
+            _ => None,
+        };
         input.finish().map_err(|_| CardError::Trailing)?;
-        let card = ModelCard::build(description, name, state, thresholds, measured, limits, pins)?;
+        let card = ModelCard::build(
+            description,
+            name,
+            state,
+            thresholds,
+            measured,
+            limits,
+            pins,
+            v4,
+        )?;
         if card.encode() != bytes {
             return Err(CardError::NotCanonical);
         }
@@ -1195,7 +1559,7 @@ fn thresholds(input: &mut In<'_>, description: &Description) -> Result<Vec<Thres
     let sets = description.question_sets();
     let most = match description {
         Description::V1(_) | Description::V2(_) => THRESHOLDS_MAX_V2,
-        Description::V3(_) => THRESHOLDS_MAX,
+        Description::V3(_) | Description::V4(_) => THRESHOLDS_MAX,
     };
     let held = count(input, most, CardError::Thresholds)?;
     let mut thresholds = Vec::with_capacity(held);
@@ -1226,13 +1590,19 @@ fn thresholds(input: &mut In<'_>, description: &Description) -> Result<Vec<Thres
 }
 
 /// The files a description names, in the order the loader reads their
-/// shards: its weights files, then its head's file where it names one.
+/// shards: its weights files, then its head's file where it names one, then
+/// a version 4 description's X-Ray head's file where it names one.
 fn description_files(description: &Description) -> usize {
+    let xray = match description {
+        Description::V4(description) => usize::from(description.fields().xray_weights.is_some()),
+        Description::V1(_) | Description::V2(_) | Description::V3(_) => 0,
+    };
     description.v2_fields().map_or(0, |fields| {
         fields
             .backbone_weights
             .len()
             .saturating_add(usize::from(fields.head.is_some()))
+            .saturating_add(xray)
     })
 }
 
@@ -1243,7 +1613,7 @@ fn checkpoint_pins(
     mut pins: CheckpointPins,
 ) -> Result<CheckpointPins, CardError> {
     let shards = pins.shards.len();
-    if shards == 0 || shards > CARD_SHARDS_MAX || shards != description_files(description) {
+    if shards == 0 || shards > shards_max(description) || shards != description_files(description) {
         return Err(CardError::Shards);
     }
     let mut seen = pins.shards.clone();
@@ -1282,7 +1652,7 @@ fn checkpoint_pins(
 /// A version 3 card's pins, each count judged before it sizes anything and
 /// each probe head's set read by its place in `description`.
 fn read_pins(input: &mut In<'_>, description: &Description) -> Result<CheckpointPins, CardError> {
-    let held = count(input, CARD_SHARDS_MAX, CardError::Shards)?;
+    let held = count(input, shards_max(description), CardError::Shards)?;
     let mut shards = Vec::with_capacity(held);
     for _ in 0..held {
         shards.push(input.digest().map_err(torn)?);
@@ -1319,6 +1689,121 @@ fn read_pins(input: &mut In<'_>, description: &Description) -> Result<Checkpoint
     })
 }
 
+/// `parts` held to their rules against `description` and `pins`, the
+/// points put in their canonical order.
+fn v4_parts(
+    description: &Description,
+    pins: &CheckpointPins,
+    mut parts: CardV4Parts,
+) -> Result<CardV4Parts, CardError> {
+    let film = match description {
+        Description::V4(description) => description.fields().xray == XRayHeadKind::FiLMHybridStage3,
+        Description::V1(_) | Description::V2(_) | Description::V3(_) => false,
+    };
+    if film != parts.xray_probe.is_some() {
+        return Err(CardError::XRayProbe);
+    }
+    if let Some(probe) = &parts.xray_probe {
+        let tokens = pins.probe.tokens.len();
+        let inside = probe
+            .positions
+            .iter()
+            .all(|position| usize::try_from(*position).is_ok_and(|at| at < tokens));
+        let ascending = probe.positions.windows(2).all(|pair| match pair {
+            [one, next] => one < next,
+            _ => true,
+        });
+        if probe.positions.is_empty() || probe.positions.len() > tokens || !inside || !ascending {
+            return Err(CardError::XRayPositions);
+        }
+        if Some(probe.bits.len()) != probe.positions.len().checked_mul(XRAY_PROBE_QUESTIONS) {
+            return Err(CardError::XRayScores);
+        }
+    }
+    if parts.points.len() > POINTS_MAX {
+        return Err(CardError::Points);
+    }
+    let sets = description.question_sets();
+    for point in &parts.points {
+        if !sets.contains(&point.set) {
+            return Err(CardError::PointSet);
+        }
+        if usize::from(point.question) >= QUESTIONS_MAX {
+            return Err(CardError::PointQuestion);
+        }
+        // A calibration is only made by its rule; this holds one read from
+        // bytes to it too.
+        Calibration::new(point.calibration.temperature, point.calibration.bias)?;
+        if !point.cuts.ordered() {
+            return Err(CardError::Cuts);
+        }
+    }
+    // The description's sets ascend by digest, so this is the order of a
+    // set's place in it.
+    parts
+        .points
+        .sort_unstable_by_key(|point| (point.set, point.question));
+    let distinct = parts.points.len();
+    parts
+        .points
+        .dedup_by_key(|point| (point.set, point.question));
+    if parts.points.len() != distinct {
+        return Err(CardError::DuplicatePoint);
+    }
+    Ok(parts)
+}
+
+/// A version 4 card's parts past version 3's, each count judged before it
+/// sizes anything and each point's set read by its place in `description`.
+fn read_v4_parts(
+    input: &mut In<'_>,
+    description: &Description,
+    pins: &CheckpointPins,
+) -> Result<CardV4Parts, CardError> {
+    let xray_probe = if flag(input)? {
+        let held = count(input, pins.probe.tokens.len(), CardError::XRayPositions)?;
+        let mut positions = Vec::with_capacity(held);
+        for _ in 0..held {
+            positions.push(input.u32().map_err(torn)?);
+        }
+        let scores = held.saturating_mul(XRAY_PROBE_QUESTIONS);
+        if scores.saturating_mul(size_of::<u32>()) > input.remaining() {
+            return Err(CardError::Torn);
+        }
+        let mut bits = Vec::with_capacity(scores);
+        for _ in 0..scores {
+            bits.push(input.u32().map_err(torn)?);
+        }
+        Some(XRayProbe { positions, bits })
+    } else {
+        None
+    };
+    let sets = description.question_sets();
+    let held = count(input, POINTS_MAX, CardError::Points)?;
+    let mut points = Vec::with_capacity(held);
+    for _ in 0..held {
+        let place = usize::from(input.u16().map_err(torn)?);
+        let set = *sets.get(place).ok_or(CardError::PointSet)?;
+        let question = input.u16().map_err(torn)?;
+        let temperature = f32::from_bits(input.u32().map_err(torn)?);
+        let bias = f32::from_bits(input.u32().map_err(torn)?);
+        let calibration = Calibration::new(temperature, bias)?;
+        let cuts = OperatingCuts {
+            balanced: input.u32().map_err(torn)?,
+            watch: input.u32().map_err(torn)?,
+            near: input.u32().map_err(torn)?,
+            deep_escalate: input.u32().map_err(torn)?,
+        };
+        points.push(QuestionPoint {
+            set,
+            question,
+            calibration,
+            cuts,
+        });
+    }
+    Ok(CardV4Parts { xray_probe, points })
+}
+
 // ---------------------------------------------------------------------------
 // An encoder's operating points.
 // ---------------------------------------------------------------------------
@@ -1347,7 +1832,8 @@ pub struct EncoderSets<'a> {
 pub enum CardBindError {
     /// The card's content digest is not the pinned one.
     CardDigest,
-    /// A version 1 card, whose description names no encoder.
+    /// A version 1 card, whose description names no encoder, or a version
+    /// 4 card, which its own points bind.
     Version,
     /// A format other than [`ModelFormat::EncoderMultiHead`].
     Format,
@@ -1478,8 +1964,13 @@ impl ModelCard {
         }
         // A version 3 card is read as the version 2 card its description's
         // version 2 fields make: the same thresholds and the same refusals.
-        // Nothing here reads its pins.
-        let Some(fields) = self.description.v2_fields() else {
+        // Nothing here reads its pins. A version 4 card is bound by its own
+        // points (`crate::encoder_joint`), never by these.
+        let Some(fields) = self
+            .description
+            .v2_fields()
+            .filter(|_| !matches!(self.description, Description::V4(_)))
+        else {
             return Err(CardBindError::Version);
         };
         if fields.format != ModelFormat::EncoderMultiHead {

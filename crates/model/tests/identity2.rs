@@ -639,9 +639,17 @@ fn the_two_versions_never_share_a_digest_or_bytes() {
     assert_eq!(Description::decode(&old.encode()).unwrap(), old);
     assert_eq!(Description::decode(&new.encode()).unwrap(), new);
     assert_ne!(Description::decode(&new.encode()).unwrap(), old);
-    // Version 3 is known: a version 2 description under its
-    // byte is torn short of version 3's fields (tests/card3.rs).
-    for version in [0, 4, u8::MAX] {
+    // Versions 3 and 4 are known: a version 2 description under either
+    // byte is torn short of its fields (tests/card3.rs).
+    for version in [3, 4] {
+        let mut bytes = new.encode();
+        bytes[0] = version;
+        assert_eq!(
+            Description::decode(&bytes).unwrap_err(),
+            IdentityError::Torn
+        );
+    }
+    for version in [0, 5, u8::MAX] {
         let mut bytes = new.encode();
         bytes[0] = version;
         assert_eq!(

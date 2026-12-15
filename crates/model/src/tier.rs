@@ -1,4 +1,5 @@
-//! Model formats and parameter-class tiers for model descriptions and cards.
+//! Model formats, parameter-class tiers and architecture tags for model
+//! descriptions and cards.
 
 /// Legacy decoder size class (version 1/2 descriptions).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -200,5 +201,155 @@ impl ModelTier {
     #[must_use]
     pub const fn is_encoder(self) -> bool {
         matches!(self, ModelTier::Encoder(_))
+    }
+}
+
+/// A version 4 description's backbone architecture: how the backbone's
+/// layers compute, which its configuration file then sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum BackboneArch {
+    /// `UltraBERT`: `RMSNorm`, `SwiGLU`, per-layer sliding or full attention.
+    UltraBert = 1,
+    /// `ModernBERT`: weight-only `LayerNorm`, `GeGLU`, alternating attention.
+    ModernBert = 2,
+    /// `RedeyeBaseV1`: affine `LayerNorm`, per-head QK-Norm, `GeGLU`, and
+    /// the global/local rotary schedule.
+    RedeyeBaseV1 = 3,
+}
+
+impl BackboneArch {
+    /// Every architecture, in the order of its byte.
+    pub const ALL: [BackboneArch; 3] = [
+        BackboneArch::UltraBert,
+        BackboneArch::ModernBert,
+        BackboneArch::RedeyeBaseV1,
+    ];
+
+    /// The byte a description carries.
+    #[must_use]
+    pub const fn byte(self) -> u8 {
+        self as u8
+    }
+
+    /// The architecture a byte names, if any.
+    #[must_use]
+    pub fn from_byte(byte: u8) -> Option<BackboneArch> {
+        BackboneArch::ALL
+            .into_iter()
+            .find(|arch| arch.byte() == byte)
+    }
+
+    /// A short stable name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            BackboneArch::UltraBert => "ultrabert",
+            BackboneArch::ModernBert => "modernbert",
+            BackboneArch::RedeyeBaseV1 => "redeye-base-v1",
+        }
+    }
+}
+
+/// A version 4 description's head architecture: what its head file holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum HeadArch {
+    /// One pooled linear head for each question set, as version 3's
+    /// encoders have.
+    MultiHeadV1 = 1,
+    /// The joint field head: the eleven fixed questions of `V1` and `A2`
+    /// from one pass over every token's state.
+    JointFixedV1 = 2,
+    /// The joint field head and, in the same file, the dynamic option head
+    /// that scores schema questions from the joint head's memory without
+    /// touching the fixed eleven.
+    JointSchemaV1 = 3,
+}
+
+impl HeadArch {
+    /// Every head architecture, in the order of its byte.
+    pub const ALL: [HeadArch; 3] = [
+        HeadArch::MultiHeadV1,
+        HeadArch::JointFixedV1,
+        HeadArch::JointSchemaV1,
+    ];
+
+    /// The byte a description carries.
+    #[must_use]
+    pub const fn byte(self) -> u8 {
+        self as u8
+    }
+
+    /// The head architecture a byte names, if any.
+    #[must_use]
+    pub fn from_byte(byte: u8) -> Option<HeadArch> {
+        HeadArch::ALL.into_iter().find(|arch| arch.byte() == byte)
+    }
+
+    /// A short stable name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            HeadArch::MultiHeadV1 => "multi-head-v1",
+            HeadArch::JointFixedV1 => "joint-fixed-v1",
+            HeadArch::JointSchemaV1 => "joint-schema-v1",
+        }
+    }
+
+    /// Whether the head is the joint field head, whose field vectors a
+    /// `FiLM` X-Ray head reads.
+    #[must_use]
+    pub const fn is_joint(self) -> bool {
+        match self {
+            HeadArch::MultiHeadV1 => false,
+            HeadArch::JointFixedV1 | HeadArch::JointSchemaV1 => true,
+        }
+    }
+}
+
+/// A version 4 description's per-token X-Ray head, if it has one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum XRayHeadKind {
+    /// No X-Ray head.
+    None = 0,
+    /// The span head of version 2.1, over the encoder's states alone.
+    SpanV21 = 1,
+    /// The `FiLM` hybrid stage-3 head, over the encoder's states and the
+    /// joint field head's memory and `V1` field vectors.
+    FiLMHybridStage3 = 2,
+}
+
+impl XRayHeadKind {
+    /// Every kind, in the order of its byte.
+    pub const ALL: [XRayHeadKind; 3] = [
+        XRayHeadKind::None,
+        XRayHeadKind::SpanV21,
+        XRayHeadKind::FiLMHybridStage3,
+    ];
+
+    /// The byte a description carries.
+    #[must_use]
+    pub const fn byte(self) -> u8 {
+        self as u8
+    }
+
+    /// The kind a byte names, if any.
+    #[must_use]
+    pub fn from_byte(byte: u8) -> Option<XRayHeadKind> {
+        XRayHeadKind::ALL
+            .into_iter()
+            .find(|kind| kind.byte() == byte)
+    }
+
+    /// A short stable name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            XRayHeadKind::None => "none",
+            XRayHeadKind::SpanV21 => "span-v2.1",
+            XRayHeadKind::FiLMHybridStage3 => "film-hybrid-stage3",
+        }
     }
 }

@@ -149,6 +149,35 @@
 //! over the version byte, 3, then version 2's weight-bearing fields as
 //! version 2 writes them: the pre-pass, the profile and the framing move the
 //! identity and not the weights.
+//!
+//! # Version 4
+//!
+//! [`ModelDescriptionV4`] describes an encoder by version 3's fields and
+//! then by how its parts compute: the backbone's architecture, the head's,
+//! and its per-token X-Ray head with that head's weights. Versions 1 to 3
+//! are unchanged, byte for byte.
+//!
+//! One version byte, [`MODEL_IDENTITY_VERSION_V4`], then version 3's fields
+//! exactly as version 3 writes them after its own version byte, then these,
+//! every one behind a two-byte little-endian length:
+//!
+//! | Field | Bytes | What it is |
+//! |---|---|---|
+//! | backbone | 1 | [`BackboneArch::byte`]: 1 `UltraBERT`, 2 `ModernBERT`, 3 `RedeyeBaseV1` |
+//! | head | 1 | [`HeadArch::byte`]: 1 one linear head a set, 2 the joint field head, 3 the joint field head and the dynamic option head |
+//! | X-Ray | 1 | [`XRayHeadKind::byte`]: 0 none, 1 the span head, 2 the `FiLM` hybrid head |
+//! | X-Ray weights | 32 or 0 | the X-Ray head's file's content digest: present exactly when there is an X-Ray head |
+//!
+//! Version 3's rules hold, and the format is [`ModelFormat::EncoderMultiHead`]:
+//! every head of version 4 is in the one head file. The `FiLM` X-Ray head
+//! reads the joint field head's field vectors, so it needs a joint head.
+//! An unknown tag is refused by name.
+//!
+//! The identity is `tagged(DigestTag::ModelIdentity, bytes)`, as the other
+//! versions'. The weights digest ([`ModelDescriptionV4::weights`]) is taken
+//! over the version byte, 4, then version 2's weight-bearing fields as
+//! version 2 writes them, then the X-Ray weights field: the tags move the
+//! identity and not the weights, and the X-Ray head's file moves both.
 
 use alloc::vec::Vec;
 
@@ -157,7 +186,7 @@ use redeye_core::hash::DigestBytes;
 use redeye_core::wire::{DigestTag, In, ModelIdentity, Out, WireError, tagged};
 
 use crate::layout::LAYOUT_VERSION;
-use crate::tier::{ModelFormat, ModelTier, Tier};
+use crate::tier::{BackboneArch, HeadArch, ModelFormat, ModelTier, Tier, XRayHeadKind};
 
 /// The canonical description's version: its first byte, and the first byte
 /// of what the weights digest is taken over.
@@ -170,6 +199,10 @@ pub const MODEL_IDENTITY_VERSION_V2: u8 = 2;
 /// The version 3 description's version: its first byte, and the first byte
 /// of what its weights digest is taken over (the module's "Version 3").
 pub const MODEL_IDENTITY_VERSION_V3: u8 = 3;
+
+/// The version 4 description's version: its first byte, and the first byte
+/// of what its weights digest is taken over (the module's "Version 4").
+pub const MODEL_IDENTITY_VERSION_V4: u8 = 4;
 
 /// The files a model reads from its backbone, each by its content digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -261,6 +294,14 @@ pub enum IdentityError {
     /// Version 3: a decoder's format. A decoder reads its prompt by a
     /// layout, not in windows, so it has no window profile or framing.
     Decoder,
+    /// Version 4: a backbone, head or X-Ray tag outside its list
+    /// ([`BackboneArch::ALL`], [`HeadArch::ALL`], [`XRayHeadKind::ALL`]).
+    Architecture,
+    /// Version 4: a format other than [`ModelFormat::EncoderMultiHead`].
+    HeadFormat,
+    /// Version 4: X-Ray weights without an X-Ray head or an X-Ray head
+    /// without its weights, or the `FiLM` X-Ray head without a joint head.
+    XRay,
 }
 
 impl IdentityError {
@@ -287,6 +328,9 @@ impl IdentityError {
             IdentityError::Profile => "redeye-model-identity-profile",
             IdentityError::Framing => "redeye-model-identity-framing",
             IdentityError::Decoder => "redeye-model-identity-decoder",
+            IdentityError::Architecture => "redeye-model-identity-architecture",
+            IdentityError::HeadFormat => "redeye-model-identity-head-format",
+            IdentityError::XRay => "redeye-model-identity-xray",
         }
     }
 }
@@ -894,15 +938,9 @@ impl ModelDescriptionV3 {
     /// "Version 3").
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let fields = &self.0;
         let mut out = Out::new();
         out.u8(MODEL_IDENTITY_VERSION_V3);
-        write_v2_fields(&mut out, &fields.v2);
-        out.bytes(&[fields.prepass.byte()])
-            .bytes(&fields.profile.window.to_le_bytes())
-            .bytes(&fields.profile.overlap.to_le_bytes())
-            .bytes(&fields.profile.task_max.to_le_bytes())
-            .bytes(&[fields.framing.byte()]);
+        write_v3_fields(&mut out, &self.0);
         out.into_vec()
     }
 
@@ -922,23 +960,9 @@ impl ModelDescriptionV3 {
         if input.u8().map_err(|_| IdentityError::Torn)? != MODEL_IDENTITY_VERSION_V3 {
             return Err(IdentityError::Version);
         }
-        let v2 = read_v2_fields(&mut input)?;
-        let [prepass] = field::<1>(&mut input)?;
-        let prepass = Prepass::from_byte(prepass).ok_or(IdentityError::Prepass)?;
-        let profile = TrainedProfile {
-            window: u32::from_le_bytes(field(&mut input)?),
-            overlap: u32::from_le_bytes(field(&mut input)?),
-            task_max: u32::from_le_bytes(field(&mut input)?),
-        };
-        let [framing] = field::<1>(&mut input)?;
-        let framing = Framing::from_byte(framing).ok_or(IdentityError::Framing)?;
+        let fields = read_v3_fields(&mut input)?;
         input.finish().map_err(|_| IdentityError::Trailing)?;
-        let description = ModelDescriptionV3::new(ModelFieldsV3 {
-            v2,
-            prepass,
-            profile,
-            framing,
-        })?;
+        let description = ModelDescriptionV3::new(fields)?;
         if description.encode() != bytes {
             return Err(IdentityError::NotCanonical);
         }
@@ -968,7 +992,182 @@ impl ModelDescriptionV3 {
     }
 }
 
-/// A model's description of either version, as a card holds it.
+/// Version 3's fields after its version byte: version 2's, then the
+/// pre-pass, the window, the overlap, the longest task and the framing.
+fn write_v3_fields(out: &mut Out, fields: &ModelFieldsV3) {
+    write_v2_fields(out, &fields.v2);
+    out.bytes(&[fields.prepass.byte()])
+        .bytes(&fields.profile.window.to_le_bytes())
+        .bytes(&fields.profile.overlap.to_le_bytes())
+        .bytes(&fields.profile.task_max.to_le_bytes())
+        .bytes(&[fields.framing.byte()]);
+}
+
+/// Version 3's fields after its version byte, each byte's value named.
+fn read_v3_fields(input: &mut In<'_>) -> Result<ModelFieldsV3, IdentityError> {
+    let v2 = read_v2_fields(input)?;
+    let [prepass] = field::<1>(input)?;
+    let prepass = Prepass::from_byte(prepass).ok_or(IdentityError::Prepass)?;
+    let profile = TrainedProfile {
+        window: u32::from_le_bytes(field(input)?),
+        overlap: u32::from_le_bytes(field(input)?),
+        task_max: u32::from_le_bytes(field(input)?),
+    };
+    let [framing] = field::<1>(input)?;
+    let framing = Framing::from_byte(framing).ok_or(IdentityError::Framing)?;
+    Ok(ModelFieldsV3 {
+        v2,
+        prepass,
+        profile,
+        framing,
+    })
+}
+
+/// A version 4 description's fields, as its writer gives them: version
+/// 3's, then how its parts compute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelFieldsV4 {
+    /// Version 3's fields, held to version 3's rules; the format is
+    /// [`ModelFormat::EncoderMultiHead`].
+    pub v3: ModelFieldsV3,
+    /// The backbone's architecture.
+    pub backbone: BackboneArch,
+    /// The head's architecture.
+    pub head: HeadArch,
+    /// The per-token X-Ray head, if any.
+    pub xray: XRayHeadKind,
+    /// The X-Ray head's file, by its content digest: present exactly when
+    /// `xray` is not [`XRayHeadKind::None`].
+    pub xray_weights: Option<DigestBytes>,
+}
+
+/// A validated version 4 description of one model: every field that makes
+/// it that model, in its one canonical form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelDescriptionV4(ModelFieldsV4);
+
+impl ModelDescriptionV4 {
+    /// `fields` as a version 4 description. Version 3's fields are put in
+    /// version 3's canonical form.
+    ///
+    /// # Errors
+    ///
+    /// Every rule by name: each of [`ModelDescriptionV3::new`]'s refusals,
+    /// then [`IdentityError::HeadFormat`] for a format other than
+    /// [`ModelFormat::EncoderMultiHead`], and [`IdentityError::XRay`] for
+    /// X-Ray weights given exactly when there is no X-Ray head, or the
+    /// `FiLM` X-Ray head beside a head that is not a joint head.
+    pub fn new(fields: ModelFieldsV4) -> Result<ModelDescriptionV4, IdentityError> {
+        let ModelFieldsV4 {
+            v3,
+            backbone,
+            head,
+            xray,
+            xray_weights,
+        } = fields;
+        let ModelDescriptionV3(v3) = ModelDescriptionV3::new(v3)?;
+        if v3.v2.format != ModelFormat::EncoderMultiHead {
+            return Err(IdentityError::HeadFormat);
+        }
+        if (xray == XRayHeadKind::None) != xray_weights.is_none() {
+            return Err(IdentityError::XRay);
+        }
+        if xray == XRayHeadKind::FiLMHybridStage3 && !head.is_joint() {
+            return Err(IdentityError::XRay);
+        }
+        Ok(ModelDescriptionV4(ModelFieldsV4 {
+            v3,
+            backbone,
+            head,
+            xray,
+            xray_weights,
+        }))
+    }
+
+    /// The fields, version 3's in their canonical form.
+    #[must_use]
+    pub const fn fields(&self) -> &ModelFieldsV4 {
+        &self.0
+    }
+
+    /// The canonical bytes: the version, version 3's fields as version 3
+    /// writes them, then the backbone, the head, the X-Ray head and its
+    /// weights, each behind its length (the module's "Version 4").
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let fields = &self.0;
+        let mut out = Out::new();
+        out.u8(MODEL_IDENTITY_VERSION_V4);
+        write_v3_fields(&mut out, &fields.v3);
+        out.bytes(&[fields.backbone.byte()])
+            .bytes(&[fields.head.byte()])
+            .bytes(&[fields.xray.byte()]);
+        write_optional(&mut out, fields.xray_weights.as_ref());
+        out.into_vec()
+    }
+
+    /// Read a version 4 description from its canonical bytes.
+    ///
+    /// # Errors
+    ///
+    /// Every rule by name: a version other than
+    /// [`MODEL_IDENTITY_VERSION_V4`], each of version 3's refusals of its
+    /// fields' bytes, a field of the wrong length,
+    /// [`IdentityError::Architecture`] for an unknown tag, bytes that end
+    /// inside a field or run past the last, each of
+    /// [`ModelDescriptionV4::new`]'s refusals, and
+    /// [`IdentityError::NotCanonical`] for bytes that are not what
+    /// [`ModelDescriptionV4::encode`] writes for what they say.
+    pub fn decode(bytes: &[u8]) -> Result<ModelDescriptionV4, IdentityError> {
+        let mut input = In::new(bytes);
+        if input.u8().map_err(|_| IdentityError::Torn)? != MODEL_IDENTITY_VERSION_V4 {
+            return Err(IdentityError::Version);
+        }
+        let v3 = read_v3_fields(&mut input)?;
+        let [backbone] = field::<1>(&mut input)?;
+        let backbone = BackboneArch::from_byte(backbone).ok_or(IdentityError::Architecture)?;
+        let [head] = field::<1>(&mut input)?;
+        let head = HeadArch::from_byte(head).ok_or(IdentityError::Architecture)?;
+        let [xray] = field::<1>(&mut input)?;
+        let xray = XRayHeadKind::from_byte(xray).ok_or(IdentityError::Architecture)?;
+        let xray_weights = optional_field(&mut input)?;
+        input.finish().map_err(|_| IdentityError::Trailing)?;
+        let description = ModelDescriptionV4::new(ModelFieldsV4 {
+            v3,
+            backbone,
+            head,
+            xray,
+            xray_weights,
+        })?;
+        if description.encode() != bytes {
+            return Err(IdentityError::NotCanonical);
+        }
+        Ok(description)
+    }
+
+    /// The model's identity: the digest of [`ModelDescriptionV4::encode`]
+    /// under [`DigestTag::ModelIdentity`] (0x63), as the other versions'
+    /// are. Its first byte keeps it apart from theirs.
+    #[must_use]
+    pub fn identity(&self) -> ModelIdentity {
+        ModelIdentity::of_canonical_description(&self.encode())
+    }
+
+    /// The model's weights digest: under [`DigestTag::ModelWeights`]
+    /// (0x64), the version, then version 2's weight-bearing fields as
+    /// version 2 writes them, then the X-Ray weights field. The tags bear
+    /// no weights: they move the identity and not the weights.
+    #[must_use]
+    pub fn weights(&self) -> DigestBytes {
+        let mut out = Out::new();
+        out.u8(MODEL_IDENTITY_VERSION_V4);
+        write_v2_weights(&mut out, &self.0.v3.v2);
+        write_optional(&mut out, self.0.xray_weights.as_ref());
+        tagged(DigestTag::ModelWeights, out.as_slice())
+    }
+}
+
+/// A model's description of any version, as a card holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Description {
     /// Version 1: a decoder with adapters, one file for each part.
@@ -979,6 +1178,9 @@ pub enum Description {
     /// Version 3: an encoder, version 2's fields, then the pre-pass, the
     /// window profile and the framing it was trained with.
     V3(ModelDescriptionV3),
+    /// Version 4: version 3's fields, then the backbone's, the head's and
+    /// the X-Ray head's architectures and the X-Ray head's weights.
+    V4(ModelDescriptionV4),
 }
 
 impl Description {
@@ -998,6 +1200,9 @@ impl Description {
             Some(&MODEL_IDENTITY_VERSION_V3) => {
                 ModelDescriptionV3::decode(bytes).map(Description::V3)
             }
+            Some(&MODEL_IDENTITY_VERSION_V4) => {
+                ModelDescriptionV4::decode(bytes).map(Description::V4)
+            }
             Some(_) => Err(IdentityError::Version),
         }
     }
@@ -1009,6 +1214,7 @@ impl Description {
             Description::V1(_) => MODEL_IDENTITY_VERSION,
             Description::V2(_) => MODEL_IDENTITY_VERSION_V2,
             Description::V3(_) => MODEL_IDENTITY_VERSION_V3,
+            Description::V4(_) => MODEL_IDENTITY_VERSION_V4,
         }
     }
 
@@ -1019,6 +1225,7 @@ impl Description {
             Description::V1(description) => description.encode(),
             Description::V2(description) => description.encode(),
             Description::V3(description) => description.encode(),
+            Description::V4(description) => description.encode(),
         }
     }
 
@@ -1029,6 +1236,7 @@ impl Description {
             Description::V1(description) => description.identity(),
             Description::V2(description) => description.identity(),
             Description::V3(description) => description.identity(),
+            Description::V4(description) => description.identity(),
         }
     }
 
@@ -1039,6 +1247,7 @@ impl Description {
             Description::V1(description) => description.weights(),
             Description::V2(description) => description.weights(),
             Description::V3(description) => description.weights(),
+            Description::V4(description) => description.weights(),
         }
     }
 
@@ -1049,17 +1258,30 @@ impl Description {
             Description::V1(description) => &description.fields().question_sets,
             Description::V2(description) => &description.fields().question_sets,
             Description::V3(description) => &description.fields().v2.question_sets,
+            Description::V4(description) => &description.fields().v3.v2.question_sets,
         }
     }
 
     /// Version 2's fields, of a version 2 description or of the version 3
-    /// description that holds them; none for version 1.
+    /// or 4 description that holds them; none for version 1.
     #[must_use]
     pub const fn v2_fields(&self) -> Option<&ModelFieldsV2> {
         match self {
             Description::V1(_) => None,
             Description::V2(description) => Some(description.fields()),
             Description::V3(description) => Some(&description.fields().v2),
+            Description::V4(description) => Some(&description.fields().v3.v2),
+        }
+    }
+
+    /// Version 3's fields, of a version 3 description or of the version 4
+    /// description that holds them; none for versions 1 and 2.
+    #[must_use]
+    pub const fn v3_fields(&self) -> Option<&ModelFieldsV3> {
+        match self {
+            Description::V1(_) | Description::V2(_) => None,
+            Description::V3(description) => Some(description.fields()),
+            Description::V4(description) => Some(&description.fields().v3),
         }
     }
 }
@@ -1079,6 +1301,12 @@ impl From<ModelDescriptionV2> for Description {
 impl From<ModelDescriptionV3> for Description {
     fn from(description: ModelDescriptionV3) -> Description {
         Description::V3(description)
+    }
+}
+
+impl From<ModelDescriptionV4> for Description {
+    fn from(description: ModelDescriptionV4) -> Description {
+        Description::V4(description)
     }
 }
 
@@ -1103,5 +1331,13 @@ impl PartialEq<ModelDescriptionV2> for Description {
 impl PartialEq<ModelDescriptionV3> for Description {
     fn eq(&self, other: &ModelDescriptionV3) -> bool {
         matches!(self, Description::V3(description) if description == other)
+    }
+}
+
+/// A description of any version is a version 4 description exactly when it
+/// holds that one.
+impl PartialEq<ModelDescriptionV4> for Description {
+    fn eq(&self, other: &ModelDescriptionV4) -> bool {
+        matches!(self, Description::V4(description) if description == other)
     }
 }
