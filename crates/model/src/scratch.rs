@@ -112,6 +112,13 @@ pub struct Metered<'m, T> {
     meter: &'m ScratchMeter,
 }
 
+impl<T> Metered<'_, T> {
+    /// The values as the caller's own, no longer counted.
+    pub(crate) fn into_vec(mut self) -> Vec<T> {
+        core::mem::take(&mut self.values)
+    }
+}
+
 impl<T> Deref for Metered<'_, T> {
     type Target = [T];
 

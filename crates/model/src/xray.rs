@@ -22,6 +22,32 @@
 //! cautious join), and [`logit_to_ppm`] turns a peak into parts per million
 //! with the reference's binary64 steps.
 //!
+//! # The `FiLM` hybrid head
+//!
+//! [`FiLMHybridStage3XRayHead`] is the version 4 X-Ray head. It reads the
+//! encoder's final states `H` (`[seq_len, hidden]`) and, strictly
+//! downstream of the joint field head ([`crate::joint_head`]), that head's
+//! memory `M` (`[seq_len, D]`) and `V1`'s three normalized fields `F`
+//! (`[3, D]`), so it moves no fixed logit by a bit. Every step one fixed
+//! sequence of binary32 operations:
+//!
+//! 1. `base[t] = h_fc2(gelu(h_fc1(layer_norm(H[t], h_norm))))` (`[3]`);
+//! 2. `tb[t] = tok_bilin(layer_norm(M[t], m_norm))` (`[D]`);
+//! 3. `fn[q] = layer_norm(F[q], fld_norm)`;
+//! 4. for each question `q`: `doc_term[q] = doc_gate[q] * (dot(fn[q],
+//!    doc_w[q]) + doc_b[q])` and `scale[q] = 1 + 0.5 *
+//!    certified_tanh(dot(fn[q], scale_w[q]) + scale_b[q])`;
+//! 5. for each token `t` and question `q`: `bilin = dot(tb[t], fn[q]) *
+//!    (1 / sqrt(D))` and `out[t][q] = (scale[q] * base[t][q] + fld_gate[q] *
+//!    bilin) + doc_term[q]`.
+//!
+//! [`certified_tanh`] is `tanh` from [`prim::exp`] and binary32 arithmetic
+//! alone, never a host `libm`: `1` at and past 10, `-1` at and below -10,
+//! and otherwise `(1 - e) / (1 + e)` with `e = exp(-2x)` for `x >= 0` and
+//! `(e - 1) / (e + 1)` with `e = exp(2x)` below, so `exp` never overflows.
+//! The head streams its tokens a block at a time ([`ROW_BLOCK`] tokens a
+//! worker), so its scratch does not grow with the window past its output.
+//!
 //! `no_std` plus `alloc`, no `unsafe`, every allocation fallible, every refusal
 //! by name and no partial result.
 
@@ -33,13 +59,19 @@ use redeye_core::bounds::encoder::{ENCODER_HEAD_OUTPUTS_MAX, ENCODER_SEQ_MAX};
 use redeye_core::bounds::runtime::MAX_DIMENSION;
 
 use crate::encoder::{
-    AffineNorm, EncoderError, EncoderModel, HEAD_NORM_EPS, load_linear, load_vector,
+    AffineNorm, EncoderError, EncoderModel, HEAD_NORM_EPS, check_q8_pairs, load_linear, load_vector,
 };
 use crate::exec::{Executor, Inline, Lanes, Spread};
 use crate::head_primitives::{self, Fault};
+use crate::joint_head::{
+    HeadReader, JointPass, ROW_BLOCK, Scratch, V1_FIELDS, check_linear, check_norm, check_values,
+    gelu_all, norm_into, norm_rows, row, row_mut,
+};
+use crate::ops;
 use crate::prim::{self, Primitive};
 use crate::quant_i8::{LinearLayer, Q8Kernels, ScalarQ8};
 use crate::safetensors::{Dtype, SafetensorsError, ShardSet};
+use crate::scratch::ScratchMeter;
 
 type Result<T> = core::result::Result<T, EncoderError>;
 
@@ -656,4 +688,390 @@ pub fn stitch_window_logits(windows: &[WindowLogits<'_>], width: usize) -> Resul
         logits,
         width,
     })
+}
+
+/// The argument at and past which [`certified_tanh`] is exactly 1 (and at
+/// and below whose negation exactly -1).
+pub const TANH_SATURATION: f32 = 10.0;
+
+/// `tanh(x)` from [`prim::exp`] and binary32 arithmetic alone, each
+/// operation rounded to nearest with ties to even: `1` for `x >= 10`, `-1`
+/// for `x <= -10`, `(1 - e) / (1 + e)` with `e = exp(-2 * x)` for `x >= 0`
+/// (a zero of either sign is `+0`), and `(e - 1) / (e + 1)` with `e = exp(2 *
+/// x)` below. The exponent is never positive, so `exp` never overflows, and
+/// `2 * x` is exact. It is not correctly rounded; it is one fixed sequence,
+/// the same on every machine.
+///
+/// # Errors
+///
+/// `Nonfinite` for a NaN or infinite `x`; `Primitive` where `prim::exp`
+/// refuses.
+pub fn certified_tanh(x: f32) -> Result<f32> {
+    if !x.is_finite() {
+        return Err(EncoderError::Nonfinite);
+    }
+    if x >= TANH_SATURATION {
+        return Ok(1.0);
+    }
+    if x <= -TANH_SATURATION {
+        return Ok(-1.0);
+    }
+    if x >= 0.0 {
+        let e = prim::exp(-2.0 * x).map_err(EncoderError::Primitive)?;
+        Ok((1.0 - e) / (1.0 + e))
+    } else {
+        let e = prim::exp(2.0 * x).map_err(EncoderError::Primitive)?;
+        Ok((e - 1.0) / (e + 1.0))
+    }
+}
+
+/// The `FiLM` hybrid head's parameters, by the trainer's names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FiLMXRayParts {
+    /// The states' norm, `[hidden]`.
+    pub h_norm: AffineNorm,
+    /// `[bottleneck, hidden]` with a bias.
+    pub h_fc1: LinearLayer,
+    /// `[3, bottleneck]` with a bias.
+    pub h_fc2: LinearLayer,
+    /// The memory's norm, `[D]`.
+    pub m_norm: AffineNorm,
+    /// `[D, D]` with a bias.
+    pub tok_bilin: LinearLayer,
+    /// The fields' norm, `[D]`.
+    pub fld_norm: AffineNorm,
+    /// `[3]`.
+    pub fld_gate: Vec<f32>,
+    /// `[3, D]`, row-major.
+    pub doc_w: Vec<f32>,
+    /// `[3]`.
+    pub doc_b: Vec<f32>,
+    /// `[3]`.
+    pub doc_gate: Vec<f32>,
+    /// `[3, D]`, row-major.
+    pub scale_w: Vec<f32>,
+    /// `[3]`.
+    pub scale_b: Vec<f32>,
+}
+
+/// The version 4 X-Ray head (the module's "The `FiLM` hybrid head"),
+/// beside [`XRaySpanHead`], which version 3 kits keep.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FiLMHybridStage3XRayHead {
+    parts: FiLMXRayParts,
+    hidden: usize,
+    width: usize,
+    bottleneck: usize,
+}
+
+impl FiLMHybridStage3XRayHead {
+    /// A head of these parameters, every shape checked against `h_norm`'s
+    /// width (`hidden`), `h_fc1`'s rows (`bottleneck`) and `m_norm`'s
+    /// width (`D`); it answers `V1`'s three questions.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` for a parameter of the wrong size or a layer without its
+    /// bias, `Bound` past `MAX_DIMENSION`, `NonfiniteWeight` for a NaN or
+    /// infinite parameter or epsilon.
+    pub fn new(parts: FiLMXRayParts) -> Result<FiLMHybridStage3XRayHead> {
+        let hidden = parts.h_norm.weight.len();
+        let bottleneck = parts.h_fc1.rows();
+        let width = parts.m_norm.weight.len();
+        if [hidden, bottleneck, width]
+            .iter()
+            .any(|d| *d > MAX_DIMENSION)
+        {
+            return Err(EncoderError::Bound);
+        }
+        if hidden == 0 || bottleneck == 0 || width == 0 {
+            return Err(EncoderError::Shape);
+        }
+        let q = V1_FIELDS;
+        let qd = mul(q, width)?;
+        check_norm(&parts.h_norm, hidden)?;
+        check_linear(&parts.h_fc1, bottleneck, hidden)?;
+        check_linear(&parts.h_fc2, q, bottleneck)?;
+        check_norm(&parts.m_norm, width)?;
+        check_linear(&parts.tok_bilin, width, width)?;
+        check_norm(&parts.fld_norm, width)?;
+        for (values, len) in [
+            (&parts.fld_gate, q),
+            (&parts.doc_w, qd),
+            (&parts.doc_b, q),
+            (&parts.doc_gate, q),
+            (&parts.scale_w, qd),
+            (&parts.scale_b, q),
+        ] {
+            check_values(values, len)?;
+        }
+        Ok(FiLMHybridStage3XRayHead {
+            parts,
+            hidden,
+            width,
+            bottleneck,
+        })
+    }
+
+    /// The head of a checkpoint by the trainer's names (`h_norm`, `h_fc1`,
+    /// `h_fc2`, `m_norm`, `tok_bilin`, `fld_norm`, `fld_gate`, `doc_w`,
+    /// `doc_b`, `doc_gate`, `scale_w`, `scale_b`), each linear layer `I8`
+    /// with its `.weight.q8_scale` or binary32, every other tensor binary32,
+    /// every tensor read.
+    ///
+    /// # Errors
+    ///
+    /// `Safetensors` for a file the reader refuses, a tensor missing, of
+    /// another type or held beside the ones read (`Layout`); the pairing's
+    /// refusals; `Shape` for a tensor of the wrong shape; as
+    /// [`FiLMHybridStage3XRayHead::new`].
+    pub fn from_safetensors(bytes: &[u8]) -> Result<FiLMHybridStage3XRayHead> {
+        let set = ShardSet::single(bytes).map_err(EncoderError::Safetensors)?;
+        check_q8_pairs(&set)?;
+        let mut r = HeadReader::new(&set);
+        let hidden = r.norm_width("h_norm")?;
+        let width = r.norm_width("m_norm")?;
+        let q = V1_FIELDS;
+        let parts = FiLMXRayParts {
+            h_norm: r.norm("h_norm", hidden)?,
+            h_fc1: r.linear("h_fc1")?,
+            h_fc2: r.linear("h_fc2")?,
+            m_norm: r.norm("m_norm", width)?,
+            tok_bilin: r.linear("tok_bilin")?,
+            fld_norm: r.norm("fld_norm", width)?,
+            fld_gate: r.values("fld_gate", &[q])?,
+            doc_w: r.values("doc_w", &[q, width])?,
+            doc_b: r.values("doc_b", &[q])?,
+            doc_gate: r.values("doc_gate", &[q])?,
+            scale_w: r.values("scale_w", &[q, width])?,
+            scale_b: r.values("scale_b", &[q])?,
+        };
+        r.finish()?;
+        FiLMHybridStage3XRayHead::new(parts)
+    }
+
+    /// The width of a state it reads.
+    #[must_use]
+    pub const fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    /// The memory's width `D`.
+    #[must_use]
+    pub const fn width(&self) -> usize {
+        self.width
+    }
+
+    /// The width between its two state layers.
+    #[must_use]
+    pub const fn bottleneck(&self) -> usize {
+        self.bottleneck
+    }
+
+    /// The logits it gives a token: `V1`'s three.
+    #[must_use]
+    pub const fn n_questions(&self) -> usize {
+        V1_FIELDS
+    }
+
+    /// Its parameters.
+    #[must_use]
+    pub const fn parts(&self) -> &FiLMXRayParts {
+        &self.parts
+    }
+
+    /// Every token's logits, `[seq_len * 3]` row-major, from `seq_len`
+    /// rows of `hidden` states, the joint head's `memory` (`[seq_len, D]`)
+    /// and `V1`'s fields (`[3, D]`); Q8 sums through `k`.
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `k.enter()`, first; `EmptySequence`, `SequenceTooLong`
+    /// past `ENCODER_SEQ_MAX`, `Shape` for inputs of the wrong size,
+    /// `Nonfinite` for a NaN or infinite input, activation or logit;
+    /// `Primitive` from GELU or `exp`; `Resource`.
+    pub fn score_tokens_with_q8<K: Q8Kernels + ?Sized>(
+        &self,
+        hidden_states: &[f32],
+        seq_len: usize,
+        memory: &[f32],
+        v1_fields: &[f32],
+        k: &K,
+    ) -> Result<Vec<f32>> {
+        self.score_lanes(
+            hidden_states,
+            seq_len,
+            memory,
+            v1_fields,
+            k,
+            &Inline,
+            &ScratchMeter::unbounded(),
+        )
+    }
+
+    /// [`FiLMHybridStage3XRayHead::score_tokens_with_q8`] with the tokens
+    /// spread over `exec`'s workers: the same bits for every thread count.
+    ///
+    /// # Errors
+    ///
+    /// As [`FiLMHybridStage3XRayHead::score_tokens_with_q8`]; `Resource`
+    /// when a worker cannot run.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the states, the joint head's memory and fields, the backend and the executor"
+    )]
+    pub fn score_tokens_with_exec<K: Q8Kernels + Sync + ?Sized, E: Executor + ?Sized>(
+        &self,
+        hidden_states: &[f32],
+        seq_len: usize,
+        memory: &[f32],
+        v1_fields: &[f32],
+        k: &K,
+        exec: &E,
+    ) -> Result<Vec<f32>> {
+        self.score_lanes(
+            hidden_states,
+            seq_len,
+            memory,
+            v1_fields,
+            k,
+            &Spread(exec),
+            &ScratchMeter::unbounded(),
+        )
+    }
+
+    /// Every token's logits over a fixed pass of the joint head (its memory
+    /// and `V1`'s fields), each buffer taken from `meter`: the pass's memory
+    /// is counted there too, so `meter`'s peak is the two heads' scratch
+    /// together.
+    ///
+    /// # Errors
+    ///
+    /// As [`FiLMHybridStage3XRayHead::score_tokens_with_exec`];
+    /// `ScratchBudget` past `meter`'s budget.
+    pub fn score_pass_metered<K: Q8Kernels + Sync + ?Sized, E: Executor + ?Sized>(
+        &self,
+        hidden_states: &[f32],
+        pass: &JointPass<'_>,
+        k: &K,
+        exec: &E,
+        meter: &ScratchMeter,
+    ) -> Result<Vec<f32>> {
+        self.score_lanes(
+            hidden_states,
+            pass.seq_len(),
+            pass.memory(),
+            pass.v1_fields(),
+            k,
+            &Spread(exec),
+            meter,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the states, the joint head's memory and fields, the backend, its lanes and the meter"
+    )]
+    fn score_lanes<K: Q8Kernels + ?Sized, L: Lanes<K>>(
+        &self,
+        hidden_states: &[f32],
+        seq_len: usize,
+        memory: &[f32],
+        v1_fields: &[f32],
+        k: &K,
+        lanes: &L,
+        meter: &ScratchMeter,
+    ) -> Result<Vec<f32>> {
+        k.enter()?;
+        if seq_len == 0 {
+            return Err(EncoderError::EmptySequence);
+        }
+        if seq_len > ENCODER_SEQ_MAX {
+            return Err(EncoderError::SequenceTooLong {
+                len: seq_len,
+                limit: ENCODER_SEQ_MAX,
+            });
+        }
+        let (h, d, bn, q) = (self.hidden, self.width, self.bottleneck, V1_FIELDS);
+        if hidden_states.len() != mul(seq_len, h)?
+            || memory.len() != mul(seq_len, d)?
+            || v1_fields.len() != mul(q, d)?
+        {
+            return Err(EncoderError::Shape);
+        }
+        finite(hidden_states)?;
+        finite(memory)?;
+        finite(v1_fields)?;
+        let parts = &self.parts;
+        let fields = norm_rows(meter, &parts.fld_norm, v1_fields)?;
+        let mut scale = [0.0_f32; V1_FIELDS];
+        let mut doc_term = [0.0_f32; V1_FIELDS];
+        for (i, (s, t)) in scale.iter_mut().zip(doc_term.iter_mut()).enumerate() {
+            let field = row(&fields, i, d)?;
+            let at = |v: &[f32]| v.get(i).copied().ok_or(EncoderError::Shape);
+            let doc = ops::dot(field, row(&parts.doc_w, i, d)?) + at(&parts.doc_b)?;
+            let raw = ops::dot(field, row(&parts.scale_w, i, d)?) + at(&parts.scale_b)?;
+            *s = 1.0 + 0.5 * certified_tanh(raw)?;
+            *t = at(&parts.doc_gate)? * doc;
+        }
+        let inv_sqrt_d = 1.0 / prim::sqrt(ops::count(d));
+        let gate = [
+            *parts.fld_gate.first().ok_or(EncoderError::Shape)?,
+            *parts.fld_gate.get(1).ok_or(EncoderError::Shape)?,
+            *parts.fld_gate.get(2).ok_or(EncoderError::Shape)?,
+        ];
+        let fields = &*fields;
+        let mut out = meter.take(mul(seq_len, q)?, 0.0_f32)?;
+        lanes.run(k, &mut out, q, |k, first, run| {
+            k.enter()?;
+            let tokens = run.len().checked_div(q).ok_or(EncoderError::Shape)?;
+            let block = tokens.min(ROW_BLOCK);
+            let mut normed = meter.take(mul(block, h)?, 0.0_f32)?;
+            let mut mid = meter.take(mul(block, bn)?, 0.0_f32)?;
+            let mut base = meter.take(mul(block, q)?, 0.0_f32)?;
+            let mut m_normed = meter.take(mul(block, d)?, 0.0_f32)?;
+            let mut tb = meter.take(mul(block, d)?, 0.0_f32)?;
+            let mut scratch = Scratch::for_layers(
+                meter,
+                &[&parts.h_fc1, &parts.h_fc2, &parts.tok_bilin],
+                block,
+            )?;
+            let step = mul(ROW_BLOCK, q)?;
+            for (b, logits) in run.chunks_mut(step).enumerate() {
+                let count = logits.len().checked_div(q).ok_or(EncoderError::Shape)?;
+                let start = first
+                    .checked_add(mul(b, ROW_BLOCK)?)
+                    .ok_or(EncoderError::Bound)?;
+                for t in 0..count {
+                    let token = start.checked_add(t).ok_or(EncoderError::Bound)?;
+                    let state = row(hidden_states, token, h)?;
+                    norm_into(&parts.h_norm, state, row_mut(&mut normed, t, h)?)?;
+                    let held = row(memory, token, d)?;
+                    norm_into(&parts.m_norm, held, row_mut(&mut m_normed, t, d)?)?;
+                }
+                let cut = |n: usize| mul(count, n);
+                let xs = normed.get(..cut(h)?).ok_or(EncoderError::Shape)?;
+                let mids = mid.get_mut(..cut(bn)?).ok_or(EncoderError::Shape)?;
+                scratch.run(k, &parts.h_fc1, xs, count, mids)?;
+                gelu_all(mids)?;
+                let bases = base.get_mut(..cut(q)?).ok_or(EncoderError::Shape)?;
+                scratch.run(k, &parts.h_fc2, mids, count, bases)?;
+                let ms = m_normed.get(..cut(d)?).ok_or(EncoderError::Shape)?;
+                let tbs = tb.get_mut(..cut(d)?).ok_or(EncoderError::Shape)?;
+                scratch.run(k, &parts.tok_bilin, ms, count, tbs)?;
+                for (t, slot) in logits.chunks_exact_mut(q).enumerate() {
+                    let tb_t = row(tbs, t, d)?;
+                    let base_t = row(bases, t, q)?;
+                    for (i, o) in slot.iter_mut().enumerate() {
+                        let at = |v: &[f32]| v.get(i).copied().ok_or(EncoderError::Shape);
+                        let bilin = ops::dot(tb_t, row(fields, i, d)?) * inv_sqrt_d;
+                        *o = (at(&scale)? * at(base_t)? + at(&gate)? * bilin) + at(&doc_term)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        finite(&out)?;
+        Ok(out.into_vec())
+    }
 }
