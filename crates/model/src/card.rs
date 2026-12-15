@@ -181,6 +181,10 @@ pub const MODEL_CARD_VERSION_V3: u8 = 3;
 /// and the questions' points ([`CardV4Parts`]) follow them.
 pub const MODEL_CARD_VERSION_V4: u8 = 4;
 
+/// The canonical encoding's negative zero bit pattern (refused in v4
+/// calibration biases and golden probe words).
+const NEGATIVE_ZERO_BITS: u32 = (-0.0_f32).to_bits();
+
 /// The questions a `V1` X-Ray probe position scores: `instructions`,
 /// `secrets` and `unasked`.
 pub const XRAY_PROBE_QUESTIONS: usize = 3;
@@ -590,7 +594,7 @@ impl Calibration {
         if !temperature.is_finite()
             || temperature < 1.0
             || !bias.is_finite()
-            || bias.to_bits() == (-0.0_f32).to_bits()
+            || bias.to_bits() == NEGATIVE_ZERO_BITS
         {
             return Err(CardError::Calibration);
         }
@@ -1627,11 +1631,20 @@ fn checkpoint_pins(
         return Err(CardError::ProbeTokens);
     }
     let sets = description.question_sets();
+    let check_v4_words = matches!(description, Description::V4(_));
     for head in &pins.probe.heads {
         if !sets.contains(&head.set) {
             return Err(CardError::ProbeHead);
         }
         if head.bits.is_empty() || head.bits.len() > QUESTIONS_MAX {
+            return Err(CardError::ProbeScores);
+        }
+        if check_v4_words
+            && !head
+                .bits
+                .iter()
+                .all(|bits| *bits != NEGATIVE_ZERO_BITS && f32::from_bits(*bits).is_finite())
+        {
             return Err(CardError::ProbeScores);
         }
     }
@@ -1716,7 +1729,12 @@ fn v4_parts(
         if probe.positions.is_empty() || probe.positions.len() > tokens || !inside || !ascending {
             return Err(CardError::XRayPositions);
         }
-        if Some(probe.bits.len()) != probe.positions.len().checked_mul(XRAY_PROBE_QUESTIONS) {
+        if Some(probe.bits.len()) != probe.positions.len().checked_mul(XRAY_PROBE_QUESTIONS)
+            || !probe
+                .bits
+                .iter()
+                .all(|bits| *bits != NEGATIVE_ZERO_BITS && f32::from_bits(*bits).is_finite())
+        {
             return Err(CardError::XRayScores);
         }
     }

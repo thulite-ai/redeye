@@ -23,7 +23,7 @@ use redeye_model::card::{
     Calibration, CardError, CardV4Parts, MODEL_CARD_VERSION_V4, Mode, ModelCard, OperatingCuts,
     State, calibrated_ppm, log_odds_to_ppm,
 };
-use redeye_model::encoder::EncoderArch;
+use redeye_model::encoder::{ConfigFault, EncoderArch, EncoderError};
 use redeye_model::encoder_config::{
     ConfigError, ConfigKey, read_configuration, read_redeye_base_configuration,
 };
@@ -248,6 +248,63 @@ fn a_version_4_card_round_trips_and_holds_its_parts_to_their_rules() {
         CardError::Shards
     );
 
+    // Version 4 probe words (fixed heads and FiLM X-Ray) refuse NaN,
+    // infinities, and negative zero at both construction and decode, while +0.0
+    // is accepted.
+    let mut zero_probe = kit.clone();
+    zero_probe.pins.probe.heads[0].bits[0] = 0.0_f32.to_bits();
+    zero_probe.parts.xray_probe.as_mut().unwrap().bits[0] = 0.0_f32.to_bits();
+    let zero_bytes = card(&zero_probe).unwrap().encode();
+    assert!(ModelCard::decode(&zero_bytes).is_ok());
+
+    let bad_words = [
+        f32::NAN.to_bits(),
+        0x7fc0_0001_u32,
+        0x7f80_0001_u32,
+        f32::INFINITY.to_bits(),
+        f32::NEG_INFINITY.to_bits(),
+        (-0.0_f32).to_bits(),
+    ];
+    for word in bad_words {
+        assert_eq!(
+            refused(&|k| k.pins.probe.heads[0].bits[0] = word),
+            CardError::ProbeScores,
+            "fixed probe construction {word:#010x}"
+        );
+        assert_eq!(
+            refused(&|k| k.parts.xray_probe.as_mut().unwrap().bits[0] = word),
+            CardError::XRayScores,
+            "xray probe construction {word:#010x}"
+        );
+
+        // Also mutate raw encoded card bytes directly and confirm decode refuses.
+        let fixed_needle = kit.pins.probe.heads[0].bits[0].to_le_bytes();
+        let fixed_at = bytes
+            .windows(4)
+            .position(|w| w == fixed_needle)
+            .expect("fixed probe word in encoded card");
+        let mut mutated_fixed = bytes.clone();
+        mutated_fixed[fixed_at..fixed_at + 4].copy_from_slice(&word.to_le_bytes());
+        assert_eq!(
+            ModelCard::decode(&mutated_fixed).unwrap_err(),
+            CardError::ProbeScores,
+            "fixed probe decode {word:#010x}"
+        );
+
+        let xray_needle = kit.parts.xray_probe.as_ref().unwrap().bits[0].to_le_bytes();
+        let xray_at = bytes
+            .windows(4)
+            .rposition(|w| w == xray_needle)
+            .expect("xray probe word in encoded card");
+        let mut mutated_xray = bytes.clone();
+        mutated_xray[xray_at..xray_at + 4].copy_from_slice(&word.to_le_bytes());
+        assert_eq!(
+            ModelCard::decode(&mutated_xray).unwrap_err(),
+            CardError::XRayScores,
+            "xray probe decode {word:#010x}"
+        );
+    }
+
     // A version 4 card only holds a version 4 description, and the reader
     // of each version refuses the other's.
     let mut as_v3 = bytes.clone();
@@ -362,8 +419,14 @@ fn the_redeye_base_configuration_is_read_by_its_own_closed_list() {
         ("qk_norm", "false", ConfigKey::QkNorm),
         ("attention_bias", "true", ConfigKey::AttentionBias),
         ("layer_norm_eps", "0", ConfigKey::LayerNormEps),
+        ("layer_norm_eps", "0.125", ConfigKey::LayerNormEps),
+        ("layer_norm_eps", "1e-06", ConfigKey::LayerNormEps),
+        ("global_attn_every", "1", ConfigKey::GlobalAttnEvery),
+        ("global_attn_every", "2", ConfigKey::GlobalAttnEvery),
         ("local_window", "5", ConfigKey::LocalWindow),
+        ("rope_theta_global", "10000.0", ConfigKey::RopeThetaGlobal),
         ("rope_theta_local", "-1.0", ConfigKey::RopeThetaLocal),
+        ("rope_theta_local", "160000.0", ConfigKey::RopeThetaLocal),
         ("head_dim", "8", ConfigKey::HeadDim),
         (
             "max_position_embeddings",
@@ -374,9 +437,15 @@ fn the_redeye_base_configuration_is_read_by_its_own_closed_list() {
         assert_eq!(
             refused(&[(key, Some(value))]),
             ConfigError::Unsupported(want),
-            "{key}"
+            "{key}={value}"
         );
     }
+    // Huge layer counts are refused by scalar bound check before any per-layer
+    // vector reservation.
+    assert_eq!(
+        refused(&[("num_hidden_layers", Some("1000000000"))]),
+        ConfigError::Encoder(EncoderError::Config(ConfigFault::LayerCount))
+    );
     assert_eq!(
         refused(&[("qk_norm", None)]),
         ConfigError::Missing(ConfigKey::QkNorm)
