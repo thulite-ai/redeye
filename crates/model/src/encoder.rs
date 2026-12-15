@@ -44,8 +44,10 @@
 //!
 //! `norm` is the architecture's: `UltraBERT`'s `RMSNorm`
 //! `(x * (1 / sqrt(mean(x^2) + eps))) * w` with a plain weight (not
-//! Qwen3.5's `1 + w`), and `ModernBERT`'s centered `LayerNorm` without bias,
-//! `((x - mean) / sqrt(var + eps)) * w` (biased variance). Every reduction
+//! Qwen3.5's `1 + w`), `ModernBERT`'s centered `LayerNorm` without bias,
+//! `((x - mean) / sqrt(var + eps)) * w` (biased variance), and
+//! `RedeyeBaseV1`'s affine `LayerNorm`, `((x - mean) / sqrt(var + eps)) * w + b`
+//! (see "`RedeyeBaseV1`" below). Every reduction
 //! ascends from +0 and every primitive is the crate's (`prim::sqrt`, `exp`,
 //! `sin`, `cos`, `silu`, `gelu`), so a binary32 pass is one fixed sequence of
 //! operations. Every GELU here, the `GeGLU`'s and the heads', is
@@ -56,6 +58,31 @@
 //! the bounded quadrature these passes used before, is unchanged and no
 //! longer called here.) A norm whose mean, mean square or denominator
 //! overflows is refused as `Nonfinite`, never turned into a zero vector.
+//!
+//! # `RedeyeBaseV1`
+//!
+//! [`EncoderArch::RedeyeBaseV1`] is the graph above with three changes, its
+//! parameters beyond [`EncoderWeights`] held in [`RedeyeBaseNorms`] and the
+//! model made by [`EncoderModel::new_redeye_base`]:
+//!
+//! * every norm (the embedding norm, each layer's two and the final one) is
+//!   the affine `LayerNorm` with a bias,
+//!   `((x - mean) / sqrt(var + eps)) * w + b`, each operation rounded in
+//!   that order;
+//! * each head's query and key, at each position, go through the layer's
+//!   per-head affine `LayerNorm` over `head_dim` (QK-Norm: `q_norm` and
+//!   `k_norm`, one weight and bias shared by every head) right after the
+//!   projection and before `RoPE`;
+//! * the MLP is `GeGLU`, as `ModernBERT`'s: `gate` is the first
+//!   `intermediate_size` rows of the fused `wi`, `up` the rest, and the
+//!   activation [`prim::gelu`].
+//!
+//! Its layers alternate global and local attention by
+//! `layer % global_attn_every == 0` (global, `rope_theta_global`) and the
+//! rest local (radius `local_window / 2`, `rope_theta_local`), which a
+//! configuration expresses as [`EncoderConfig::layer_window_radii`] and
+//! [`EncoderConfig::layer_rope_theta`]; the per-pass `RoPE` tables are built
+//! once for each distinct base, as for the other two.
 //!
 //! # Local attention: one radius, two conventions
 //!
@@ -185,6 +212,9 @@ pub enum EncoderArch {
     UltraBert,
     /// `LayerNorm` without bias and `GeGLU`.
     ModernBert,
+    /// Affine `LayerNorm` with a bias, per-head QK-Norm before `RoPE`, and
+    /// `GeGLU` (the module's "`RedeyeBaseV1`").
+    RedeyeBaseV1,
 }
 
 /// What is wrong with a configuration.
@@ -347,7 +377,7 @@ fn rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) -> Result<()> {
 /// eps)`, then `* gamma` and `+ beta` where given (the order and the checks
 /// of `head_primitives::layer_norm`: a mean or a denominator that is not
 /// finite, or a denominator of zero, is `Nonfinite`, never a zero vector).
-fn layer_norm(
+pub(crate) fn layer_norm(
     x: &[f32],
     gamma: Option<&[f32]>,
     beta: Option<&[f32]>,
@@ -386,7 +416,7 @@ fn layer_norm(
 /// The erf-form GELU of one activation, [`prim::gelu`], correctly rounded.
 /// A NaN or infinite activation is refused as `Nonfinite` (`prim::gelu`
 /// itself would return NaN, +inf or -0 for it), never computed.
-fn gelu(v: f32) -> Result<f32> {
+pub(crate) fn gelu(v: f32) -> Result<f32> {
     if !v.is_finite() {
         return Err(EncoderError::Nonfinite);
     }
@@ -627,12 +657,89 @@ pub struct EncoderWeights {
     pub final_norm: Vec<f32>,
 }
 
+/// One `RedeyeBaseV1` layer's parameters beyond [`EncoderLayer`]: the
+/// biases of its two norms (their weights are the layer's
+/// `pre_attn_norm` and `mlp_norm`) and its per-head query and key norms.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RedeyeBaseLayerNorms {
+    /// The attention norm's bias, `hidden_size` long.
+    pub attn_norm_bias: Vec<f32>,
+    /// The MLP norm's bias, `hidden_size` long.
+    pub mlp_norm_bias: Vec<f32>,
+    /// The per-head query norm's weight, `head_dim` long.
+    pub q_norm_weight: Vec<f32>,
+    /// The per-head query norm's bias, `head_dim` long.
+    pub q_norm_bias: Vec<f32>,
+    /// The per-head key norm's weight, `head_dim` long.
+    pub k_norm_weight: Vec<f32>,
+    /// The per-head key norm's bias, `head_dim` long.
+    pub k_norm_bias: Vec<f32>,
+}
+
+impl RedeyeBaseLayerNorms {
+    fn check(&self, hidden: usize, head_dim: usize) -> Result<()> {
+        check_param(&self.attn_norm_bias, hidden)?;
+        check_param(&self.mlp_norm_bias, hidden)?;
+        for v in [
+            &self.q_norm_weight,
+            &self.q_norm_bias,
+            &self.k_norm_weight,
+            &self.k_norm_bias,
+        ] {
+            check_param(v, head_dim)?;
+        }
+        Ok(())
+    }
+
+    fn try_clone(&self) -> Result<RedeyeBaseLayerNorms> {
+        Ok(RedeyeBaseLayerNorms {
+            attn_norm_bias: copy_of(&self.attn_norm_bias)?,
+            mlp_norm_bias: copy_of(&self.mlp_norm_bias)?,
+            q_norm_weight: copy_of(&self.q_norm_weight)?,
+            q_norm_bias: copy_of(&self.q_norm_bias)?,
+            k_norm_weight: copy_of(&self.k_norm_weight)?,
+            k_norm_bias: copy_of(&self.k_norm_bias)?,
+        })
+    }
+}
+
+/// What a `RedeyeBaseV1` encoder holds beyond [`EncoderWeights`]: every
+/// norm's bias (the weights are [`EncoderWeights`]'s) and each layer's
+/// QK-Norm.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RedeyeBaseNorms {
+    /// The embedding norm's bias, `hidden_size` long.
+    pub embedding_norm_bias: Vec<f32>,
+    /// One per layer.
+    pub layers: Vec<RedeyeBaseLayerNorms>,
+    /// The final norm's bias, `hidden_size` long.
+    pub final_norm_bias: Vec<f32>,
+}
+
+impl RedeyeBaseNorms {
+    fn try_clone(&self) -> Result<RedeyeBaseNorms> {
+        let mut layers = Vec::new();
+        layers
+            .try_reserve_exact(self.layers.len())
+            .map_err(|_| EncoderError::Resource)?;
+        for layer in &self.layers {
+            layers.push(layer.try_clone()?);
+        }
+        Ok(RedeyeBaseNorms {
+            embedding_norm_bias: copy_of(&self.embedding_norm_bias)?,
+            layers,
+            final_norm_bias: copy_of(&self.final_norm_bias)?,
+        })
+    }
+}
+
 /// An encoder: a checked configuration and its parameters.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EncoderModel {
     config: EncoderConfig,
     weights: EncoderWeights,
     inverse: Vec<Vec<f32>>,
+    redeye: Option<RedeyeBaseNorms>,
 }
 
 impl EncoderModel {
@@ -645,7 +752,52 @@ impl EncoderModel {
     /// parameter, `Primitive` from the `RoPE` frequencies and
     /// `Config(RopeTheta)` for a frequency outside (0, 1], `Resource`.
     pub fn new(config: EncoderConfig, weights: EncoderWeights) -> Result<EncoderModel> {
+        EncoderModel::build(config, weights, None)
+    }
+
+    /// A [`EncoderArch::RedeyeBaseV1`] encoder: [`EncoderModel::new`]'s
+    /// checks, then `norms`' (every bias `hidden_size` long, every QK-Norm
+    /// parameter `head_dim` long, one entry per layer), and an embedding
+    /// norm and every layer's attention norm present: the architecture
+    /// normalizes all of them.
+    ///
+    /// # Errors
+    ///
+    /// As [`EncoderModel::new`]; `Shape` for a configuration of another
+    /// architecture, an absent embedding or attention norm, or a parameter of
+    /// the wrong length.
+    pub fn new_redeye_base(
+        config: EncoderConfig,
+        weights: EncoderWeights,
+        norms: RedeyeBaseNorms,
+    ) -> Result<EncoderModel> {
+        EncoderModel::build(config, weights, Some(norms))
+    }
+
+    fn build(
+        config: EncoderConfig,
+        weights: EncoderWeights,
+        redeye: Option<RedeyeBaseNorms>,
+    ) -> Result<EncoderModel> {
         config.validate()?;
+        // `RedeyeBaseV1` and its norms come together, and no other
+        // architecture takes them.
+        if (config.arch == EncoderArch::RedeyeBaseV1) != redeye.is_some() {
+            return Err(EncoderError::Shape);
+        }
+        if let Some(norms) = &redeye {
+            if weights.embedding_norm.is_none()
+                || weights.layers.iter().any(|l| l.pre_attn_norm.is_none())
+                || norms.layers.len() != config.num_layers
+            {
+                return Err(EncoderError::Shape);
+            }
+            check_param(&norms.embedding_norm_bias, config.hidden_size)?;
+            check_param(&norms.final_norm_bias, config.hidden_size)?;
+            for layer in &norms.layers {
+                layer.check(config.hidden_size, config.head_dim)?;
+            }
+        }
         let h = config.hidden_size;
         let inter = config.intermediate_size;
         check_param(&weights.embeddings, mul(config.vocab_size, h)?)?;
@@ -686,6 +838,7 @@ impl EncoderModel {
             config,
             weights,
             inverse,
+            redeye,
         })
     }
 
@@ -699,6 +852,13 @@ impl EncoderModel {
     #[must_use]
     pub fn weights(&self) -> &EncoderWeights {
         &self.weights
+    }
+
+    /// A `RedeyeBaseV1` encoder's norm biases and QK-Norms; none for the
+    /// other architectures.
+    #[must_use]
+    pub fn redeye_norms(&self) -> Option<&RedeyeBaseNorms> {
+        self.redeye.as_ref()
     }
 
     /// Whether every linear layer is Q8.
@@ -739,6 +899,11 @@ impl EncoderModel {
                 final_norm: copy_of(&self.weights.final_norm)?,
             },
             inverse,
+            redeye: self
+                .redeye
+                .as_ref()
+                .map(RedeyeBaseNorms::try_clone)
+                .transpose()?,
         })
     }
 
@@ -763,10 +928,14 @@ impl EncoderModel {
         Ok(token_ids.len())
     }
 
-    fn norm(&self, x: &[f32], w: &[f32], out: &mut [f32]) -> Result<()> {
+    /// The architecture's norm of `x` with weight `w`; `b` is the bias a
+    /// `RedeyeBaseV1` norm adds (the other two take none, and are given
+    /// none).
+    fn norm(&self, x: &[f32], w: &[f32], b: Option<&[f32]>, out: &mut [f32]) -> Result<()> {
         match self.config.arch {
             EncoderArch::UltraBert => rms_norm(x, w, self.config.norm_eps, out),
             EncoderArch::ModernBert => layer_norm(x, Some(w), None, self.config.norm_eps, out),
+            EncoderArch::RedeyeBaseV1 => layer_norm(x, Some(w), b, self.config.norm_eps, out),
         }
     }
 
@@ -775,7 +944,8 @@ impl EncoderModel {
     fn norm_rows<K: Q8Kernels + ?Sized, L: Lanes<K>>(
         &self,
         x: &mut [f32],
-        w: &[f32],
+        weight: &[f32],
+        bias: Option<&[f32]>,
         k: &K,
         lanes: &L,
     ) -> Result<()> {
@@ -783,11 +953,19 @@ impl EncoderModel {
         lanes.run(k, x, h, |_, _, run| {
             let mut out = zeros(h)?;
             for r in run.chunks_exact_mut(h) {
-                self.norm(r, w, &mut out)?;
+                self.norm(r, weight, bias, &mut out)?;
                 r.copy_from_slice(&out);
             }
             Ok(())
         })
+    }
+
+    /// Layer `index`'s `RedeyeBaseV1` norms, if the architecture has them.
+    fn layer_norms(&self, index: usize) -> Result<Option<&RedeyeBaseLayerNorms>> {
+        match &self.redeye {
+            None => Ok(None),
+            Some(norms) => norms.layers.get(index).map(Some).ok_or(EncoderError::Shape),
+        }
     }
 
     /// Every position's `RoPE` cosines and sines for each distinct
@@ -847,7 +1025,7 @@ impl EncoderModel {
     fn activation(&self, v: f32) -> Result<f32> {
         match self.config.arch {
             EncoderArch::UltraBert => prim::silu(v).map_err(EncoderError::Primitive),
-            EncoderArch::ModernBert => gelu(v),
+            EncoderArch::ModernBert | EncoderArch::RedeyeBaseV1 => gelu(v),
         }
     }
 
@@ -923,14 +1101,19 @@ impl EncoderModel {
             dst.copy_from_slice(row(&self.weights.embeddings, id, h)?);
         }
         if let Some(n) = &self.weights.embedding_norm {
-            self.norm_rows(&mut x, n, k, lanes)?;
+            let bias = self
+                .redeye
+                .as_ref()
+                .map(|r| r.embedding_norm_bias.as_slice());
+            self.norm_rows(&mut x, n, bias, k, lanes)?;
         }
         let rotary = self.rotary_tables(seq, k, lanes)?;
         for (l, layer) in self.weights.layers.iter().enumerate() {
             self.attention(l, layer, &mut x, seq, &rotary, k, lanes)?;
-            self.mlp(layer, &mut x, k, lanes)?;
+            self.mlp(l, layer, &mut x, k, lanes)?;
         }
-        self.norm_rows(&mut x, &self.weights.final_norm, k, lanes)?;
+        let bias = self.redeye.as_ref().map(|r| r.final_norm_bias.as_slice());
+        self.norm_rows(&mut x, &self.weights.final_norm, bias, k, lanes)?;
         finite(&x)?;
         Ok(x)
     }
@@ -1006,13 +1189,33 @@ impl EncoderModel {
             .forward_batch_lanes(k, normed, seq, &mut values, lanes)?;
         let (cos, sin) = rotary.of(index)?;
         let half = self.inverse.get(index).ok_or(EncoderError::Shape)?.len();
-        for rotated in [&mut queries, &mut keys] {
+        // `RedeyeBaseV1`'s QK-Norm: each head's query (and key) normalized
+        // over `head_dim` by the layer's per-head affine `LayerNorm`, then
+        // rotated; the other architectures rotate the projection as it is.
+        let qk = self.layer_norms(index)?;
+        let eps = self.config.norm_eps;
+        for (rotated, is_query) in [(&mut queries, true), (&mut keys, false)] {
+            let affine = qk.map(|n| {
+                if is_query {
+                    (n.q_norm_weight.as_slice(), n.q_norm_bias.as_slice())
+                } else {
+                    (n.k_norm_weight.as_slice(), n.k_norm_bias.as_slice())
+                }
+            });
             lanes.run(k, rotated, width, |_, first, run| {
+                let mut normed = match affine {
+                    Some(_) => zeros(head_dim)?,
+                    None => Vec::new(),
+                };
                 for (offset, position) in run.chunks_exact_mut(width).enumerate() {
                     let i = first.checked_add(offset).ok_or(EncoderError::Bound)?;
                     let c = row(cos, i, half)?;
                     let s = row(sin, i, half)?;
                     for head in position.chunks_exact_mut(head_dim) {
+                        if let Some((w, b)) = affine {
+                            layer_norm(head, Some(w), Some(b), eps, &mut normed)?;
+                            head.copy_from_slice(&normed);
+                        }
                         ops::rope(head, c, s);
                     }
                 }
@@ -1041,7 +1244,10 @@ impl EncoderModel {
         let heads = self.config.num_heads;
         let mut normed = copy_of(x)?;
         if let Some(norm) = &layer.pre_attn_norm {
-            self.norm_rows(&mut normed, norm, k, lanes)?;
+            let bias = self
+                .layer_norms(index)?
+                .map(|n| n.attn_norm_bias.as_slice());
+            self.norm_rows(&mut normed, norm, bias, k, lanes)?;
         }
         let [queries, keys, values] = self.project(index, layer, &normed, seq, rotary, k, lanes)?;
         // Every head's keys transposed once per layer (coordinate `d` of key
@@ -1096,6 +1302,7 @@ impl EncoderModel {
 
     fn mlp<K: Q8Kernels + ?Sized, L: Lanes<K>>(
         &self,
+        index: usize,
         layer: &EncoderLayer,
         x: &mut [f32],
         k: &K,
@@ -1105,7 +1312,8 @@ impl EncoderModel {
         let inter = self.config.intermediate_size;
         let seq = x.len().checked_div(h).ok_or(EncoderError::Shape)?;
         let mut normed = copy_of(x)?;
-        self.norm_rows(&mut normed, &layer.mlp_norm, k, lanes)?;
+        let bias = self.layer_norms(index)?.map(|n| n.mlp_norm_bias.as_slice());
+        self.norm_rows(&mut normed, &layer.mlp_norm, bias, k, lanes)?;
         let mut gate = zeros(mul(seq, inter)?)?;
         let mut up = zeros(mul(seq, inter)?)?;
         let mut down = zeros(mul(seq, h)?)?;
@@ -1125,7 +1333,7 @@ impl EncoderModel {
                     k.silu_mul_slice(run, up.get(start..end).ok_or(EncoderError::Shape)?)
                 })?;
             }
-            EncoderArch::ModernBert => {
+            EncoderArch::ModernBert | EncoderArch::RedeyeBaseV1 => {
                 for (g, u) in gate.iter_mut().zip(&up) {
                     *g = self.activation(*g)? * u;
                 }

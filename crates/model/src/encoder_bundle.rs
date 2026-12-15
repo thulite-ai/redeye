@@ -88,8 +88,8 @@ use redeye_core::hash::sha256::{SHA256_BYTES, sha256};
 use crate::encoder::{
     AffineNorm, ClassifierHead, EncoderArch, EncoderConfig, EncoderError, EncoderLayer,
     EncoderModel, EncoderWeights, HeadTrunk, MultiHeadClassifier, MultiHeadModel, NamedHead,
-    OptionHead, OptionModel, Projection, Q8_SCALE_SUFFIX, WeightLoadMode, check_q8_pairs,
-    load_linear_as, load_linear_slice_as, load_vector,
+    OptionHead, OptionModel, Projection, Q8_SCALE_SUFFIX, RedeyeBaseLayerNorms, RedeyeBaseNorms,
+    WeightLoadMode, check_q8_pairs, load_linear_as, load_linear_slice_as, load_vector,
 };
 use crate::exec::Executor;
 use crate::quant_i8::{LinearLayer, Q8Kernels};
@@ -484,7 +484,36 @@ impl EncoderLayout {
             first_attn_norm: false,
         }
     }
+
+    /// `RedeyeBaseV1`'s layout ([`EncoderArch::RedeyeBaseV1`]): no bias on
+    /// the linear layers, an embedding norm, and every layer's attention
+    /// norm. Its tensors are read by the trainer's names, not the other
+    /// two's (see [`REDEYE_BASE_TENSORS`]).
+    #[must_use]
+    pub fn redeye_base(config: EncoderConfig, mode: WeightLoadMode) -> EncoderLayout {
+        EncoderLayout {
+            config,
+            mode,
+            linear_bias: false,
+            embedding_norm: true,
+            first_attn_norm: true,
+        }
+    }
 }
+
+/// `RedeyeBaseV1`'s tensors, as its trainer exports them: the embeddings
+/// (`[vocab, hidden]`, binary32), the affine norms' `.weight` and `.bias`
+/// (binary32), and each layer's four linear layers (`.weight`, `I8` with a
+/// `.weight.q8_scale` or binary32, biasless), `{l}` a layer's index:
+///
+/// * `tok_emb.weight`, `emb_norm`, `final_norm`;
+/// * `layers.{l}.attn_norm`, `layers.{l}.ffn_norm`, and the per-head
+///   `layers.{l}.q_norm` and `layers.{l}.k_norm` (`[head_dim]`);
+/// * `layers.{l}.qkv` (`[3 * hidden, hidden]`: query, key and value rows in
+///   that order), `layers.{l}.wo` (`[hidden, hidden]`), `layers.{l}.wi`
+///   (`[2 * intermediate, hidden]`: gate rows, then up rows) and
+///   `layers.{l}.wo_ffn` (`[hidden, intermediate]`).
+pub const REDEYE_BASE_TENSORS: [&str; 3] = ["tok_emb.weight", "emb_norm", "final_norm"];
 
 /// One classifier head's shape. Every linear layer of a head has a bias.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -718,7 +747,24 @@ impl Reader<'_, '_> {
     }
 
     fn embeddings(&mut self, vocab: usize, hidden: usize) -> Result<Vec<f32>, EncoderError> {
-        let name = joined(&["embeddings.weight"])?;
+        self.embeddings_named("embeddings.weight", vocab, hidden)
+    }
+
+    /// An affine norm's weight and bias, `base.weight` and `base.bias`.
+    fn pair(&mut self, base: &str, len: usize) -> Result<(Vec<f32>, Vec<f32>), EncoderError> {
+        Ok((
+            self.vector(joined(&[base, ".weight"])?, len)?,
+            self.vector(joined(&[base, ".bias"])?, len)?,
+        ))
+    }
+
+    fn embeddings_named(
+        &mut self,
+        name: &str,
+        vocab: usize,
+        hidden: usize,
+    ) -> Result<Vec<f32>, EncoderError> {
+        let name = joined(&[name])?;
         let t = self
             .set
             .tensor(&name)
@@ -752,12 +798,119 @@ fn part(parts: &mut impl Iterator<Item = LinearLayer>) -> Result<LinearLayer, En
     parts.next().ok_or(EncoderError::Shape)
 }
 
+/// A `RedeyeBaseV1` encoder by [`REDEYE_BASE_TENSORS`]' names.
+fn read_redeye_base(
+    r: &mut Reader<'_, '_>,
+    layout: &EncoderLayout,
+) -> Result<EncoderModel, EncoderError> {
+    let c = &layout.config;
+    if layout.linear_bias || !layout.embedding_norm || !layout.first_attn_norm {
+        return Err(EncoderError::Shape);
+    }
+    let (h, inter, hd) = (c.hidden_size, c.intermediate_size, c.head_dim);
+    let [embeddings_name, embedding_norm_name, final_norm_name] = REDEYE_BASE_TENSORS;
+    let embeddings = r.embeddings_named(embeddings_name, c.vocab_size, h)?;
+    let (embedding_norm, embedding_norm_bias) = r.pair(embedding_norm_name, h)?;
+    let mut layers = Vec::new();
+    layers
+        .try_reserve_exact(c.num_layers)
+        .map_err(|_| EncoderError::Resource)?;
+    let mut norms = Vec::new();
+    norms
+        .try_reserve_exact(c.num_layers)
+        .map_err(|_| EncoderError::Resource)?;
+    for l in 0..c.num_layers {
+        let (attn_norm, attn_norm_bias) = r.pair(&layer_name(l, "attn_norm")?, h)?;
+        let mut qkv = r
+            .fused(&layer_name(l, "qkv")?, false, &[h, h, h], h)?
+            .into_iter();
+        let (query, key, value) = (part(&mut qkv)?, part(&mut qkv)?, part(&mut qkv)?);
+        let (q_norm_weight, q_norm_bias) = r.pair(&layer_name(l, "q_norm")?, hd)?;
+        let (k_norm_weight, k_norm_bias) = r.pair(&layer_name(l, "k_norm")?, hd)?;
+        let output = r.linear(&layer_name(l, "wo")?, false, h, h)?;
+        let (mlp_norm, mlp_norm_bias) = r.pair(&layer_name(l, "ffn_norm")?, h)?;
+        let mut wi = r
+            .fused(&layer_name(l, "wi")?, false, &[inter, inter], h)?
+            .into_iter();
+        let (gate, up) = (part(&mut wi)?, part(&mut wi)?);
+        let down = r.linear(&layer_name(l, "wo_ffn")?, false, h, inter)?;
+        layers.push(EncoderLayer {
+            pre_attn_norm: Some(attn_norm),
+            query,
+            key,
+            value,
+            output,
+            mlp_norm,
+            gate,
+            up,
+            down,
+        });
+        norms.push(RedeyeBaseLayerNorms {
+            attn_norm_bias,
+            mlp_norm_bias,
+            q_norm_weight,
+            q_norm_bias,
+            k_norm_weight,
+            k_norm_bias,
+        });
+    }
+    let (final_norm, final_norm_bias) = r.pair(final_norm_name, h)?;
+    EncoderModel::new_redeye_base(
+        c.clone(),
+        EncoderWeights {
+            embeddings,
+            embedding_norm: Some(embedding_norm),
+            layers,
+            final_norm,
+        },
+        RedeyeBaseNorms {
+            embedding_norm_bias,
+            layers: norms,
+            final_norm_bias,
+        },
+    )
+}
+
+/// A `RedeyeBaseV1` encoder read whole from `shards` under `layout`
+/// ([`EncoderLayout::redeye_base`]), by [`REDEYE_BASE_TENSORS`]' names:
+/// the checkpoint is held to the pre-quantized pairing
+/// ([`check_q8_pairs`]) first, and every tensor it holds must be read.
+///
+/// The shards' digests are the caller's to check ([`verify_shards`]); the
+/// sealed entry points of a version 4 card take them from the card.
+///
+/// # Errors
+///
+/// `Encoder` for a layout of another architecture (`Shape`), a refused
+/// pairing, tensor or parameter; [`BundleError::UnreadTensors`] for a tensor
+/// the layout does not read.
+pub fn load_redeye_base(
+    shards: &ShardSet<'_>,
+    layout: &EncoderLayout,
+) -> Result<EncoderModel, BundleError> {
+    if layout.config.arch != EncoderArch::RedeyeBaseV1 {
+        return Err(BundleError::Encoder(EncoderError::Shape));
+    }
+    check_q8_pairs(shards)?;
+    let mut reader = Reader {
+        set: shards,
+        mode: layout.mode,
+        read: Vec::new(),
+    };
+    let model = read_encoder(&mut reader, layout)?;
+    reader.finish()?;
+    Ok(model)
+}
+
 fn read_encoder(
     r: &mut Reader<'_, '_>,
     layout: &EncoderLayout,
 ) -> Result<EncoderModel, EncoderError> {
     let c = &layout.config;
     c.validate()?;
+    if c.arch == EncoderArch::RedeyeBaseV1 {
+        return read_redeye_base(r, layout);
+    }
     let (h, inter) = (c.hidden_size, c.intermediate_size);
     let modern = c.arch == EncoderArch::ModernBert;
     let b = layout.linear_bias;
