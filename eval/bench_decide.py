@@ -277,7 +277,7 @@ def run_case(
     deep_kit: str | None,
     case: dict[str, Any],
     *,
-    temperature: float,
+    temperature: float | None,
     abstain_below: float | None,
     min_margin: float | None,
     threads: int,
@@ -301,10 +301,11 @@ def run_case(
             exe, "decide", "-",
             "--kit", kit,
             "--questions-json", q_path,
-            "--temperature", str(temperature),
             "--threads", str(threads),
             "--json",
         ]
+        if temperature is not None:
+            cmd.extend(["--temperature", str(temperature)])
         if deep_kit:
             cmd.extend(["--deep-kit", deep_kit])
         if case.get("task"):
@@ -333,7 +334,7 @@ def main() -> None:
     ap.add_argument("--suite", type=pathlib.Path, default=None, help="Path to standardized JSONL benchmark suite")
     ap.add_argument("--hf-when2call", action="store_true", help="Load public `nvidia/When2Call` slice from HuggingFace")
     ap.add_argument("--limit", type=int, default=100)
-    ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--temperature", type=float, default=None, help="Optional override temperature (>= kit pinned decide.json floor; default uses kit pin)")
     ap.add_argument("--abstain-below", type=float, default=None)
     ap.add_argument("--min-margin", type=float, default=None)
     ap.add_argument("--threads", type=int, default=8)
@@ -424,7 +425,7 @@ def main() -> None:
         "kit": args.kit,
         "deep_kit": args.deep_kit,
         "n_cases": len(cases),
-        "temperature": args.temperature,
+        "temperature": round(float(r1.get("temperature", args.temperature or 1.0)), 4),
         "accuracy": round(sum(correct_flags) / len(correct_flags), 4),
         "ece_10bin": round(ece, 4),
         "abstain_precision": round(prec, 4),
