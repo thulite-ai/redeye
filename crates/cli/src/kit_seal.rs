@@ -737,6 +737,14 @@ pub(crate) fn seal_v4_kit(
     if let Some(xj) = &xray_json_bytes {
         push_sum("xray.json", xj);
     }
+    for opt_name in ["decide.json", "drift.json", "intent.json"] {
+        let opt_path = dir.join(opt_name);
+        if opt_path.is_file() {
+            let bytes = read_regular_file(&opt_path)
+                .map_err(|e| format!("cannot read {opt_name}: {e}"))?;
+            push_sum(opt_name, &bytes);
+        }
+    }
 
     // Atomically write model_card_v4.bin and SHA256SUMS (refusing symlinks).
     write_bytes_atomic_no_backup(&dir.join(CARD_V4), &card_bytes)?;

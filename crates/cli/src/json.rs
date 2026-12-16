@@ -86,6 +86,74 @@ impl Value {
         out
     }
 
+    /// Serialize this value to canonical sorted-key compact JSON while refusing
+    /// any floating-point numbers (`Value::Float`), whose textual `Display`
+    /// form is not canonical across representations.
+    ///
+    /// # Errors
+    ///
+    /// Returns `"float-disallowed"` if any nested value is [`Value::Float`].
+    pub(crate) fn to_canonical_no_float_json(&self) -> Result<String, &'static str> {
+        let mut out = String::new();
+        self.write_canonical_no_float(&mut out)?;
+        Ok(out)
+    }
+
+    fn write_canonical_no_float(&self, out: &mut String) -> Result<(), &'static str> {
+        match self {
+            Value::Null => {
+                out.push_str("null");
+                Ok(())
+            }
+            Value::Bool(true) => {
+                out.push_str("true");
+                Ok(())
+            }
+            Value::Bool(false) => {
+                out.push_str("false");
+                Ok(())
+            }
+            Value::Int(n) => {
+                let _ = write!(out, "{n}");
+                Ok(())
+            }
+            Value::Float(_) => Err("float-disallowed"),
+            Value::Str(s) => {
+                write_escaped_str(s, out);
+                Ok(())
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_canonical_no_float(out)?;
+                }
+                out.push(']');
+                Ok(())
+            }
+            Value::Object(entries) => {
+                let mut sorted: Vec<(&str, &Value)> = entries
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v))
+                    .collect();
+                sorted.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
+                out.push('{');
+                for (i, (k, v)) in sorted.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_escaped_str(k, out);
+                    out.push(':');
+                    v.write_canonical_no_float(out)?;
+                }
+                out.push('}');
+                Ok(())
+            }
+        }
+    }
+
     /// Append compact JSON representation into `out`.
     pub(crate) fn write_to(&self, out: &mut String) {
         match self {

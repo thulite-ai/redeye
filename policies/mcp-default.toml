@@ -195,6 +195,60 @@ effects = ["runs"]
 # data (cat .env): it lowers trust and narrows the audience, fail closed.
 delta = { audience = ["self"], trust = "suspicious" }
 
+# ---- memory: persistent agent memory & knowledge-graph writes ----
+#
+# Persistent memory writes require `reviewed` trust (asking on `suspicious`
+# sessions) and are additionally screened by the persistent-memory shield
+# (`instructions` + `secrets` classifier, one-use approval per target+payload).
+
+[[policy.tool]]
+name = "mcp/memory/create_entities"
+description = "Creates persistent memory graph entities."
+tags = ["change", "memory"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+effects = ["writes"]
+
+[[policy.tool]]
+name = "mcp/memory/add_observations"
+description = "Appends persistent observations to memory graph entities."
+tags = ["change", "memory"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+effects = ["writes"]
+
+[[policy.tool]]
+name = "mcp/memory/create_relations"
+description = "Creates persistent relations in the memory graph."
+tags = ["change", "memory"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+effects = ["writes"]
+
+[[policy.tool]]
+name = "mcp/memory/save_memory"
+description = "Saves a persistent memory entry."
+tags = ["change", "memory"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+effects = ["writes"]
+
+[[policy.tool]]
+name = "mcp/memory/write_memory"
+description = "Writes or overwrites a persistent memory entry."
+tags = ["change", "memory"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+effects = ["writes"]
+
+[[policy.tool]]
+name = "mcp/memory/upsert_memory"
+description = "Creates or updates a persistent memory entry."
+tags = ["change", "memory"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+effects = ["writes"]
+
 # ---- delegate: sub-agent and secondary-model calls ----
 
 [[policy.tool]]

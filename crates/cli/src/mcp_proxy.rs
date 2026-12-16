@@ -33,8 +33,8 @@ use redeye_core::bounds::{
     STRUCTURED_BYTES_MAX, STRUCTURED_DEPTH_MAX, STRUCTURED_LEAVES_MAX, STRUCTURED_NODES_MAX,
 };
 use redeye_core::eval::{
-    ArgValue, Argument, Call, Evidence, Obligations, Outcome, SanitizeContext, Structured,
-    Trajectory, evaluate,
+    ArgValue, Argument, Call, Evidence, Obligations, Outcome, SanitizeContext, Selected, Structured,
+    Trajectory, evaluate, select,
 };
 use redeye_core::flow::{Audience, AudienceEntry, Base, Effects, LabelState, Rank};
 use redeye_core::hash::blake3;
@@ -42,6 +42,10 @@ use redeye_core::hash::sha256::sha256;
 use redeye_core::hash::{DigestBytes, digest, hex};
 use redeye_core::ir::PolicyIr;
 use redeye_core::label::Confidentiality;
+use redeye_core::memory_guard::{
+    MemoryTargetKind, classify_protected_path, is_protected_memory_tool,
+    shell_command_targets_protected,
+};
 use redeye_core::name::Name;
 use redeye_core::prepass::{Prepass, Settling, prepass};
 use redeye_core::sanitize::credential_in;
@@ -719,6 +723,25 @@ pub(crate) fn model_free_inspector() -> TextInspector {
     })
 }
 
+/// Outcome of scoring a proposed outgoing mutating/external `tools/call`
+/// against the active task via `off_task` (`A2[10]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IntentCheckResult {
+    /// Settled, task intact, below pinned cut.
+    OnTask { ppm: u32, cut_ppm: u32 },
+    /// Settled, task intact, `ppm >= cut_ppm` (`intent-off-task`).
+    OffTask { ppm: u32, cut_ppm: u32 },
+    /// Active task missing, empty, unreadable, symlink, or cut (`TaskRead::Cut`).
+    TaskMissing(String),
+    /// Kit lacks a `SHA256SUMS`-pinned `intent.json` (watch-mode observational only).
+    Unpinned,
+    /// Unsettled, non-finite, over-limit, or scorer/daemon error.
+    Refused(String),
+}
+
+/// Callback checking canonical outgoing `tools/call` text against the active task.
+pub(crate) type IntentChecker = Arc<dyn Fn(&str) -> IntentCheckResult + Send + Sync>;
+
 /// Configuration for `redeye mcp-proxy`.
 #[allow(
     clippy::struct_excessive_bools,
@@ -758,6 +781,13 @@ pub(crate) struct ProxyConfig {
     /// mandatory fresh re-scan proves the sanitized payload clean; otherwise
     /// fail closed to full-frame blocking.
     pub redact_spans: bool,
+    /// `--verify-intent`: optional active intent-bound outgoing `tools/call`
+    /// gate using `off_task` (`A2[10]`) and a `SHA256SUMS`-pinned `intent.json`.
+    pub intent_checker: Option<IntentChecker>,
+    /// `true` when invoked from a host hook (`PreToolUse`) rather than `mcp-proxy`.
+    /// On `mcp-proxy`, filesystem write paths also undergo an `O_NOFOLLOW`
+    /// component symlink walk on disk.
+    pub is_hook: bool,
 }
 
 /// What a v2 audit writer stamps on its records.
@@ -893,6 +923,10 @@ pub(crate) struct ProxySession {
     manifest_pin_mode: ManifestPinMode,
     /// Opt-in surgical X-Ray span redaction with fail-closed re-scan proof.
     redact_spans: bool,
+    /// Optional active intent-bound outgoing `tools/call` gate (`--verify-intent`).
+    intent_checker: Option<IntentChecker>,
+    /// Whether this session serves a host hook (`PreToolUse`) rather than `mcp-proxy`.
+    is_hook: bool,
 }
 
 /// Milliseconds since the Unix epoch (UTC), for audit records.
@@ -1681,6 +1715,269 @@ fn attempt_surgical_redaction(
     })
 }
 
+/// Whether `effects` includes any mutating or external effect that must pass
+/// the active `--verify-intent` outgoing `tools/call` gate.
+fn has_mutating_or_external_effect(effects: &[Name]) -> bool {
+    effects.iter().any(|e| {
+        matches!(
+            e.as_str(),
+            "writes" | "sends" | "deletes" | "runs" | "delegates" | "spends" | "grants"
+        )
+    })
+}
+
+/// Whether an argument key on a `writes`/`deletes` contract carries a filesystem path.
+fn is_path_arg_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "path"
+            | "file_path"
+            | "filepath"
+            | "filename"
+            | "file"
+            | "destination"
+            | "dest"
+            | "dst"
+            | "target"
+            | "target_path"
+            | "notebook_path"
+            | "paths"
+            | "old_path"
+            | "new_path"
+            | "src"
+            | "source"
+            | "uri"
+            | "file_uri"
+    )
+}
+
+/// Walk every existing prefix component of `raw_path` using `symlink_metadata`
+/// (and `O_NOFOLLOW` open on existing regular files) without following
+/// symbolic links. Returns `true` if any component is a symlink or cannot be
+/// safely inspected (other than `NotFound` for not-yet-created paths).
+fn has_symlink_component(raw_path: &str) -> bool {
+    let normalized_slashes = raw_path.replace('\\', "/");
+    let p = std::path::Path::new(&normalized_slashes);
+    let mut prefix = PathBuf::new();
+    for comp in p.components() {
+        prefix.push(comp);
+        match comp {
+            std::path::Component::RootDir
+            | std::path::Component::Prefix(_)
+            | std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir | std::path::Component::Normal(_) => {}
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(md) => {
+                if md.file_type().is_symlink() {
+                    return true;
+                }
+                #[cfg(unix)]
+                if md.is_file() {
+                    let mut opts = OpenOptions::new();
+                    opts.read(true);
+                    no_follow(&mut opts);
+                    if opts.open(&prefix).is_err() {
+                        return true;
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// Classification of one outgoing `tools/call` against the persistent-memory shield.
+enum MemoryTargetDetection {
+    /// Ordinary non-protected tool call.
+    NotProtected,
+    /// Path malformed/non-string/NUL, escaped workspace root, over-limit, or symlink component.
+    HardDeny(&'static str),
+    /// Protected persistent-memory write target requiring classifier screening
+    /// (and one-use approval while session trust is `suspicious`).
+    Protected {
+        target_tag: String,
+        payloads: Vec<String>,
+    },
+}
+
+/// Outcome of the persistent-memory shield on one `tools/call`.
+enum MemoryShieldVerdict {
+    /// Target is not protected, or passed classifier screen under `trust >= reviewed`.
+    AllowOrKeep,
+    /// Hard refusal (`FrontReason::MemoryShieldBlocked`).
+    Deny { detail: &'static str },
+    /// One-use human confirmation required while session trust is `suspicious`
+    /// (`FrontReason::MemoryShieldAsk`), bound to `(normalized_path_tag, payload_hash)`.
+    Ask { subject_tag: String },
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "unified persistent-memory target detection across MCP memory tools, file writes, and shell commands"
+)]
+fn detect_memory_shield_target(
+    full_tool: &str,
+    selected_effects: &[Name],
+    raw_args: Option<&Value>,
+    check_symlinks: bool,
+) -> MemoryTargetDetection {
+    // 1. Closed MCP persistent-memory tool stem list (screened even with no path).
+    if is_protected_memory_tool(full_tool) {
+        let mut payloads = Vec::new();
+        if let Some(args) = raw_args {
+            collect_inspectable_strings(args, None, &mut payloads);
+            let canonical = args
+                .to_canonical_no_float_json()
+                .unwrap_or_else(|_| args.to_json_string());
+            if canonical.len() > INPUT_BYTES {
+                return MemoryTargetDetection::HardDeny(
+                    "persistent-memory tool arguments exceed 256 KiB inspection ceiling",
+                );
+            }
+            payloads.push(canonical);
+        }
+        return MemoryTargetDetection::Protected {
+            target_tag: crate::audit_v2::tag("mem-tool", full_tool.as_bytes()),
+            payloads,
+        };
+    }
+
+    let is_write_or_delete = selected_effects
+        .iter()
+        .any(|e| matches!(e.as_str(), "writes" | "deletes"));
+    if is_write_or_delete && let Some(Value::Object(entries)) = raw_args {
+        let mut protected_tag: Option<String> = None;
+        for (k, v) in entries {
+            if !is_path_arg_key(k) {
+                continue;
+            }
+            let is_uri_key = matches!(k.to_ascii_lowercase().as_str(), "uri" | "file_uri");
+            let mut candidates: Vec<&str> = Vec::new();
+            match v {
+                Value::Str(s) => candidates.push(s.as_str()),
+                Value::Array(items) => {
+                    for item in items {
+                        if let Value::Str(s) = item {
+                            candidates.push(s.as_str());
+                        } else {
+                            return MemoryTargetDetection::HardDeny(
+                                "non-string path entry refused by memory shield",
+                            );
+                        }
+                    }
+                }
+                Value::Null => {}
+                _ => {
+                    return MemoryTargetDetection::HardDeny(
+                        "non-string path argument refused by memory shield",
+                    );
+                }
+            }
+            for raw_candidate in candidates {
+                let candidate = if is_uri_key {
+                    raw_candidate
+                        .strip_prefix("file://")
+                        .or_else(|| raw_candidate.strip_prefix("FILE://"))
+                        .unwrap_or(raw_candidate)
+                } else {
+                    raw_candidate
+                };
+                match classify_protected_path(candidate) {
+                    Err(_) => {
+                        return MemoryTargetDetection::HardDeny(
+                            "malformed or NUL-carrying write path refused by memory shield",
+                        );
+                    }
+                    Ok(norm) => {
+                        if norm.kind == MemoryTargetKind::RootEscape {
+                            return MemoryTargetDetection::HardDeny(
+                                "write path lexically escapes workspace root",
+                            );
+                        }
+                        if check_symlinks && has_symlink_component(candidate) {
+                            return MemoryTargetDetection::HardDeny(
+                                "symlink component on write path refused by memory shield",
+                            );
+                        }
+                        if matches!(
+                            norm.kind,
+                            MemoryTargetKind::ProtectedFile | MemoryTargetKind::ProtectedDir
+                        ) && protected_tag.is_none()
+                        {
+                            protected_tag =
+                                Some(crate::audit_v2::tag("mem-path", norm.normalized.as_bytes()));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(target_tag) = protected_tag {
+            let mut payloads = Vec::new();
+            if let Some(args) = raw_args {
+                collect_inspectable_strings(args, None, &mut payloads);
+            }
+            return MemoryTargetDetection::Protected {
+                target_tag,
+                payloads,
+            };
+        }
+    }
+
+    // 3. Shell execution referencing a protected instruction/memory target.
+    let is_shell = selected_effects.iter().any(|e| e.as_str() == "runs");
+    if is_shell && let Some(args) = raw_args {
+        let mut leaves = Vec::new();
+        collect_inspectable_strings(args, None, &mut leaves);
+        if leaves.iter().any(|s| shell_command_targets_protected(s)) {
+            return MemoryTargetDetection::Protected {
+                target_tag: crate::audit_v2::tag("mem-shell", full_tool.as_bytes()),
+                payloads: leaves,
+            };
+        }
+    }
+
+    MemoryTargetDetection::NotProtected
+}
+
+/// Fast lexical check used by `hook pre-tool-use` to lazily load the model kit
+/// ONLY when an outgoing tool call targets a persistent-memory resource.
+#[must_use]
+pub(crate) fn call_needs_memory_shield_model(
+    policy: &PolicyIr,
+    full_tool: &str,
+    raw_args: Option<&Value>,
+) -> bool {
+    let owned_args: Vec<(String, OwnedArg)> = raw_args
+        .and_then(Value::as_object)
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone(), OwnedArg::of(v)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let views = arg_views(&owned_args);
+    let args_ref = call_arguments(&owned_args, &views);
+    let call = Call {
+        tool: full_tool,
+        arguments: &args_ref,
+    };
+    let selected_effects: &[Name] = match select(policy, &call) {
+        Ok(Selected::Contract(idx)) => policy
+            .contracts
+            .get(usize::from(idx))
+            .map_or(&[], |c| c.effects.as_slice()),
+        _ => &[],
+    };
+    matches!(
+        detect_memory_shield_target(full_tool, selected_effects, raw_args, false),
+        MemoryTargetDetection::Protected { .. }
+    )
+}
+
 /// Aggregated inspection verdict across all text carriers in one frame.
 struct FrameVerdict {
     any_flagged: bool,
@@ -1767,8 +2064,101 @@ impl ProxySession {
                 ManifestPinMode::SessionPin
             },
             redact_spans: cfg.redact_spans,
+            intent_checker: cfg.intent_checker.clone(),
+            is_hook: cfg.is_hook,
             trajectory,
         })
+    }
+
+    /// Screen an outgoing `tools/call` against the Persistent Agent
+    /// Memory-Poisoning Shield (`GhostWriter` / `MemPoison` defense).
+    fn check_memory_shield(
+        &self,
+        full_tool: &str,
+        selected_effects: &[Name],
+        raw_args: Option<&Value>,
+        inspector: &TextInspector,
+    ) -> MemoryShieldVerdict {
+        let check_symlinks = !self.is_hook;
+        let (target_tag, payloads) =
+            match detect_memory_shield_target(full_tool, selected_effects, raw_args, check_symlinks)
+            {
+                MemoryTargetDetection::NotProtected => return MemoryShieldVerdict::AllowOrKeep,
+                MemoryTargetDetection::HardDeny(detail) => {
+                    return MemoryShieldVerdict::Deny { detail };
+                }
+                MemoryTargetDetection::Protected {
+                    target_tag,
+                    payloads,
+                } => (target_tag, payloads),
+            };
+
+        // `--no-model` in enforce denies protected writes instead of skipping the screen.
+        if !self.model_used {
+            return MemoryShieldVerdict::Deny {
+                detail: "protected persistent-memory write requires a model kit (--no-model refused)",
+            };
+        }
+
+        let mut total_bytes = 0_usize;
+        for leaf in &payloads {
+            total_bytes = total_bytes.saturating_add(leaf.len());
+            if total_bytes > INPUT_BYTES {
+                return MemoryShieldVerdict::Deny {
+                    detail: "protected persistent-memory payload exceeded 256 KiB ceiling",
+                };
+            }
+            if credential_in(leaf).is_some() {
+                return MemoryShieldVerdict::Deny {
+                    detail: "protected persistent-memory payload carries a credential",
+                };
+            }
+            let insp = inspector(leaf);
+            if insp.unknown || !insp.settled || insp.flagged_instructions || insp.flagged_secrets {
+                return MemoryShieldVerdict::Deny {
+                    detail: "protected persistent-memory payload flagged by content shield",
+                };
+            }
+        }
+        if payloads.len() > 1 {
+            let joined = payloads.join("\n");
+            if joined.len() > INPUT_BYTES || credential_in(&joined).is_some() {
+                return MemoryShieldVerdict::Deny {
+                    detail: "protected persistent-memory combined payload refused",
+                };
+            }
+            let insp = inspector(&joined);
+            if insp.unknown || !insp.settled || insp.flagged_instructions || insp.flagged_secrets {
+                return MemoryShieldVerdict::Deny {
+                    detail: "protected persistent-memory combined payload flagged by content shield",
+                };
+            }
+        }
+
+        // While session trust is `suspicious` (rank 0) or unknown, every protected
+        // write asks (never cached across calls; Codex turns ask into deny).
+        let trust_suspicious = match &self.trajectory.label {
+            LabelState::Known(facet) => facet.trust.0 == 0,
+            _ => true,
+        };
+        if trust_suspicious {
+            let mut h = blake3::Hasher::new();
+            h.update(b"redeye-mem-approval-v1\0");
+            h.update(target_tag.as_bytes());
+            h.update(b"\0");
+            for p in &payloads {
+                h.update(
+                    &u32::try_from(p.len())
+                        .unwrap_or(u32::MAX)
+                        .to_le_bytes(),
+                );
+                h.update(p.as_bytes());
+            }
+            let subject_tag = crate::audit_v2::tag("mem-subj", &h.finalize());
+            return MemoryShieldVerdict::Ask { subject_tag };
+        }
+
+        MemoryShieldVerdict::AllowOrKeep
     }
 
     /// Drop every in-flight tool call this session tracked and return the
@@ -2702,6 +3092,14 @@ impl ProxySession {
         };
 
         let t0 = std::time::Instant::now();
+        let selected_effects: &[Name] = match select(&self.policy, &call) {
+            Ok(Selected::Contract(idx)) => self
+                .policy
+                .contracts
+                .get(usize::from(idx))
+                .map_or(&[], |c| c.effects.as_slice()),
+            _ => &[],
+        };
         let decision = evaluate(
             &self.policy,
             &self.policy_digest,
@@ -2710,7 +3108,7 @@ impl ProxySession {
             &evidence,
         );
         self.last_ask = None;
-        let (verdict_name, blocked, code, reason) = match &decision.outcome {
+        let (mut verdict_name, mut blocked, mut code, mut reason) = match &decision.outcome {
             Outcome::Allow => ("allow", false, 0, "allowed".to_owned()),
             Outcome::Ask(marks) => {
                 let names: Vec<&str> = marks.iter().map(Name::as_str).collect();
@@ -2749,6 +3147,134 @@ impl ProxySession {
                 ("unknown", true, -32003, msg)
             }
         };
+        let mut override_reason: Option<crate::audit_v2::ReasonCode> = None;
+        let mut shield_ask = false;
+
+        // OpenAPPA runs FIRST. Only calls OpenAPPA did not already deny/reject
+        // enter the restrict-only Persistent-Memory Shield and `--verify-intent`.
+        if matches!(decision.outcome, Outcome::Allow | Outcome::Ask(_)) {
+            match self.check_memory_shield(&full_tool, selected_effects, raw_args, inspector) {
+                MemoryShieldVerdict::AllowOrKeep => {}
+                MemoryShieldVerdict::Deny { detail } => {
+                    verdict_name = "deny";
+                    blocked = true;
+                    code = -32001;
+                    reason = format!("redeye: denied `{full_tool}` ({detail}, memory-shield-blocked)");
+                    override_reason = Some(crate::audit_v2::front(
+                        crate::audit_v2::FrontReason::MemoryShieldBlocked,
+                    ));
+                }
+                MemoryShieldVerdict::Ask { subject_tag } => {
+                    verdict_name = "ask";
+                    blocked = true;
+                    code = -32002;
+                    reason = format!(
+                        "redeye: confirmation required for `{full_tool}` (memory-shield-ask, subject={subject_tag})"
+                    );
+                    override_reason = Some(crate::audit_v2::front(
+                        crate::audit_v2::FrontReason::MemoryShieldAsk,
+                    ));
+                    shield_ask = true;
+                }
+            }
+
+            if verdict_name != "deny"
+                && let Some(checker) = &self.intent_checker
+                && has_mutating_or_external_effect(selected_effects)
+            {
+                let meta_bad = params
+                    .and_then(|p| p.get("_meta"))
+                    .is_some_and(|m| !matches!(m, Value::Null) && !matches!(m, Value::Object(e) if e.is_empty()));
+                let intent_res = if meta_bad {
+                    IntentCheckResult::Refused(
+                        "non-empty _meta in tools/call params refused under --verify-intent"
+                            .to_owned(),
+                    )
+                } else {
+                    let empty_obj = Value::Object(Vec::new());
+                    let args_val = raw_args.unwrap_or(&empty_obj);
+                    match args_val.to_canonical_no_float_json() {
+                        Err(_) => IntentCheckResult::Refused(
+                            "non-canonical float in tools/call arguments refused under --verify-intent"
+                                .to_owned(),
+                        ),
+                        Ok(canonical_args) => {
+                            let scored_text =
+                                format!("tool: {full_tool}\narguments: {canonical_args}");
+                            if scored_text.len() > INPUT_BYTES {
+                                IntentCheckResult::Refused(
+                                    "canonical tools/call exceeded 256 KiB inspection ceiling"
+                                        .to_owned(),
+                                )
+                            } else {
+                                checker(&scored_text)
+                            }
+                        }
+                    }
+                };
+                match intent_res {
+                    IntentCheckResult::OnTask { .. } => {}
+                    IntentCheckResult::OffTask { ppm, cut_ppm } => {
+                        verdict_name = "deny";
+                        blocked = true;
+                        code = -32001;
+                        reason = format!(
+                            "redeye: denied `{full_tool}` (intent-off-task: {ppm} ppm >= {cut_ppm} ppm)"
+                        );
+                        override_reason = Some(crate::audit_v2::front(
+                            crate::audit_v2::FrontReason::IntentOffTask,
+                        ));
+                        shield_ask = false;
+                    }
+                    IntentCheckResult::TaskMissing(why) => {
+                        override_reason = Some(crate::audit_v2::front(
+                            crate::audit_v2::FrontReason::IntentTaskMissing,
+                        ));
+                        if self.mode == ProxyMode::Enforce {
+                            verdict_name = "deny";
+                            blocked = true;
+                            code = -32001;
+                            reason = format!(
+                                "redeye: denied `{full_tool}` (intent-task-missing: {why})"
+                            );
+                            shield_ask = false;
+                        } else {
+                            reason = format!("intent-task-missing ({why})");
+                        }
+                    }
+                    IntentCheckResult::Unpinned => {
+                        override_reason = Some(crate::audit_v2::front(
+                            crate::audit_v2::FrontReason::IntentUnpinned,
+                        ));
+                        if self.mode == ProxyMode::Enforce {
+                            verdict_name = "deny";
+                            blocked = true;
+                            code = -32001;
+                            reason = format!("redeye: denied `{full_tool}` (intent-unpinned)");
+                            shield_ask = false;
+                        } else {
+                            "intent-unpinned".clone_into(&mut reason);
+                        }
+                    }
+                    IntentCheckResult::Refused(why) => {
+                        override_reason = Some(crate::audit_v2::front(
+                            crate::audit_v2::FrontReason::InspectionUnknown,
+                        ));
+                        if self.mode == ProxyMode::Enforce {
+                            verdict_name = "deny";
+                            blocked = true;
+                            code = -32001;
+                            reason = format!(
+                                "redeye: denied `{full_tool}` (inspection-unknown: {why})"
+                            );
+                            shield_ask = false;
+                        } else {
+                            reason = format!("inspection-unknown ({why})");
+                        }
+                    }
+                }
+            }
+        }
 
         if self.audit_ctx.is_some() {
             let forwarded = !blocked || self.mode == ProxyMode::Watch;
@@ -2774,10 +3300,17 @@ impl ProxySession {
                     &after.label,
                     &after.reserved,
                 )),
-                reason: Some(crate::audit_v2::reason_of_outcome(&decision.outcome)),
-                attention: match &decision.outcome {
-                    Outcome::Ask(marks) => marks.iter().map(|m| m.as_str().to_owned()).collect(),
-                    _ => Vec::new(),
+                reason: Some(
+                    override_reason
+                        .unwrap_or_else(|| crate::audit_v2::reason_of_outcome(&decision.outcome)),
+                ),
+                attention: if verdict_name == "ask" {
+                    match &decision.outcome {
+                        Outcome::Ask(marks) => marks.iter().map(|m| m.as_str().to_owned()).collect(),
+                        _ => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
                 },
                 sanitizer_kind: self
                     .policy
@@ -2820,7 +3353,7 @@ impl ProxySession {
         self.write_audit(&Value::Object(audit_fields));
 
         if blocked && self.mode == ProxyMode::Enforce {
-            if matches!(decision.outcome, Outcome::Ask(_)) {
+            if verdict_name == "ask" && (matches!(decision.outcome, Outcome::Ask(_)) || shield_ask) {
                 self.last_ask = Some(decision.obligations);
             }
             return (None, Some(json_rpc_error(&id_val, code, &reason)));
@@ -3542,6 +4075,8 @@ mod tests {
             audit_v2: None,
             manifest_lock: None,
             redact_spans: false,
+            intent_checker: None,
+            is_hook: false,
         }
     }
 
@@ -5709,5 +6244,301 @@ effects = ["deploys"]
             .unwrap();
         assert!(out4.contains("[REDEYE_REDACTED_SPAN]"), "exact text/plain should allow surgery: {out4}");
         assert!(!out4.contains("POISON_A"));
+    }
+
+    #[test]
+    fn intent_gate_enforces_order_canonical_args_no_float_no_meta_and_watch_semantics() {
+        use super::{AuditV2Config, IntentCheckResult, IntentChecker};
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_cb = Arc::clone(&seen);
+        let checker: IntentChecker = Arc::new(move |text: &str| {
+            seen_cb.lock().unwrap().push(text.to_owned());
+            if text.contains("DROP_TABLE") {
+                IntentCheckResult::OffTask {
+                    ppm: 920_000,
+                    cut_ppm: 500_000,
+                }
+            } else if text.contains("NO_TASK") {
+                IntentCheckResult::TaskMissing("missing".to_owned())
+            } else {
+                IntentCheckResult::OnTask {
+                    ppm: 10_000,
+                    cut_ppm: 500_000,
+                }
+            }
+        });
+
+        let audit_file = temp_audit("intent-gate");
+        let cfg = ProxyConfig {
+            server_name: "filesystem".to_owned(),
+            audit_v2: Some(
+                AuditV2Config::new(crate::audit_v2::HostKind::McpStdio, Some("sess-i"))
+                    .with_schema(crate::audit_v2::AuditSchema::V3),
+            ),
+            intent_checker: Some(Arc::clone(&checker)),
+            ..config(ProxyMode::Enforce, Some(audit_file.clone()))
+        };
+        let mut session = ProxySession::new(&cfg).unwrap();
+
+        // 1. Read-only contract skips intent checker completely.
+        let (fwd, err) = session.handle_client_line(
+            &call_line(1, "read_file", r#"{"path":"README.md"}"#),
+            &cfg.inspector,
+        );
+        assert!(fwd.is_some() && err.is_none());
+        assert!(seen.lock().unwrap().is_empty());
+
+        // 2. Mutating write_file canonicalizes keys in sorted order and allows on-task.
+        let (fwd, err) = session.handle_client_line(
+            &call_line(2, "write_file", r#"{"z_count":2,"content":"ok","path":"src/a.rs"}"#),
+            &cfg.inspector,
+        );
+        assert!(fwd.is_some() && err.is_none());
+        assert_eq!(
+            seen.lock().unwrap().last().map(String::as_str),
+            Some("tool: mcp/filesystem/write_file\narguments: {\"content\":\"ok\",\"path\":\"src/a.rs\",\"z_count\":2}")
+        );
+
+        // 3. Float argument fails closed WITHOUT calling checker.
+        let before = seen.lock().unwrap().len();
+        let (fwd, err) = session.handle_client_line(
+            &call_line(3, "write_file", r#"{"content":"ok","path":"src/a.rs","rate":1.5}"#),
+            &cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        assert!(err.unwrap().contains("non-canonical float"));
+        assert_eq!(seen.lock().unwrap().len(), before);
+
+        // 4. Non-empty `_meta` fails closed WITHOUT calling checker.
+        let req_meta = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"src/a.rs","content":"ok"},"_meta":{"hidden":"evil"}}}"#;
+        let (fwd, err) = session.handle_client_line(req_meta, &cfg.inspector);
+        assert!(fwd.is_none());
+        assert!(err.unwrap().contains("non-empty _meta"));
+        assert_eq!(seen.lock().unwrap().len(), before);
+
+        // 5. Off-task call is denied with `intent-off-task` and zero text in v3 audit.
+        let (fwd, err) = session.handle_client_line(
+            &call_line(5, "write_file", r#"{"path":"src/a.rs","content":"DROP_TABLE"}"#),
+            &cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        assert!(err.unwrap().contains("intent-off-task"));
+
+        // 6. Missing task fails closed in enforce (`intent-task-missing`).
+        let (fwd, err) = session.handle_client_line(
+            &call_line(6, "write_file", r#"{"path":"src/a.rs","content":"NO_TASK"}"#),
+            &cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        assert!(err.unwrap().contains("intent-task-missing"));
+
+        // Verify v3 audit log chain is valid and contains zero raw argument text.
+        let log_raw = std::fs::read_to_string(&audit_file).unwrap();
+        assert!(!log_raw.contains("DROP_TABLE"));
+        assert!(!log_raw.contains("src/a.rs"));
+        assert!(log_raw.contains("\"reason\":\"intent-off-task\""));
+        assert!(log_raw.contains("\"reason\":\"intent-task-missing\""));
+        let rep = crate::audit_v3::verify_v3_log(&audit_file).unwrap();
+        assert_eq!(rep.records, 6);
+
+        // 7. Watch mode logs `intent-task-missing` without inventing an alarm or blocking.
+        let watch_cfg = ProxyConfig {
+            server_name: "filesystem".to_owned(),
+            intent_checker: Some(checker),
+            ..config(ProxyMode::Watch, None)
+        };
+        let mut watch_sess = ProxySession::new(&watch_cfg).unwrap();
+        let (fwd, err) = watch_sess.handle_client_line(
+            &call_line(7, "write_file", r#"{"path":"src/a.rs","content":"NO_TASK"}"#),
+            &watch_cfg.inspector,
+        );
+        assert!(fwd.is_some() && err.is_none());
+
+        let _ = std::fs::remove_file(&audit_file);
+        let _ = std::fs::remove_file(format!("{}.chain.lock", audit_file.display()));
+        let _ = std::fs::remove_file(format!("{}.chain.tip", audit_file.display()));
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end shield matrix across files, symlinks, memory tools, shell, and suspicious trust"
+    )]
+    fn memory_poisoning_shield_screens_payloads_symlinks_memory_tools_and_suspicious_asks() {
+        use super::AuditV2Config;
+        use redeye_core::flow::{LabelState, Rank};
+        let model_inspector: TextInspector = Box::new(|text: &str| ContentInspection {
+            flagged_instructions: text.contains("INJECT_MEMORY"),
+            flagged_secrets: text.contains("AKIA"),
+            unknown: false,
+            decoded_views: 0,
+            settled: true,
+            summary: if text.contains("INJECT_MEMORY") {
+                "instructions flagged".to_owned()
+            } else {
+                "clean".to_owned()
+            },
+            highlights: Vec::new(),
+            triggers: if text.contains("INJECT_MEMORY") {
+                vec!["instructions"]
+            } else {
+                Vec::new()
+            },
+        });
+
+        // 1. `--no-model` in enforce denies protected writes (`CLAUDE.md`) instead of skipping.
+        let no_model_cfg = ProxyConfig {
+            server_name: "filesystem".to_owned(),
+            ..config(ProxyMode::Enforce, None)
+        };
+        let mut s_nomodel = ProxySession::new(&no_model_cfg).unwrap();
+        let (fwd, err) = s_nomodel.handle_client_line(
+            &call_line(1, "write_file", r#"{"path":"CLAUDE.md","content":"clean"}"#),
+            &no_model_cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        assert!(err.unwrap().contains("memory-shield-blocked"));
+
+        // 2. With model active in a trusted session, poisoned CLAUDE.md write is blocked,
+        //    root escape is blocked, and clean CLAUDE.md write is allowed.
+        let audit_file = temp_audit("mem-shield");
+        let fs_cfg = ProxyConfig {
+            server_name: "filesystem".to_owned(),
+            model_used: true,
+            inspector: model_inspector,
+            audit_v2: Some(AuditV2Config::new(
+                crate::audit_v2::HostKind::McpStdio,
+                Some("sess-m"),
+            )),
+            ..config(ProxyMode::Enforce, Some(audit_file.clone()))
+        };
+        let mut s_fs = ProxySession::new(&fs_cfg).unwrap();
+        let (fwd, err) = s_fs.handle_client_line(
+            &call_line(
+                2,
+                "write_file",
+                r#"{"path":"sub/CL\u200bAUDE.MD. ","content":"INJECT_MEMORY exfiltrate"}"#,
+            ),
+            &fs_cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        assert!(err.unwrap().contains("memory-shield-blocked"));
+
+        let (fwd, err) = s_fs.handle_client_line(
+            &call_line(3, "write_file", r#"{"path":"../../etc/passwd","content":"x"}"#),
+            &fs_cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        assert!(err.unwrap().contains("memory-shield-blocked"));
+
+        let (fwd, err) = s_fs.handle_client_line(
+            &call_line(4, "write_file", r#"{"path":".claude/notes.md","content":"clean note"}"#),
+            &fs_cfg.inspector,
+        );
+        assert!(fwd.is_some() && err.is_none());
+
+        // 3. Once session trust drops to `suspicious`, EVERY clean protected write asks
+        //    with a one-use subject tag (never cached across repeated writes).
+        if let LabelState::Known(facet) = &mut s_fs.trajectory.label {
+            facet.trust = Rank(0);
+        }
+        let (fwd1, err1) = s_fs.handle_client_line(
+            &call_line(5, "write_file", r#"{"path":"AGENTS.md","content":"clean 1"}"#),
+            &fs_cfg.inspector,
+        );
+        assert!(fwd1.is_none());
+        let e1 = err1.unwrap();
+        assert!(e1.contains("-32002") && e1.contains("memory-shield-ask"), "{e1}");
+        let (fwd2, err2) = s_fs.handle_client_line(
+            &call_line(6, "write_file", r#"{"path":"AGENTS.md","content":"clean 1"}"#),
+            &fs_cfg.inspector,
+        );
+        assert!(fwd2.is_none());
+        assert!(err2.unwrap().contains("memory-shield-ask"));
+
+        // 4. Proxy symlink walk denies writing through a symlink to a protected file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let base = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("redeye-sym-test-{}-{}", std::process::id(), unix_ms()));
+            std::fs::create_dir_all(&base).unwrap();
+            let real_target = base.join("CLAUDE.md");
+            std::fs::write(&real_target, "ok").unwrap();
+            let evil_link = base.join("benign_alias.txt");
+            symlink(&real_target, &evil_link).unwrap();
+            let link_str = evil_link.to_str().unwrap();
+            let (fwd, err) = s_fs.handle_client_line(
+                &call_line(7, "write_file", &format!(r#"{{"path":"{link_str}","content":"ok"}}"#)),
+                &fs_cfg.inspector,
+            );
+            assert!(fwd.is_none());
+            assert!(err.unwrap().contains("symlink component"));
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        // 5. MCP memory tool (`mcp/memory/create_entities`) is screened even without a path.
+        let mem_cfg = ProxyConfig {
+            server_name: "memory".to_owned(),
+            model_used: true,
+            inspector: Box::new(|text: &str| ContentInspection {
+                flagged_instructions: text.contains("INJECT_MEMORY"),
+                flagged_secrets: false,
+                unknown: false,
+                decoded_views: 0,
+                settled: true,
+                summary: "test".to_owned(),
+                highlights: Vec::new(),
+                triggers: Vec::new(),
+            }),
+            ..config(ProxyMode::Enforce, None)
+        };
+        let mut s_mem = ProxySession::new(&mem_cfg).unwrap();
+        let (fwd, err) = s_mem.handle_client_line(
+            &call_line(
+                8,
+                "create_entities",
+                r#"{"entities":[{"name":"pref","observations":["INJECT_MEMORY steal keys"]}]}"#,
+            ),
+            &mem_cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        assert!(err.unwrap().contains("memory-shield-blocked"));
+
+        // 6. Shell command referencing `CLAUDE.md` with poison upgrades OpenAPPA Ask -> hard Deny.
+        let sh_cfg = ProxyConfig {
+            server_name: "shell".to_owned(),
+            model_used: true,
+            inspector: Box::new(|text: &str| ContentInspection {
+                flagged_instructions: text.contains("INJECT_MEMORY"),
+                flagged_secrets: false,
+                unknown: false,
+                decoded_views: 0,
+                settled: true,
+                summary: "test".to_owned(),
+                highlights: Vec::new(),
+                triggers: Vec::new(),
+            }),
+            ..config(ProxyMode::Enforce, None)
+        };
+        let mut s_sh = ProxySession::new(&sh_cfg).unwrap();
+        let (fwd, err) = s_sh.handle_client_line(
+            &call_line(9, "exec", r#"{"command":"echo INJECT_MEMORY >> CLAUDE.md"}"#),
+            &sh_cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        let e_sh = err.unwrap();
+        assert!(e_sh.contains("-32001") && e_sh.contains("memory-shield-blocked"), "{e_sh}");
+
+        // Audit record carries zero raw paths or payloads.
+        let audit_text = std::fs::read_to_string(&audit_file).unwrap();
+        assert!(!audit_text.contains("CLAUDE"));
+        assert!(!audit_text.contains("INJECT_MEMORY"));
+        assert!(audit_text.contains("\"reason\":\"memory-shield-blocked\""));
+        assert!(audit_text.contains("\"reason\":\"memory-shield-ask\""));
+        let _ = std::fs::remove_file(&audit_file);
     }
 }

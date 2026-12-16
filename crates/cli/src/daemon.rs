@@ -1596,6 +1596,18 @@ impl Scorer {
         }
     }
 
+    /// Optional `SHA256SUMS`-pinned `intent.json` calibration for `--verify-intent`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses tampered or invalid `intent.json`.
+    pub(crate) fn intent_config(&self) -> Result<Option<crate::kit::IntentConfig>, String> {
+        match self {
+            Self::Local(k) => k.intent_config(),
+            Self::Remote(r) => Ok(r.facts.intent),
+        }
+    }
+
     /// Score typed dynamic questions locally or via the resident daemon.
     /// Returns `(ScoredQuestionSet, option_cache_hit)`.
     ///

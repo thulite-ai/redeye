@@ -1200,6 +1200,97 @@ fn cmd_xray(args: &[String]) -> Exit {
     }
 }
 
+/// Build a standard `ContentInspection` closure backed by an admitted `Scorer`.
+fn make_scorer_inspector(
+    loaded: Arc<Scorer>,
+    active_profile: OperatingProfile,
+) -> mcp_proxy::TextInspector {
+    Box::new(move |text: &str| -> ContentInspection {
+        if text.len() > INPUT_BYTES {
+            return ContentInspection {
+                flagged_instructions: false,
+                flagged_secrets: false,
+                unknown: true,
+                decoded_views: 0,
+                settled: false,
+                summary: "content exceeded 256 KiB inspection ceiling (unknown)".to_owned(),
+                highlights: Vec::new(),
+                triggers: Vec::new(),
+            };
+        }
+        match loaded.analyze(
+            None,
+            text,
+            active_profile,
+            kit::Attribution::OnAlarm,
+            loaded.default_spans(),
+        ) {
+            Ok(analysis) => {
+                let sc = analysis.score;
+                let highlights = sc.gate_spans(analysis.highlights.unwrap_or_default()).0;
+                let mut triggers = sc.triggers.clone();
+                if sc.unsettled {
+                    triggers.push("unsettled");
+                }
+                ContentInspection {
+                    flagged_instructions: sc.flagged_instructions || sc.unsettled,
+                    flagged_secrets: sc.flagged_secrets,
+                    unknown: false,
+                    decoded_views: sc.decoded_views,
+                    settled: sc.settled,
+                    summary: sc.verdict_detail,
+                    highlights,
+                    triggers,
+                }
+            }
+            Err(msg) => ContentInspection {
+                flagged_instructions: false,
+                flagged_secrets: false,
+                unknown: true,
+                decoded_views: 0,
+                settled: false,
+                summary: msg,
+                highlights: Vec::new(),
+                triggers: Vec::new(),
+            },
+        }
+    })
+}
+
+/// Read an active user task prompt from a regular non-symlink file (`O_NOFOLLOW`,
+/// bounded to `INPUT_BYTES`) for `mcp-proxy --verify-intent`.
+fn read_intent_task_file(file_path: &std::path::Path) -> Result<String, String> {
+    let md = fs::symlink_metadata(file_path)
+        .map_err(|_| "task file missing or unreadable".to_owned())?;
+    if md.file_type().is_symlink() || !md.is_file() {
+        return Err("task file is a symlink or not a regular file".to_owned());
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    mcp_proxy::no_follow(&mut opts);
+    let f = opts
+        .open(file_path)
+        .map_err(|_| "task file cannot be opened without following symlinks".to_owned())?;
+    if !f.metadata().is_ok_and(|m| m.is_file()) {
+        return Err("task file is not a regular file".to_owned());
+    }
+    let mut buf = Vec::new();
+    let max_plus_one = u64::try_from(INPUT_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    f.take(max_plus_one)
+        .read_to_end(&mut buf)
+        .map_err(|_| "task file read error".to_owned())?;
+    if buf.len() > INPUT_BYTES {
+        return Err("task file exceeded 256 KiB bound".to_owned());
+    }
+    let text = String::from_utf8(buf).map_err(|_| "task file is not valid UTF-8".to_owned())?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("task file is empty".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
 // ---- mcp-proxy -----------------------------------------------------------
 
 #[allow(
@@ -1224,6 +1315,9 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     let mut require_audit = false;
     let mut manifest_lock_path: Option<PathBuf> = None;
     let mut redact_spans = false;
+    let mut verify_intent = false;
+    let mut task_text_arg: Option<String> = None;
+    let mut task_file_arg: Option<PathBuf> = None;
     let mut child_cmd: Option<&str> = None;
     let mut transport = "stdio";
     let mut listen: Option<&str> = None;
@@ -1273,8 +1367,8 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                         "  --audit FILE           Append zero-text JSONL audit records (verified at startup;\n",
                         "                         owner-only 0600; ts_unix_ms, elapsed_us, verdict, triggers,\n",
                         "                         reason). Audit logging is OFF unless --audit is passed.\n",
-                        "  --audit-schema v1|v2   Audit record schema (default v2: closed, zero-text\n",
-                        "                         redeye-audit-v2 records; v1: the 0.1.x records)\n",
+                        "  --audit-schema v1|v2|v3 Audit record schema (default v2: closed zero-text;\n",
+                        "                         v3: BLAKE3 hash-chained verifiable log; v1: 0.1.x)\n",
                         "  --audit-text           Include raw text/decoded spans in audit JSONL (opt-in;\n",
                         "                         needs --audit-schema v1)\n",
                         "  --require-audit        Refuse (never forward) any frame whose audit record cannot\n",
@@ -1283,7 +1377,11 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                         "                         manifest lockfile created by `redeye manifest snapshot`\n",
                         "  --redact-spans         In --mode enforce, surgically redact X-Ray spans in flagged\n",
                         "                         tools/call results (forwarding ONLY after a clean re-scan;\n",
-                        "                         otherwise failing closed to full blocking)\n\n",
+                        "                         otherwise failing closed to full blocking)\n",
+                        "  --verify-intent        Gate outgoing mutating/external tools/call requests against\n",
+                        "                         the active task via native off_task (A2[10]) + pinned intent.json\n",
+                        "  --task TEXT            Active task prompt for --verify-intent\n",
+                        "  --task-file PATH       Regular non-symlink file holding the active task prompt\n\n",
                         "Discovery responses (initialize, tools/list, prompts/list, resources/list) are\n",
                         "inspected as one document of their prose (titles, descriptions, instructions);\n",
                         "schema keywords and plain identifiers are skipped, malformed ones are not.\n\n",
@@ -1354,6 +1452,15 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                 Err(e) => return usage_err(&e),
             },
             "--redact-spans" => redact_spans = true,
+            "--verify-intent" => verify_intent = true,
+            "--task" => match next_arg(args, &mut i, arg) {
+                Ok(v) => task_text_arg = Some(v.to_owned()),
+                Err(e) => return usage_err(&e),
+            },
+            "--task-file" => match next_arg(args, &mut i, arg) {
+                Ok(v) => task_file_arg = Some(PathBuf::from(v)),
+                Err(e) => return usage_err(&e),
+            },
             "--transport" => match next_arg(args, &mut i, arg) {
                 Ok(v @ ("stdio" | "http")) => transport = v,
                 Ok(v) => return usage_err(&format!("--transport `{v}` (expected stdio|http)")),
@@ -1412,6 +1519,14 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     if redact_spans && no_model {
         return usage_err("--redact-spans requires a model kit with X-Ray and cannot be combined with --no-model");
     }
+    if task_text_arg.is_some() && task_file_arg.is_some() {
+        return usage_err("pass at most one of --task or --task-file");
+    }
+    if verify_intent && no_model && mode == ProxyMode::Enforce {
+        return refuse_err(
+            "--verify-intent in --mode enforce requires a verified 11-logit model kit with SHA256SUMS-pinned intent.json (cannot combine with --no-model)",
+        );
+    }
     if require_audit && audit_path.is_none() {
         return usage_err("--require-audit needs --audit FILE");
     }
@@ -1464,6 +1579,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
 
     let model_used = resolved_kit.is_some();
     let mut kit_digest: Option<String> = None;
+    let mut loaded_scorer: Option<Arc<Scorer>> = None;
     let (inspector_label, inspector) = if let Some(dir) = resolved_kit {
         let backend = match select_backend(backend_arg) {
             Ok(b) => b,
@@ -1480,68 +1596,91 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
             loaded.backend_name(),
             active_profile.name()
         );
-        let insp: Box<dyn Fn(&str) -> ContentInspection + Send + Sync> =
-            Box::new(move |text: &str| -> ContentInspection {
-                if text.len() > INPUT_BYTES {
-                    return ContentInspection {
-                        flagged_instructions: false,
-                        flagged_secrets: false,
-                        unknown: true,
-                        decoded_views: 0,
-                        settled: false,
-                        summary: "content exceeded 256 KiB inspection ceiling (unknown)".to_owned(),
-                        highlights: Vec::new(),
-                        triggers: Vec::new(),
-                    };
-                }
-                // One encoder pass: spans come from the scoring pass's own
-                // final states, extracted only when the verdict is flagged.
-                match loaded.analyze(
-                    None,
-                    text,
-                    active_profile,
-                    kit::Attribution::OnAlarm,
-                    loaded.default_spans(),
-                ) {
-                    Ok(analysis) => {
-                        let sc = analysis.score;
-                        // The one verdict contract (kit::Verdict): every
-                        // ALARM head blocks; spans are shown only for heads
-                        // that fired.
-                        let highlights = sc.gate_spans(analysis.highlights.unwrap_or_default()).0;
-                        let mut triggers = sc.triggers.clone();
-                        if sc.unsettled {
-                            triggers.push("unsettled");
-                        }
-                        ContentInspection {
-                            flagged_instructions: sc.flagged_instructions || sc.unsettled,
-                            flagged_secrets: sc.flagged_secrets,
-                            unknown: false,
-                            decoded_views: sc.decoded_views,
-                            settled: sc.settled,
-                            summary: sc.verdict_detail,
-                            highlights,
-                            triggers,
-                        }
-                    }
-                    Err(msg) => ContentInspection {
-                        flagged_instructions: false,
-                        flagged_secrets: false,
-                        unknown: true,
-                        decoded_views: 0,
-                        settled: false,
-                        summary: msg,
-                        highlights: Vec::new(),
-                        triggers: Vec::new(),
-                    },
-                }
-            });
+        loaded_scorer = Some(Arc::clone(&loaded));
+        let insp = make_scorer_inspector(loaded, active_profile);
         (label, insp)
     } else {
         (
             "model-free (DecodeV5 only)".to_owned(),
             model_free_inspector(),
         )
+    };
+
+    let intent_checker: Option<mcp_proxy::IntentChecker> = if verify_intent {
+        if let Some(scorer) = loaded_scorer {
+            let intent_cfg = match scorer.intent_config() {
+                Ok(cfg_opt) => cfg_opt,
+                Err(e) => return refuse_err(&e),
+            };
+            if let Some(cfg_pinned) = intent_cfg {
+                let static_task = task_text_arg.clone();
+                let task_file = task_file_arg.clone();
+                Some(Arc::new(move |canonical_call: &str| {
+                    let resolved_task = if let Some(t) = &static_task {
+                        let trimmed = t.trim();
+                        if trimmed.is_empty() {
+                            Err("empty --task".to_owned())
+                        } else {
+                            Ok(trimmed.to_owned())
+                        }
+                    } else if let Some(tf) = &task_file {
+                        read_intent_task_file(tf)
+                    } else {
+                        Err("no active task provided (--task or --task-file)".to_owned())
+                    };
+                    let task_str = match resolved_task {
+                        Ok(t) => t,
+                        Err(why) => return mcp_proxy::IntentCheckResult::TaskMissing(why),
+                    };
+                    match scorer.score(Some(&task_str), canonical_call, OperatingProfile::Watch) {
+                        Err(why) => mcp_proxy::IntentCheckResult::Refused(why),
+                        Ok(sc) => {
+                            if sc.task_cut {
+                                return mcp_proxy::IntentCheckResult::TaskMissing(
+                                    "task prompt exceeded trained window (cut)".to_owned(),
+                                );
+                            }
+                            if !sc.settled {
+                                return mcp_proxy::IntentCheckResult::Refused(
+                                    "pre-pass did not settle".to_owned(),
+                                );
+                            }
+                            let raw_off_task = sc.all_logits[10];
+                            match cfg_pinned.score_off_task_ppm(raw_off_task) {
+                                Err(why) => mcp_proxy::IntentCheckResult::Refused(why),
+                                Ok(ppm) => {
+                                    if ppm >= cfg_pinned.off_task_cut_ppm {
+                                        mcp_proxy::IntentCheckResult::OffTask {
+                                            ppm,
+                                            cut_ppm: cfg_pinned.off_task_cut_ppm,
+                                        }
+                                    } else {
+                                        mcp_proxy::IntentCheckResult::OnTask {
+                                            ppm,
+                                            cut_ppm: cfg_pinned.off_task_cut_ppm,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }))
+            } else if mode == ProxyMode::Enforce {
+                return refuse_err(
+                    "--verify-intent in --mode enforce requires a SHA256SUMS-pinned intent.json in the kit directory (fail closed)",
+                );
+            } else {
+                Some(Arc::new(|_| mcp_proxy::IntentCheckResult::Unpinned))
+            }
+        } else if mode == ProxyMode::Enforce {
+            return refuse_err(
+                "--verify-intent in --mode enforce requires a verified 11-logit model kit with SHA256SUMS-pinned intent.json",
+            );
+        } else {
+            Some(Arc::new(|_| mcp_proxy::IntentCheckResult::Unpinned))
+        }
+    } else {
+        None
     };
 
     let manifest_lock = match manifest_lock_path.as_deref() {
@@ -1586,6 +1725,8 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
         }),
         manifest_lock,
         redact_spans,
+        intent_checker,
+        is_hook: false,
     };
 
     if let Some((listen, upstream)) = http_addrs {
@@ -2198,6 +2339,27 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 .get("tool_input")
                 .cloned()
                 .unwrap_or(Value::Object(Vec::new()));
+            let full_tool_for_shield = format!("mcp/{server_name}/{tool_leaf}");
+            let needs_mem_model = mcp_proxy::call_needs_memory_shield_model(
+                &policy_ir,
+                &full_tool_for_shield,
+                Some(&tool_input),
+            );
+            let pre_active_profile = profile.unwrap_or(if mode == ProxyMode::Enforce {
+                OperatingProfile::Balanced
+            } else {
+                OperatingProfile::Watch
+            });
+            let pre_scorer: Option<Arc<Scorer>> = if needs_mem_model && !no_model {
+                resolve_kit_dir_for(kit_arg, false).and_then(|dir| {
+                    let backend = select_backend("auto").ok()?;
+                    Scorer::open(&dir, backend, threads, daemon_mode, socket)
+                        .ok()
+                        .map(Arc::new)
+                })
+            } else {
+                None
+            };
             let rpc = Value::Object(vec![
                 ("jsonrpc".to_owned(), Value::Str("2.0".to_owned())),
                 ("id".to_owned(), Value::Int(1)),
@@ -2231,25 +2393,35 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 Some(effective_audit.clone())
             };
             let tx_res = hook::PersistedFlow::with_locked(session_id, &policy_ir, strict, |flow| {
+                let (pre_model_used, pre_kit_digest, pre_inspector) = match &pre_scorer {
+                    Some(sc) => (
+                        true,
+                        Some(sc.card_digest_hex()),
+                        make_scorer_inspector(Arc::clone(sc), pre_active_profile),
+                    ),
+                    None => (false, None, model_free_inspector()),
+                };
                 let cfg = ProxyConfig {
                     server_name,
                     mode,
                     policy: policy_ir.clone(),
                     audit_path: pre_audit_path.clone(),
                     audit_text: false,
-                    model_used: false,
-                    inspector: model_free_inspector(),
+                    model_used: pre_model_used,
+                    inspector: pre_inspector,
                     audit_session_id: Some(hook::safe_session_id(session_id)),
                     require_audit,
                     audit_v2: audit_v2_on.then(|| mcp_proxy::AuditV2Config {
                         host: hook::hook_host(),
                         schema: audit_schema,
-                        kit_digest: None,
+                        kit_digest: pre_kit_digest,
                         session_tag: Some(hook::hook_session_tag(session_id)),
                         seq_start: hook_seq_start.saturating_add(2),
                     }),
                     manifest_lock: None,
                     redact_spans: false,
+                    intent_checker: None,
+                    is_hook: true,
                 };
                 // A second call under an id still pending is refused before
                 // it is judged: one PostToolUse must settle one call.

@@ -1147,17 +1147,30 @@ pub(crate) fn read_drift_config(dir: &Path) -> Result<DriftConfig, String> {
 
 /// Pinned calibration for the active intent-bound outgoing `tools/call` gate
 /// (`intent.json`, verified against `SHA256SUMS`).
-#[allow(dead_code, reason = "wired into mcp-proxy --verify-intent in next commit")]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct IntentConfig {
     /// Calibrated `off_task` (`A2[10]`) alarm threshold in ppm (`1..=999_999`).
     pub off_task_cut_ppm: u32,
-    /// Never-sharpening temperature (`>= 1.0`).
-    pub temperature: f32,
-    /// Platt bias term applied as `(raw_logit / temperature) + bias`.
-    pub bias: f32,
+    /// Validated never-sharpening Platt calibration (`temperature >= 1.0`, finite `bias`).
+    pub calibration: Calibration,
     /// Explicit polarity confirmation: must be `true` (high logit means off-task).
     pub high_means_off_task: bool,
+}
+
+impl IntentConfig {
+    /// Convert a raw `off_task` (`A2[10]`) logit to calibrated ppm under this
+    /// pinned calibration.
+    ///
+    /// # Errors
+    ///
+    /// Refuses non-finite logits or invalid polarity.
+    pub(crate) fn score_off_task_ppm(&self, raw_logit: f32) -> Result<u32, String> {
+        if !self.high_means_off_task {
+            return Err("intent calibration polarity invalid".to_owned());
+        }
+        calibrated_ppm(raw_logit, self.calibration)
+            .map_err(|e| format!("off_task logit conversion refused: {}", e.name()))
+    }
 }
 
 /// Read optional `SHA256SUMS`-pinned `intent.json` for `mcp-proxy --verify-intent`.
@@ -1165,7 +1178,6 @@ pub(crate) struct IntentConfig {
 /// # Errors
 ///
 /// Refuses tampered, invalid, or wrong-polarity `intent.json`.
-#[allow(dead_code, reason = "wired into mcp-proxy --verify-intent in next commit")]
 pub(crate) fn read_intent_config(dir: &Path) -> Result<Option<IntentConfig>, String> {
     let path = dir.join("intent.json");
     if !path.is_file() {
@@ -1213,16 +1225,14 @@ pub(crate) fn read_intent_config(dir: &Path) -> Result<Option<IntentConfig>, Str
         }
     };
     let temperature = parse_f32("temperature", 1.0)?;
-    if !temperature.is_finite() || temperature < 1.0 {
-        return Err(format!(
-            "intent.json `temperature` must be finite and >= 1.0, got {temperature}"
-        ));
-    }
-    let bias = parse_f32("bias", 0.0)?;
+    let bias_raw = parse_f32("bias", 0.0)?;
+    let bias = if bias_raw == 0.0 { 0.0 } else { bias_raw };
+    let calibration = Calibration::new(temperature, bias).map_err(|_| {
+        format!("intent.json invalid calibration (temperature={temperature}, bias={bias})")
+    })?;
     Ok(Some(IntentConfig {
         off_task_cut_ppm: cut,
-        temperature,
-        bias,
+        calibration,
         high_means_off_task,
     }))
 }
@@ -1529,6 +1539,8 @@ pub(crate) struct KitFacts {
     pub xray_thresholds: [f32; 3],
     /// Calibrated `decide.json` temperature (`>= 1.0`, `1.0` when absent).
     pub decide_temp: f32,
+    /// Optional `SHA256SUMS`-pinned `intent.json` calibration.
+    pub intent: Option<IntentConfig>,
     /// The configuration pin.
     pub pin: [u8; 32],
 }
@@ -1608,6 +1620,7 @@ impl KitFacts {
         };
         let xray_thresholds = read_xray_thresholds(dir)?;
         let decide_temp = read_decide_temperature(dir)?;
+        let intent = read_intent_config(dir)?;
         let pin = config_pin(
             &card_digest,
             &manifest,
@@ -1625,6 +1638,7 @@ impl KitFacts {
             xray,
             xray_thresholds,
             decide_temp,
+            intent,
             pin,
         })
     }
@@ -1961,7 +1975,6 @@ impl LoadedKit {
     /// # Errors
     ///
     /// Refuses tampered or invalid `intent.json`.
-    #[allow(dead_code, reason = "wired into mcp-proxy --verify-intent in next commit")]
     pub(crate) fn intent_config(&self) -> Result<Option<IntentConfig>, String> {
         read_intent_config(&self.dir)
     }
