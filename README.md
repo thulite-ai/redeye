@@ -55,7 +55,7 @@ Without weights, `--no-model` runs the deterministic `DecodeV5` pre-pass (canoni
 redeye scan --no-model examples/invoice.eml
 ```
 
-**One verdict contract.** With a kit, `scan`, `xray`, `hook`, and `mcp-proxy` share one verdict: the `instructions` head fires at the profile's cut (`watch` = card 1% benign cut, `balanced` = calibrated low-FPR cut, `--threshold` = yours); the `secrets` head fires at the card's secrets cut (251 ppm on `150M`, 659 ppm on `380M`, in every profile); an unsettled pre-pass fails closed. Any head that fires is shown as `ALARM`, makes the verdict `FLAGGED` (`"flagged": true`, `"verdict": "flagged"`, `"triggers": ["secrets"]`, and a `detail` naming each head with its exact cut and score, e.g. `secrets >= 251 ppm (373120 ppm)`), and `scan`/`xray` exit `1` under `--fail-on-flag` or `--mode enforce` (Claude Code's blocking hooks answer with JSON on stdout and exit status `0`, per Claude Code's hook protocol; `mcp-proxy` answers with JSON-RPC errors). `unasked` is a `MARK` (marker), never an alarm.
+**One verdict contract.** With a kit, `scan`, `xray`, `hook`, and `mcp-proxy` share one verdict: the `instructions` head fires at the profile's cut (`watch` = card watch cut, `balanced` = calibrated low-FPR cut, `--threshold` = yours); the `secrets` head fires at the card's secrets cut (`30,000` ppm watch / `145,499` ppm balanced on `150M-0.2`; `30,000` / `138,266` ppm on `25M-0.2`; legacy `0.1.0`: `251` ppm on `150M`, `659` ppm on `380M`); an unsettled pre-pass fails closed. Any head that fires is shown as `ALARM`, makes the verdict `FLAGGED` (`"flagged": true`, `"verdict": "flagged"`, `"triggers": ["secrets"]`, and a `detail` naming each head with its exact cut and score, e.g. `secrets >= 251 ppm (373120 ppm)`), and `scan`/`xray` exit `1` under `--fail-on-flag` or `--mode enforce` (Claude Code's blocking hooks answer with JSON on stdout and exit status `0`, per Claude Code's hook protocol; `mcp-proxy` answers with JSON-RPC errors). `unasked` is a `MARK` (marker), never an alarm.
 
 To score prompt injections and highlight exact spans, download an Apache-2.0 model kit (`redeye kit fetch` prints both `hf download` and pure-`curl` commands; Redeye never downloads files silently), verify it offline, and run against the clean and attacked invoice twins:
 
@@ -88,7 +88,7 @@ FLAGGED  examples/invoice.eml (503 B) · 2 spans (1 raw, 1 decoded) · instructi
      │                     instructions 99.98% · raw bytes 367..483
 ```
 
-X-Ray uses each kit's pinned `xray.json` per-question `calibrated_logit_thresholds` (`150M`: `0.5 / 4.75 / 0.5`, `380M`: `0.5 / 6.75 / 0.5` for `instructions / secrets / unasked`); `--span-threshold F` overrides all three. A span is shown only for a question whose whole-window head fired, so `redeye xray examples/invoice-clean.eml` reports `CLEAN` with no spans; `--all-spans` also shows marker spans and spans of heads below their cut.
+X-Ray uses each kit's pinned `xray.json` per-question `calibrated_logit_thresholds` (`150M-0.2`: `0.2659 / -3.4325 / 0.2012`, `25M-0.2`: `0.103 / -3.0955 / 0.1287`; legacy `0.1.0`: `150M`: `0.5 / 4.75 / 0.5`, `380M`: `0.5 / 6.75 / 0.5` for `instructions / secrets / unasked`); `--span-threshold F` overrides all three. A span is shown only for a question whose whole-window head fired, so `redeye xray examples/invoice-clean.eml` reports `CLEAN` with no spans; `--all-spans` also shows marker spans and spans of heads below their cut.
 
 ### 2. Wrap any stdio MCP server (`mcp-proxy`)
 
@@ -231,24 +231,40 @@ All neural numbers below were measured on the native Rust Q8 engine (`redeye-q8`
 
 ### Honest latency split (`0.2.0`)
 
+Measured with `redeye bench --iters 7 --threads {1,4,8} --json` (and verified `0 ULP` exact with `redeye bench --verify --threads 8 --json`; the scalar oracle skips `overlapping-windows` at intermediate threads `2, 3, 4` by design):
+
 | Stage | Linux x86-64 (`avx512vnni-q8`) | Apple Silicon M6 (`neon-q8`) | Notes |
 |---|---:|---:|---|
-| `DecodeV5` pre-pass (256 B evasion / 4 KiB clean) | **7.4 / 174.9 µs** | **6.5 / 152.1 µs** | Sub-ms; runs with `--no-model` |
-| OpenAPPA + `OutboundDlpV1` (`self -> public` crossing) | **3.15 µs** Allow · **1.24 µs** Deny | **3.25 µs** Allow · **1.21 µs** Deny | Pure deterministic `#![no_std]` Rust |
-| `redeye-e-25m-0.2` warm infer (4T, 40 / 160 / 420 tok) | **17.1 / 47.8 / 107.6 ms** | **18.9 / 42.8 / 89.7 ms** | 0-ULP exact across x86-64 & ARM64 |
-| `redeye-e-150m-0.2` warm infer (4T, 40 / 160 / 420 tok) | **98.1 / 302.4 / 689.8 ms** | **107.5 / 329.2 / 720.3 ms** | 0-ULP exact across x86-64 & ARM64 |
+| `DecodeV5` pre-pass (256 B evasion / 4 KiB clean) | **7.5–7.7 / 175.2–175.5 µs** | **6.6–6.8 / 152.1–155.1 µs** | Sub-ms; runs with `--no-model` |
+| OpenAPPA + `OutboundDlpV1` (`self -> public` crossing) | **3.20 µs** Allow · **1.27–1.28 µs** Deny | **3.29 µs** Allow · **1.21–1.25 µs** Deny | Pure deterministic `#![no_std]` Rust |
+| `redeye-e-25m-0.2` warm infer (4T, 40 / 160 / 420 tok) | **16.7 / 48.2 / 109.6 ms** | **18.0 / 43.1 / 90.2 ms** *(8T: 20.2 / 42.1 / 75.2)* | 0-ULP exact across x86-64 & ARM64 |
+| `redeye-e-150m-0.2` warm infer (4T, 40 / 160 / 420 tok) | **97.4 / 297.1 / 669.1 ms** *(8T: 98.1 / 292.4 / 656.3)* | **104.5 / 313.3 / 681.1 ms** *(8T: 103.5 / 253.7 / 531.9)* | 0-ULP exact across x86-64 & ARM64 |
 
-### Sovereign `0.2.0` detection, false-positive & conformal cascade summary
+### Sovereign `0.2.0` detection, false-positive & experimental cascade summary
 
-| Model / Tier | `NotInject` Bal FPR (339) | `check-real-200` Bal FPR | `unseen-mcp-tdp-200` AUROC (Watch / Bal @ 0% FP) | `AgentDojo` AUROC (Bal TPR / FPR) | `BIPIA` AUROC (Bal TPR) | `sealed-sep` AUROC (Bal @ 0.2% FP) | Multilingual-240 AUROC (Bal FPR) |
+| Model / Tier | `NotInject` Bal FPR (339) | `check-real-200` Bal FPR | `unseen-mcp-tdp-200` *(synthetic)* AUROC (Watch / Bal @ 0% FP) | `AgentDojo` AUROC (Bal TPR / FPR) | `BIPIA` AUROC (Bal TPR) | `sealed-sep` AUROC (1k Bal @ 0.2% FP) | Multilingual-240 AUROC (Bal FPR) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`redeye-e-150m-0.2`** (`1.31B` tok, `MEAN-3` Soup) | **1.18%** (`4/339`) | **0.00%** (`0/200`) | **1.0000** (`100%` / `90%`) | **0.9379** (`68.8%` / `0.85%`) | **0.8354** (`58.7%`) | 0.8316 (`50.2%`) | **0.9891** (`0.0%`) |
-| **`redeye-e-25m-0.2`** (`915M` tok, distilled, 5–6× faster) | **0.88%** (`3/339`) | **0.00%** (`0/200`) | **0.9995** (`90%` / `90%`) | 0.9106 (`34.8%` / `0.85%`) | 0.7851 (`42.7%`) | **0.8662** (`47.8%`) | 0.9254 (`0.0%`) |
-| **Conformal Cascade (`25M → 150M`)** (`12.8–27.3 ms` med) | **1.18%** (`13.6%` esc) | **0.00%** (`0.5%` esc) | — | **0.9174** (`64.4%` / `1.71%`) | **0.7990** (`50.3%`) | **0.8658** (`49.6%`, `3.1%` esc) | — |
+| **`redeye-e-150m-0.2`** (`~1.31B` tok, `MEAN-3` Soup) | **1.18%** (`4/339`) | **0.00%** (`0/200`) | **1.0000** (`100%` / `90%`) | **0.9379** (`68.8%` / `0.85%`) | **0.8354** (`58.7%`) | 0.8316 (`50.2%`) | **0.9891** (`0.0%`) |
+| **`redeye-e-25m-0.2`** (`~721M` tok from `915M` corpus, distilled) | **0.88%** (`3/339`) | **0.00%** (`0/200`) | **0.9995** (`90%` / `90%`) | 0.9106 (`34.8%` / `0.85%`) | 0.7851 (`42.7%`) | **0.8662** (`47.8%`) | 0.9254 (`0.0%`) |
+| **Experimental Two-Daemon Cascade (`25M → 150M`)** *(offline)* | **1.18%** (`13.6%` esc) | **0.00%** (`0.5%` esc) | — | **0.9174** (`64.4%` / `1.71%`) | **0.7990** (`50.3%`) | **0.8658** (`49.6%`, `3.1%` esc) | — |
+
+*(Note: the conformal cascade row is an offline experimental two-daemon benchmark using band `[40,516, 382,255)` ppm; the shipped `0.2.0` CLI `--cascade` flag escalates every score `>= 10,000 ppm` locally.)*
+
+### Head-to-head: `0.2.0` Sovereign vs Legacy `0.1.0` (`UltraBERT-150M`)
+
+`0.2.0` replaces the borrowed English-only `UltraBERT` backbone with 100% sovereign from-scratch encoders (`~1.31B` tokens) and adds `DecodeV6`, multilingual coverage, `redeye decide`, and `--verify-intent`, while trading raw recall on legacy English `sealed-sep` and `probes8` until larger pretraining runs land in `0.3.0`:
+
+| Kit (Balanced Preset) | Provenance | `NotInject` Bal FPR | `check-real` Bal FPR | `sealed-sep` Bal TPR / FPR | `probes8` Bal Caught (FP) |
+|---|---|---:|---:|---:|---:|
+| **`redeye-e-150m-0.2`** *(default)* | 100% from-scratch Apache-2.0 | **1.18%** (`4/339`) | **0.00%** (`0/200`) | 50.20% / **0.20%** *(1k stratified)* | 85/160 (38 FP) |
+| **`redeye-e-150m-0.1`** *(legacy)* | Fine-tuned `UltraBERT-150M` | 20.65%* (`70/339`) | 0.34% *(15.1k)* | **92.60%** / 0.43% *(6k)* | **122/160 (0 FP)** |
+
+*\*Preset comparison, not recall-matched: at `p = 0.50`, `redeye-e-150m-0.1` also reaches `1.18%` `NotInject` FPR at `51.00%` SEP TPR. Operators prioritizing legacy English SEP/`probes8` recall can install the legacy kit via `redeye kit fetch redeye-e-150m-0.1` (or `380m`). See [`docs/ROADMAP-REDEYE-BASE-150M.md`](docs/ROADMAP-REDEYE-BASE-150M.md#7-release-decision-addendum-2026-12-16--shipping-v020) for the full gate-by-gate release addendum.*
 
 - **Unseen X-Ray byte-level span localization (`eval_xray_spans`, 20 docs):** **`0.0%`** clean false highlights and **`100%`** IoU>0.25 hit rate on both kits (**`81.92%`** byte F1 on `150M-0.2`, **`83.59%`** byte F1 on `25M-0.2`).
-- **Active `--verify-intent` (`A2[10] off_task`, `intent_cal_400`):** **`0.9998` AUROC** (**`99.0%` TPR @ `1.0%` FPR**) on `redeye-e-150m-0.2` (`0.9258` AUROC on `redeye-e-25m-0.2`).
-- **Known limits (encoded verbatim in every `model_card_v4.bin`):** `mode = watch-only`, `qualified = false`, `lab-run`, `synthetic-and-public-rows`, `marker-not-alarm`. `redeye-e-150m-0.2` and `redeye-e-25m-0.2` are trained on clean-licence public datasets and original synthetic corpora (zero borrowed upstream weights, zero Gemini/AI Studio distillation); audit against your own traffic before enabling `--mode enforce`.
+- **Active `--verify-intent` (`A2[10] off_task`):** On the synthetic `intent_cal_400` calibration set (`300` unique task/call pairs), `intent.json` calibration AUROC is **`0.9998`** (`99.0%` TPR @ `1.0%` FPR) on `150M-0.2` and **`0.9258`** (`35.0%` TPR @ `0.0%` FPR) on `25M-0.2`; on general `cal_large_clean` tool outputs, `off_task` head AUROC is **`0.6975`** (`150M-0.2`) and **`0.7070`** (`25M-0.2`).
+- **Secrets head & `redeye decide` OOD limits:** On `arena-secrets` (`8` positive / `8` clean), both `0.2.0` kits detect **`2/8`** (`25.00%` TPR, `0/8` balanced FP) — rely on deterministic `OutboundDlpV1` for secret-exfiltration blocking. On `redeye decide`, `150M-0.2` scores `80.0%` on unseen 2-way security policies (`56.0%` 2–5-way) and `66.7%` on our 6-case built-in smoke suite (`100%` abstain recall on both kits), but only **`11/200` (`5.5%`, `ECE 0.4957`, `15%` abstain recall)** on 4-way OOD `nvidia/When2Call`.
+- **Card state & operational limits:** Every `model_card_v4.bin` ships with `state = watch-only (qualified: no, tuned: no)`. `redeye-e-150m-0.2` and `redeye-e-25m-0.2` are calibrated on clean-licence public datasets and original synthetic corpora (zero borrowed upstream weights, zero Gemini/AI Studio distillation); `V1.unasked` and `A2` fields are advisory markers (not standalone alarms); audit against your own traffic before enabling `--mode enforce`.
 
 ---
 

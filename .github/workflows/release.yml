@@ -56,6 +56,7 @@ jobs:
           mkdir -p "$stage"
           cp target/release/redeye "$stage/"
           cp LICENSE-APACHE LICENSE-MIT NOTICE README.md SECURITY.md "$stage/"
+          cp crates/core/LICENSE-unicode "$stage/LICENSE-unicode"
           epoch=$(git log -1 --format=%ct)
           tar_bin=tar
           if [ "$(uname)" = "Darwin" ]; then

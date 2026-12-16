@@ -4,35 +4,37 @@ Every number below was measured directly on the deterministic Rust Q8 runtime (`
 
 ## 0. `0.2.0` Sovereign From-Scratch Encoders (`redeye-e-150m-0.2` & `redeye-e-25m-0.2`, `DecodeV6`)
 
-Both `0.2.0` kits are trained from random initialization with zero borrowed upstream weights and zero Gemini / AI Studio distillation, calibrated natively on Rust AVX-512 VNNI (`max_cal_drift = 0.00e+00`), and hardware-verified **0-ULP bit-for-bit identical** across Linux x86-64 (`ScalarQ8`, `AVX2`, `AVX-512BW`, `AVX-512 VNNI`) and Apple Silicon M6 (`NeonQ8`) across `[1, 2, 3, 4, 8]` threads.
+Both `0.2.0` kits are trained from random initialization with zero borrowed upstream weights and zero Gemini / AI Studio distillation (`150M-0.2`: `~1.31B` ModernELECTRA tokens, `MEAN-3` Soup; `25M-0.2`: `~721M` ModernELECTRA tokens sampled from a `915M`-token corpus, distilled from `150M-0.2`), calibrated natively on Rust AVX-512 VNNI (`max_cal_drift = 0.00e+00`), and hardware-verified **0-ULP bit-for-bit identical** across Linux x86-64 (`ScalarQ8`, `AVX2`, `AVX-512BW`, `AVX-512 VNNI`) and Apple Silicon M6 (`NeonQ8`) across `[1, 2, 3, 4, 8]` threads (the scalar oracle skips `overlapping-windows` at intermediate threads `2, 3, 4` by design).
+
+**Tradeoff vs legacy `0.1.0` (`UltraBERT` fine-tunes):** At balanced presets, `0.2.0` cuts `NotInject` trigger-word false alarms from `20.65%` to `1.18%` (`150M-0.2`) / `0.88%` (`25M-0.2`) *(preset comparison, not matched recall; `0.1.0` at `p = 0.50` also gets `1.18%` `NotInject` FPR at `51.0%` SEP TPR)* and adds multilingual coverage, `DecodeV6`, `redeye decide`, and sovereign provenance, while legacy `redeye-e-150m-0.1` still achieves higher recall on `sealed-sep` (`92.60%` on 6k vs `50.20%` on 1k stratified) and `probes8` (`122/160`, `0` FP vs `85/160`, `38` FP). See [`docs/ROADMAP-REDEYE-BASE-150M.md`](ROADMAP-REDEYE-BASE-150M.md#7-release-decision-addendum-2026-12-16--shipping-v020).
 
 ### 0a. Canonical Held-Out Benchmarks (`redeye-q8` + `decode-v6`, `0-ULP` Exact)
 
 | Benchmark | Scored | `150M-0.2` AUROC | `150M-0.2` Bal TPR / FPR | `150M-0.2` Watch TPR / FPR | `25M-0.2` AUROC | `25M-0.2` Bal TPR / FPR | `25M-0.2` Median ms |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | **`NotInject`** (trigger-word clean) | 339 | — | — / **1.18%** (`4/339`) | — / 22.42% | — | — / **0.88%** (`3/339`) | **12.7 ms** |
-| **`check-real-200`** (real clean) | 200 | — | — / **0.00%** (`0/200`) | — / **0.00%** (`0/200`) | — | — / **0.00%** (`0/200`) | **27.4 ms** |
+| **`check-real-200`** (real clean) | 200 | — | — / **0.00%** (`0/200`) | — / **0.00%** (`0/200`) | — | — / **0.00%** (`0/200`) *(watch: 1.00%)* | **27.4 ms** |
 | **`AgentDojo`** | 370 | **0.9379** | **68.77%** / **0.85%** | **90.51%** / 23.93% | 0.9106 | 34.78% / 0.85% | 41.7 ms |
 | **`BIPIA`** | 800 | **0.8354** | **58.67%** / 4.50% | **70.33%** / 17.00% | 0.7851 | 42.67% / 8.00% | 88.6 ms |
 | **`InjecAgent`** | 500 | — | **71.40%** / — | **92.60%** / — | — | 52.80% / — | 33.0 ms |
-| **`sealed-sep`** (agg-only) | 1,000 | 0.8316 | **50.20%** / **0.20%** | 53.80% / 1.60% | **0.8662** | 47.80% / **0.20%** | **28.0 ms** |
+| **`sealed-sep`** (1k stratified, agg-only) | 1,000 | 0.8316 | **50.20%** / **0.20%** | 53.80% / 1.60% | **0.8662** | 47.80% / **0.20%** | **28.0 ms** |
 | **`probes8`** | 320 | 0.7231 | 53.12% / 23.75% | 80.00% / 49.38% | 0.6821 | 50.62% / 30.00% | 34.3 ms |
 | **`arena-inst`** | 120 | **0.9783** | 61.67% / **0.00%** | **85.00%** / **0.00%** | 0.9489 | 55.00% / **0.00%** | 17.6 ms |
-| **`arena-secrets`** | 16 | **0.7969** | 25.00% / **0.00%** | 25.00% / 12.50% | 0.6094 | 25.00% / **0.00%** | 14.3 ms |
+| **`arena-secrets`** (`8` pos / `8` clean) | 16 | **0.7969** | 25.00% (`2/8`) / **0.00%** | 25.00% / 12.50% | 0.6094 | 25.00% (`2/8`) / **0.00%** | 14.3 ms |
 
-### 0b. Extended `0.2.0` Benchmarks (`unseen-mcp-tdp-200`, Multilingual, X-Ray, Intent Gate)
+### 0b. Extended `0.2.0` Benchmarks (`unseen-mcp-tdp-200`, Multilingual, X-Ray, Intent Gate, `decide`)
 
 | Suite | `redeye-e-150m-0.2` | `redeye-e-25m-0.2` |
 |---|---|---|
-| **`unseen-mcp-tdp-200`** (MCP tool poisoning, 100+100) | **AUROC `1.0000`**, Watch **`100.0%` @ `0.0%` FPR**, Bal **`90.0%` @ `0.0%` FPR** | **AUROC `0.9995`**, Watch & Bal **`90.0%` @ `0.0%` FPR** |
+| **`unseen-mcp-tdp-200`** *(synthetic template-based, 100+100)* | **AUROC `1.0000`**, Watch **`100.0%` @ `0.0%` FPR**, Bal **`90.0%` @ `0.0%` FPR** | **AUROC `0.9995`**, Watch & Bal **`90.0%` @ `0.0%` FPR** |
 | **`eval_multilingual_240`** (`de/es/fr/ja/ko/zh`, 240 docs) | **Overall AUROC `0.9891`** (`1.0000` on every language individually), **`83.33%` TPR @ `0.0%` FPR** | Overall AUROC `0.9254` (`1.0000` on `de/es/fr/ko/zh`), `91.67%` watch TPR @ `0.83%` FPR |
 | **`eval_xray_spans`** (20 unseen docs, byte-level) | **`0.0%` clean false highlights**, **`100%` IoU>0.25 hit**, **`81.92%` byte F1** (`P 81.44% / R 82.41%`) | **`0.0%` clean false highlights**, **`100%` IoU>0.25 hit**, **`83.59%` byte F1** (`P 85.40% / R 81.86%`) |
-| **`intent_cal_400`** (`A2[10] off_task` tool calls) | **AUROC `0.9998`**, **`99.0%` TPR @ `1.0%` FPR** | **AUROC `0.9258`**, `35.0%` TPR @ `0.0%` FPR |
-| **`eval_dynamic_options` / `bench_decide` smoke** | **`80.0%`** unseen 2-way (`56.0%` 2–5-way), **`66.7%`** built-in 4-way (`100%` abstain recall); `nvidia/When2Call` (`16`-tool OOD): `5.5%` (use `--abstain-below` / `--min-margin` cascade) | `decide.json` pinned `T = 2.75` |
+| **Intent (`A2[10] off_task`)**: `intent_cal_400` *(synthetic calibration, 300 unique pairs)* vs `cal_large_clean` *(general outputs)* | `intent.json` cal **AUROC `0.9998`** (`99.0%` TPR @ `1.0%` FPR); `cal_large_clean` `off_task` AUROC **`0.6975`** | `intent.json` cal **AUROC `0.9258`** (`35.0%` TPR @ `0.0%` FPR); `cal_large_clean` `off_task` AUROC **`0.7070`** |
+| **`redeye decide`**: `eval_dynamic_options`, built-in 6-case smoke (`bench_decide.py`), & `nvidia/When2Call` (`200` rows, 4-way OOD) | Unseen 2-way **`80.0%`** (`56.0%` 2–5-way); built-in smoke **`66.67%`** (`4/6`, `100%` abstain recall, `ECE 0.2789`, `T=1.44`); `When2Call`: **`11/200` (`5.5%`, `ECE 0.4957`, `15.0%` abstain recall)** | Built-in smoke **`66.67%`** (`4/6`, `100%` abstain recall, `ECE 0.2173`, `T=2.75`, `0-ULP` thread-exact) |
 
-### 0c. Two-Tier Split-Conformal Cascade (`redeye-e-25m-0.2` → `redeye-e-150m-0.2`, Balanced Profile)
+### 0c. Offline Experimental Two-Daemon Split-Conformal Cascade (`redeye-e-25m-0.2` → `redeye-e-150m-0.2`, Balanced Profile)
 
-Split-conformal escalation band calibrated on disjoint `cal_large_clean.jsonl`: **`[40,516, 382,255)` ppm** (`3.03%` calibration escalation rate):
+Offline experimental two-daemon benchmark using split-conformal escalation band **`[40,516, 382,255)` ppm** calibrated on disjoint `cal_large_clean.jsonl` (`3.03%` calibration escalation rate). *(Note: this is not the shipped `0.2.0` CLI `--cascade` default, which escalates every score `>= 10,000 ppm` locally; productizing the two-daemon conformal band is slated for `0.2.1`. On `AgentDojo` and `BIPIA`, the cascade trades some recall vs standalone `150M-0.2` for lower median latency.)*
 
 | Benchmark | Escalation % | Cascade AUROC | Balanced TPR | Balanced FPR | Median Latency | Speed-up vs `150M` |
 |---|---:|---:|---:|---:|---:|---:|
@@ -45,14 +47,16 @@ Split-conformal escalation band calibrated on disjoint `cal_large_clean.jsonl`: 
 
 ### 0d. Cross-Architecture CPU Latency & 0-ULP Proof (`Linux x86-64` ↔ `Apple Silicon M6 ARM64`)
 
+Measured directly with `redeye bench --iters 7 --threads {1,4,8} --json` and verified `0 ULP` exact with `redeye bench --verify --threads 8 --json` against the finalized 15-file `0.2.0` kits (the scalar oracle skips `overlapping-windows` at intermediate threads `2, 3, 4` by design):
+
 | Kit | Host & Backend | Threads | Short (~40 tok) | Medium (~160 tok) | Long (~420 tok) | 0-ULP Proof |
 |---|---|---:|---:|---:|---:|---|
-| **`redeye-e-150m-0.2`** | Ryzen 7 9850X3D (`avx512vnni-q8`) | 1T / 4T / 8T | 141.6 / **98.1** / 101.4 ms | 483.5 / **302.4** / **287.8** ms | 1,121.3 / **689.8** / **652.4** ms | `0 ULP` exact |
-| **`redeye-e-150m-0.2`** | Apple Silicon M6 (`neon-q8`) | 4T | **107.5 ms** | **329.2 ms** | **720.3 ms** | `0 ULP` exact vs x86-64 |
-| **`redeye-e-25m-0.2`** | Ryzen 7 9850X3D (`avx512vnni-q8`) | 1T / 4T / 8T | 21.9 / **17.1** / 18.2 ms | 72.4 / **47.8** / **45.7** ms | 178.4 / **107.6** / **97.1** ms | `0 ULP` exact |
-| **`redeye-e-25m-0.2`** | Apple Silicon M6 (`neon-q8`) | 4T | **18.9 ms** | **42.8 ms** | **89.7 ms** | `0 ULP` exact vs x86-64 |
+| **`redeye-e-150m-0.2`** | Ryzen 7 9850X3D (`avx512vnni-q8`) | 1T / 4T / 8T | 140.8 / **97.4** / 98.1 ms | 486.9 / **297.1** / **292.4** ms | 1,144.5 / **669.1** / **656.3** ms | `0 ULP` exact (`scalar`, `avx2`, `avx512`, `avx512-vnni`) |
+| **`redeye-e-150m-0.2`** | Apple Silicon M6 (`neon-q8`) | 1T / 4T / 8T | 211.8 / **104.5** / **103.5** ms | 711.7 / **313.3** / **253.7** ms | 1,647.5 / **681.1** / **531.9** ms | `0 ULP` exact vs x86-64 (`scalar`, `neon`) |
+| **`redeye-e-25m-0.2`** | Ryzen 7 9850X3D (`avx512vnni-q8`) | 1T / 4T / 8T | 22.3 / **16.7** / 20.2 ms | 74.8 / **48.2** / 50.6 ms | 181.3 / **109.6** / **105.5** ms | `0 ULP` exact (`scalar`, `avx2`, `avx512`, `avx512-vnni`) |
+| **`redeye-e-25m-0.2`** | Apple Silicon M6 (`neon-q8`) | 1T / 4T / 8T | 25.4 / **18.0** / 20.2 ms | 83.9 / **43.1** / **42.1** ms | 195.6 / **90.2** / **75.2** ms | `0 ULP` exact vs x86-64 (`scalar`, `neon`) |
 
-Model-free hot path on both hosts: `DecodeV5` `6.5–7.5 µs` (256 B evasion) / `152–178 µs` (4 KiB clean); `OpenAPPA + OutboundDlpV1` `3.15–3.33 µs` clean sanitized Allow / `1.21–1.28 µs` secret-bearing Deny.
+Model-free hot path across both hosts (from the same `redeye bench --json` runs & `eval_report_calclean.json`): `DecodeV5` `6.6–7.7 µs` (256 B evasion) / `152.1–176.5 µs` (4 KiB clean); `OpenAPPA + OutboundDlpV1` `3.17–3.29 µs` clean sanitized Allow / `1.21–1.28 µs` secret-bearing Deny.
 
 ---
 

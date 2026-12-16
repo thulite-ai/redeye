@@ -251,8 +251,8 @@ pub(crate) fn resolve_kit_dir_for(explicit: Option<&str>, deep: bool) -> Option<
     let root = default_kits_root();
     let order = if deep {
         [
-            "redeye-e-150m-0.2",
             "redeye-e-380m-0.1",
+            "redeye-e-150m-0.2",
             "redeye-e-150m-0.1",
             "redeye-e-25m-0.2",
         ]
@@ -2564,7 +2564,7 @@ fn write_kit_thresholds(out: &mut String, cuts: &KitCuts) {
 
 /// Format offline-friendly `redeye kit fetch` instructions (never performs hidden network I/O).
 ///
-/// Validates `name` against the released 0.1.0 kits (accepting short aliases `150m` and `380m`).
+/// Validates `name` against the released 0.2.0 and legacy 0.1.0 kits (accepting short aliases `150m`, `25m`, `tiny`, and `380m`).
 ///
 /// # Errors
 ///
@@ -2577,7 +2577,7 @@ pub(crate) fn format_kit_fetch(name: Option<&str>) -> Result<String, String> {
         Some("380m" | "redeye-e-380m-0.1") => "redeye-e-380m-0.1",
         Some(other) => {
             return Err(format!(
-                "unknown model kit `{other}` (expected `150m`, `25m`, `redeye-e-150m-0.2`, `redeye-e-25m-0.2`, `redeye-e-150m-0.1`, or `380m`)"
+                "unknown model kit `{other}` (expected `150m`, `25m`, `tiny`, `redeye-e-150m-0.2`, `redeye-e-25m-0.2`, `redeye-e-150m-0.1`, or `380m`)"
             ));
         }
     };

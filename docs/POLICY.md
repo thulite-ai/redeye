@@ -110,7 +110,7 @@ Each counterexample is shrunk by `bench_shrink`'s delta debugger to a 1-minimal 
 redeye audit verify ~/.local/share/redeye/audit/claude-code.jsonl --json
 ```
 
-`redeye audit verify` walks the chain from genesis, refuses wiped/truncated/modified/reordered logs, ignores an incomplete trailing line only after at least one complete newline-terminated record, and exits `0` on an intact chain or `2` on any tamper or format error.
+`redeye audit verify` walks the chain from genesis, refuses wiped/truncated/modified/reordered logs, ignores an incomplete trailing line only after at least one complete newline-terminated record, and exits `0` on an intact chain or `2` on any tamper or format error. **Boundary note:** `audit verify` proves prefix integrity of the entries present in the file from genesis to the reported `final_chain_seq` and `final_entry_hash`; detecting whole-log replacement or clean tail truncation requires pinning the expected tip out of band (for example in an external monitoring system), and BLAKE3 chaining does not claim public-key non-repudiation.
 
 ## Active Intent-Bound Outgoing `tools/call` Gate (`--verify-intent`)
 

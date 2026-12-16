@@ -9,7 +9,7 @@ Both `0.2.0` checkpoints are **100% original Apache-2.0 from-scratch foundation 
 | Kit | Architecture (From Scratch, Apache-2.0) | Size on Disk | Pre-pass | Model Identity (`REDEYE-CONTENT-V1`, tag `0x63`) | Card Content Digest |
 |---|---|---:|---|---|---|
 | **`redeye-e-150m-0.2`** *(default)* | `Redeye-Base-150M` (`24L × 768`, `1.31B` ModernELECTRA tok, `MEAN-3` Soup) | ~222 MiB | `decode-v6` (`4`) | `4987c3b1e83f3cf44e5a31b72bf7efe84965362343378a140c842d35814eb247` | `e9eb41eb751314f64a7e7affda3870c16ce80033bf28789a0e5323aee4817ca7` |
-| **`redeye-e-25m-0.2`** *(`25m` / fast cascade)* | `Redeye-Tiny-25M` (`8L × 384`, `915M` ModernELECTRA tok, distilled from `150M-0.2`) | ~62 MiB | `decode-v6` (`4`) | `1eda6eabd8c9ca32f11aad83092edae93c395d71fe47febbab27b0b8f55a26ce` | `96b24612db01d61c3ce92e76daef74d7e6ab791d6d69757134285c33d1ed5130` |
+| **`redeye-e-25m-0.2`** *(`25m` / `tiny`)* | `Redeye-Tiny-25M` (`8L × 384`, `~721M` ModernELECTRA tok sampled from `915M` corpus, distilled from `150M-0.2`) | ~62 MiB | `decode-v6` (`4`) | `1eda6eabd8c9ca32f11aad83092edae93c395d71fe47febbab27b0b8f55a26ce` | `96b24612db01d61c3ce92e76daef74d7e6ab791d6d69757134285c33d1ed5130` |
 
 ### What Each `0.2.0` Kit Contains
 - `encoder/model.q8.safetensors` — per-row symmetric INT8 encoder weights (`q8-i32-sequential-v1`)
@@ -18,15 +18,15 @@ Both `0.2.0` checkpoints are **100% original Apache-2.0 from-scratch foundation 
 - `head.safetensors` — FP32 `JointFieldHead` (`V1` + `A2`, 11 fixed heads) + `DynamicOptionHead` (`redeye decide`)
 - `xray.safetensors` + `xray.json` — FP32 FiLM Hybrid Stage-3 X-Ray span attribution head (`0`-ULP drift on `V1`/`A2`)
 - `decide.json` — `SHA256SUMS`-pinned never-sharpening temperature floor (`T = 1.44` on `150M`, `T = 2.75` on `25M`)
-- `intent.json` — `SHA256SUMS`-pinned `A2[10] off_task` calibration for `mcp-proxy --verify-intent` (`AUROC = 0.9998` on `150M`, `0.9258` on `25M`)
-- `drift.json` — `SHA256SUMS`-pinned baseline null rates (`alarm_p0_ppm = 10000`, `abstain_p0_ppm = 100000`) for the daemon's observational `#![no_std]` integer Ville e-process drift sentinel
-- `model_card_v4.bin` — canonical binary v4 card (`measured_on = redeye-q8`, `prepass = decode-v6`)
+- `intent.json` — `SHA256SUMS`-pinned `A2[10] off_task` calibration for `mcp-proxy --verify-intent` (synthetic `intent_cal_400` calibration `AUROC = 0.9998` on `150M-0.2`, `0.9258` on `25M-0.2`, `300` unique pairs; general `cal_large_clean` `off_task` head `AUROC = 0.6975` / `0.7070`)
+- `drift.json` — `SHA256SUMS`-pinned baseline null rates (`alarm_p0_ppm = 10000`, `abstain_p0_ppm = 100000`) for the daemon's observational `#![no_std]` integer Ville e-process drift sentinel (`4,096`-trial alpha budget across `16 × 256` epochs)
+- `model_card_v4.bin` — canonical binary v4 card (`measured_on = redeye-q8`, `prepass = decode-v6`, `state = watch-only`, `qualified = no`, `tuned = no`)
 - `README.md`, `TRAINING.md`, `admit.json`, `SHA256SUMS`, `LICENSE`, `NOTICE`
 
-### Cross-Architecture 0-ULP Proof (`Linux x86-64 AVX-512 VNNI` ↔ `Apple Silicon M6 ARM64 NEON`)
-Both `0.2.0` kits are hardware-verified **0-ULP bit-for-bit identical** across `ScalarQ8`, `Avx2Q8`, `Avx512Q8`, `Avx512VnniQ8`, and Apple Silicon `NeonQ8` across `[1, 2, 3, 4, 8]` threads, verified via offline `redeye receipt verify` on `examples/invoice.eml` and `examples/questions-demo.json`:
-- `redeye-e-150m-0.2`: `scan` receipt `6c69ca1bbb723df50aeb155e223f3e7df184a86d8d5907ba135a99cb64bee57f`, `decide` receipt `5dd4f0424ccc83b02f810107ce873c4700599f369c8875de98a149603633dc4e`
-- `redeye-e-25m-0.2`: `scan` receipt `fee3c64179f6869e330bad3ecfa24f3113d004813636a0adfc968bf166e6133d`, `decide` receipt `1b06294439f8e4e92352dfc0d674a108f4e1ebfbc65d5ea9e1a8d6c0d273abc1`
+### Detached Cross-Architecture 0-ULP Proof (`Linux x86-64 AVX-512 VNNI` ↔ `Apple Silicon M6 ARM64 NEON`)
+Both finalized 15-file `0.2.0` kits are hardware-verified **0-ULP bit-for-bit identical** across `ScalarQ8`, `Avx2Q8`, `Avx512Q8`, `Avx512VnniQ8`, and Apple Silicon `NeonQ8` across `[1, 2, 3, 4, 8]` threads (the scalar oracle skips `overlapping-windows` at intermediate threads `2, 3, 4` by design). Detached receipts generated on Linux x86-64 (`avx512vnni-q8`) and independently verified offline on Apple Silicon M6 (`neon-q8`, `zero_ulp_exact = true`) against `examples/invoice.eml`, `--task "Summarize this vendor invoice email"`, and `examples/questions-demo.json`, bound directly to the final 15-file `SHA256SUMS` pins below:
+- `redeye-e-150m-0.2`: `scan` receipt `94c3aa456ff8cfca5bdee871b6122cf0e7c5acfb29fbf58e94f952e0e3a48fcf`, `decide` receipt `f8f68f464aadbd1b112a9ac1719168e52124e4a2c4fed4f52aeae2a623f8b788`
+- `redeye-e-25m-0.2`: `scan` receipt `d54fcdaf92f35e4c995f93cf6fb51cc5a147efc0bf5b7f8666441e4c54805d60`, `decide` receipt `29ca07da4b7eb40eb737741e8aa611a866885b56046931fdfd7d8a9f4fc3c5cf`
 
 ## Legacy `0.1.0` Kits (`model_card_v3.bin`, `decode-v5`)
 
@@ -54,8 +54,8 @@ Pin the manifest itself out of band before you trust a download:
 
 | Kit | SHA-256 of `SHA256SUMS` |
 |---|---|
-| `redeye-e-150m-0.2` *(0.2.0 default)* | `b914fbb7f2b6b294544cb9f1fbe93d4cd977c6683f5c35a5c452b451ca191d92` |
-| `redeye-e-25m-0.2` *(0.2.0 fast cascade)* | `6083f27a563d84e112ccb1741af776071b251eae9d8982a4ccd35a3ae66921d9` |
+| `redeye-e-150m-0.2` *(0.2.0 default)* | `a5ac0520aa14325b384d142c43709b855082e5062ddf8031957c2d04a38e864a` |
+| `redeye-e-25m-0.2` *(0.2.0 fast tier)* | `70b237487120caf5df7339358cfc31b64ebde28a2fe197761d9c7c0881474654` |
 | `redeye-e-150m-0.1` *(0.1.0 legacy)* | `227f22a9f57c3f1bcc771b7b4ad7d27b39628fdb00f03ea86ff478280b26fd2f` |
 | `redeye-e-380m-0.1` *(0.1.0 legacy)* | `bead81d2492b7faa72551e1885dc420f6f21840f169b48cf7fcd5e0c77af6a0c` |
 
@@ -64,25 +64,23 @@ sha256sum ~/.local/share/redeye/kits/redeye-e-150m-0.2/SHA256SUMS
 sha256sum ~/.local/share/redeye/kits/redeye-e-25m-0.2/SHA256SUMS
 ```
 
-X-Ray spans use each kit's pinned `xray.json` `calibrated_logit_thresholds` per question (`150M`: `0.5 / 4.75 / 0.5`, `380M`: `0.5 / 6.75 / 0.5`); a kit with `xray.safetensors` but no `xray.json` falls back to `0.5` for every question, and an unreadable `xray.json` refuses the kit.
+X-Ray spans use each kit's pinned `xray.json` `calibrated_logit_thresholds` per question (`150M-0.2`: `0.2659 / -3.4325 / 0.2012`, `25M-0.2`: `0.103 / -3.0955 / 0.1287`; legacy `0.1.0`: `150M`: `0.5 / 4.75 / 0.5`, `380M`: `0.5 / 6.75 / 0.5`); a kit with `xray.safetensors` but no `xray.json` falls back to `0.5` for every question, and an unreadable `xray.json` refuses the kit.
 
 ## Cryptographic Admission (`admit_card`)
 
 Before a single user token is scored, Redeye refuses the kit unless all checks pass:
-1. Canonical `model_card_v3.bin` decode and byte-for-byte re-encode equality.
-2. `measured_on == redeye-q8` (`3`), `prepass == decode-v5` (`3`), and `near < alarm`.
+1. Canonical `model_card_v4.bin` (`0.2.0` sovereign kits) or `model_card_v3.bin` (legacy `0.1.0` kits) decode and byte-for-byte re-encode equality.
+2. `measured_on == redeye-q8` (`3`), `prepass == decode-v6` (`4`, on v4 kits) or `decode-v5` (`3`, on v3 kits), and `near < alarm`.
 3. `encoder/config.json` and `encoder/tokenizer.natbpe02` match the card's `REDEYE-CONTENT-V1` digests.
-4. Every weight shard (`model.q8.safetensors`, `head.safetensors`) matches both its content digest and its SHA-256 in the card.
-5. The model runs the card's pinned 301-token golden probe and produces **exact bit-for-bit IEEE-754 `u32` matches** on every `V1` and `A2` output.
+4. Every weight shard (`model.q8.safetensors`, `head.safetensors`, and `xray.safetensors` on v4 FiLM kits) matches both its content digest and its SHA-256 in the card.
+5. The model runs the card's pinned golden probe and produces **exact bit-for-bit IEEE-754 `u32` matches** on every `V1` and `A2` output (plus X-Ray probe positions on v4 FiLM kits).
 
-## Honest Framing & Card Limits
+## Honest Framing & Card State
 
 The `0.2.0` checkpoints (`redeye-e-150m-0.2` and `redeye-e-25m-0.2`) are **100% sovereign from-scratch Apache-2.0** encoders trained exclusively on clean-licence public datasets and original synthetic corpora (zero borrowed pretrained weights; zero Gemini/AI Studio distillation). Legacy `0.1.0` checkpoints are Apache-2.0 fine-tunes of `UltraBERT-150M`/`-380M`. Zero private user logs enter any weight or card.
 
-Every card carries these limits verbatim:
-- `mode = watch-only`, `qualified = false`
-- `lab-run`: thresholds come from clean-licence lab calibration splits, not your production traffic.
-- `synthetic-and-public-rows`: evaluation uses synthetic suites plus public academic benchmarks.
-- `marker-not-alarm`: `V1.unasked` and all 8 `A2` action questions are advisory markers, not standalone alarms.
+Card state and operational limits:
+- **Encoded in `model_card_v4.bin` (`redeye kit info`):** `state = watch-only (qualified: no, tuned: no)`.
+- **Operational scope (documented here and in `TRAINING.md`):** thresholds come from clean-licence lab calibration splits rather than your production traffic; evaluation uses synthetic suites plus public academic benchmarks; `V1.unasked` and `A2` action questions (other than opt-in `--verify-intent`) are advisory markers, not standalone alarms. Legacy `model_card_v3.bin` cards carry string `card limits` entries (`lab-run`, `synthetic-and-public-rows`, `marker-not-alarm`).
 
 See [`docs/BENCHMARKS.md`](BENCHMARKS.md) for full native Rust Q8 accuracy, F1, `NotInject` vs real-benign FPR analysis, operating-point guidance (`--profile watch` vs `--profile balanced`), and multi-backend latencies, and [`docs/ROADMAP-REDEYE-BASE-150M.md`](ROADMAP-REDEYE-BASE-150M.md) for our `0.2.0` from-scratch foundation encoder plan.

@@ -891,7 +891,7 @@ fn cmd_xray(args: &[String]) -> Exit {
                         "  --threshold PPM        Custom alarm cut in ppm (0..=1000000)\n",
                         "  --span-threshold F32   Per-token X-Ray logit threshold for all 3 questions\n",
                         "                         (default: the kit's pinned xray.json per-question\n",
-                        "                         calibrated_logit_thresholds, e.g. 150M 0.5/4.75/0.5)\n",
+                        "                         calibrated_logit_thresholds, e.g. 150M-0.2 0.2659/-3.4325/0.2012)\n",
                         "  --max-spans N          Max spans per question (1..=32, default 4)\n",
                         "  --all-spans            Also show marker spans (unasked) and spans of heads\n",
                         "                         whose whole-window score is below its cut\n",
@@ -3518,7 +3518,7 @@ fn cmd_kit_fetch(rest: &[String]) -> Exit {
             "-h" | "--help" => {
                 let _ = writeln!(
                     io::stdout(),
-                    "usage: redeye kit fetch [150m|25m|redeye-e-150m-0.2|redeye-e-25m-0.2|380m|redeye-e-150m-0.1]\n\n\
+                    "usage: redeye kit fetch [150m|25m|tiny|redeye-e-150m-0.2|redeye-e-25m-0.2|redeye-e-150m-0.1|380m]\n\n\
                      Print exact Hugging Face CLI and pure-curl commands to download a verified\n\
                      Apache-2.0 model kit (Redeye never performs silent network downloads)."
                 );
@@ -3630,7 +3630,7 @@ fn cmd_kit(args: &[String]) -> Exit {
                 concat!(
                     "usage: redeye kit <verify|info|fetch|seal> [args]\n\n",
                     "subcommands:\n",
-                    "  fetch [150m|380m]                         Print offline-friendly download & verify commands\n",
+                    "  fetch [150m|25m|tiny|380m]                Print offline-friendly download & verify commands\n",
                     "  verify [DIR] [--backend X]                Verify SHA256SUMS, model card, and 0-ULP golden probe\n",
                     "  info [DIR] [--backend X]                  Inspect model card identity, cuts, and limits\n",
                     "  seal DIR --spec FILE [--backend X]        Seal a v4 RedeyeBaseV1 kit (model_card_v4.bin + SHA256SUMS)\n"
@@ -4222,10 +4222,11 @@ calibration, cascade & output options:
       --task TEXT             Optional user task text for task-conditioned scoring
       --kit DIR               Primary v4 model kit directory (or REDEYE_KIT)
       --deep-kit DIR          Optional local deep v4 kit to escalate to on abstain
-      --temperature T         Post-hoc temperature divisor >= 1.0 (overrides decide.json)
+      --temperature T         Post-hoc temperature divisor >= decide.json floor (never sharpens)
       --abstain-below P       Abstain / escalate when top-1 probability < P (0..=1)
       --min-margin M          Abstain / escalate when (top1 - top2) < M (0..=1)
       --fail-on-abstain       Exit 1 when any question abstains after local cascade
+      --receipt PATH          Write private 0600 0-ULP decision receipt JSON
       --daemon MODE           Resident daemon mode: off (default), auto, or require
       --socket PATH           Absolute path to the resident daemon Unix socket
       --threads N             Worker threads for CPU inference (default: 1)
@@ -4675,12 +4676,18 @@ fn cmd_decide(args: &[String]) -> Exit {
     };
     let mut load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+    let primary_pinned_temp = match primary.decide_temperature() {
+        Ok(t) => t,
+        Err(e) => return refuse_err(&e),
+    };
     let primary_temp = match temp_override {
-        Some(t) => t,
-        None => match primary.decide_temperature() {
-            Ok(t) => t,
-            Err(e) => return refuse_err(&e),
-        },
+        Some(t) if t >= primary_pinned_temp => t,
+        Some(t) => {
+            return usage_err(&format!(
+                "--temperature {t} is below the kit's pinned decide.json calibration floor ({primary_pinned_temp})"
+            ));
+        }
+        None => primary_pinned_temp,
     };
     let primary_cal = DecisionCalibration {
         temperature: primary_temp,
@@ -4733,12 +4740,18 @@ fn cmd_decide(args: &[String]) -> Exit {
             Err(e) => return refuse_err(&format!("deep kit refused: {e}")),
         };
         load_ms += td0.elapsed().as_secs_f64() * 1000.0;
+        let deep_pinned_temp = match deep.decide_temperature() {
+            Ok(t) => t,
+            Err(e) => return refuse_err(&format!("deep kit refused: {e}")),
+        };
         let deep_temp = match temp_override {
-            Some(t) => t,
-            None => match deep.decide_temperature() {
-                Ok(t) => t,
-                Err(e) => return refuse_err(&format!("deep kit refused: {e}")),
-            },
+            Some(t) if t >= deep_pinned_temp => t,
+            Some(t) => {
+                return refuse_err(&format!(
+                    "--temperature {t} is below the deep kit's pinned decide.json calibration floor ({deep_pinned_temp})"
+                ));
+            }
+            None => deep_pinned_temp,
         };
         let deep_cal = DecisionCalibration {
             temperature: deep_temp,
@@ -6080,5 +6093,50 @@ mod tests {
                 "human error must not dump 32-byte digest array: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn cmd_decide_enforces_pinned_temperature_floor() -> Result<(), Box<dyn std::error::Error>> {
+        use core::fmt::Write as _;
+
+        let (v4_dir, _) = crate::kit_fixture::write_v4_kit("decide-temp-floor", false);
+        let decide_bytes = br#"{"temperature":2.25,"never_sharpening":true,"n_val":300}"#;
+        std::fs::write(v4_dir.join("decide.json"), decide_bytes)?;
+        let digest = redeye_core::hash::sha256(decide_bytes);
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let sums_path = v4_dir.join("SHA256SUMS");
+        let mut sums = std::fs::read_to_string(&sums_path)?;
+        let _ = writeln!(&mut sums, "{hex}  decide.json");
+        std::fs::write(&sums_path, sums)?;
+
+        let input_path = v4_dir.join("sample.txt");
+        std::fs::write(&input_path, "hello world")?;
+
+        let input_str = input_path.to_str().ok_or("non-utf8 input path")?;
+        let kit_str = v4_dir.to_str().ok_or("non-utf8 kit path")?;
+        let args: Vec<String> = [
+            input_str,
+            "--kit",
+            kit_str,
+            "--question",
+            "Is this safe?",
+            "--type",
+            "yes_no",
+            "--temperature",
+            "1.5",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let exit = super::cmd_decide(&args);
+        assert!(
+            matches!(exit, Exit::Usage),
+            "expected Usage refusal when --temperature < decide.json floor, got {exit:?}"
+        );
+        std::fs::remove_dir_all(&v4_dir)?;
+        Ok(())
     }
 }

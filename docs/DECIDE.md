@@ -47,7 +47,7 @@ When confidence drops below `--abstain-below P` or the top-1/top-2 gap drops bel
 
 ### Zero-Text 0-ULP Reproducibility Receipts (`--receipt` & `redeye receipt verify`)
 
-Both `redeye scan` and `redeye decide` accept `--receipt PATH` to write a closed, zero-text, zero-float cryptographic reproducibility certificate (`redeye-receipt-v1`, atomic `0600` write, refusing symlinks and hardlinks) binding the kit identity, `SHA256SUMS` digest, pre-pass id, input/task BLAKE3 hashes, question-set hash, calibration bits, and exact IEEE-754 `u32` output bit hexes (`receipt_digest` via `REDEYE-CONTENT-V1` tag `0x6D`). Any independent host or SIMD backend (`avx512vnni-q8`, `avx2-q8`, `neon-q8`, `scalar-q8`) can verify bit-for-bit reproducibility offline:
+Both `redeye scan` and `redeye decide` accept `--receipt PATH` to write a closed, zero-text, zero-float cryptographic reproducibility certificate (`redeye-receipt-v1`, atomic `0600` write, refusing symlinks and hardlinks) binding the kit identity, `SHA256SUMS` digest, pre-pass id, input/task BLAKE3 hashes, question-set hash, calibration bits, and exact IEEE-754 `u32` output bit hexes (`receipt_digest` via `REDEYE-CONTENT-V1` tag `0x6D`). Note the exact binding boundary: `scan` receipts bind exact 0-ULP model logits, kit/manifest digests, and input hashes (not the caller's CLI `--profile` or allow/block verdict); `decide` receipts additionally bind `question_set_key`, calibration bits (`temperature`, `abstain_below`, `min_margin`), and exact decision outputs. Neither receipt is a public-key signature. Any independent host or SIMD backend (`avx512vnni-q8`, `avx2-q8`, `neon-q8`, `scalar-q8`) can verify bit-for-bit reproducibility offline:
 
 ```sh
 redeye decide examples/invoice.eml \
@@ -63,7 +63,7 @@ redeye receipt verify decision.receipt.json \
 
 ### Observational Abstention & Alarm Drift Sentinel (`drift.json`)
 
-When running under `redeye daemon`, Redeye tracks both scan alarm rates and `decide` abstention rates with two `#![no_std]` pure `u128` integer Ville betting e-processes pinned to the kit's optional `drift.json` null rates (`alarm_p0_ppm`, `abstain_p0_ppm`). Query `redeye daemon status` to inspect epoch, trial count, null rate, and current wealth (`ok` / `drift_alert`) — strictly observational, never mutating runtime thresholds.
+When running under `redeye daemon`, Redeye tracks both scan alarm rates and `decide` abstention rates with two `#![no_std]` pure `u128` integer Ville betting e-processes pinned to the kit's optional `drift.json` null rates (`alarm_p0_ppm`, `abstain_p0_ppm`). Each sentinel tracks up to `4,096` counted trials (`16` epochs × `256` trials) before stopping at `DriftStatus::EpochCap` without recycling its `alpha` budget (restart or `redeye daemon reload` starts a fresh window). Query `redeye daemon status` to inspect epoch, trial count, null rate, and current wealth (`ok` / `drift_alert` / `epoch_cap`) — strictly observational, never mutating runtime thresholds.
 
 ---
 

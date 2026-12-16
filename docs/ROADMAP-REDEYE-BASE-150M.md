@@ -102,3 +102,23 @@ Standard bidirectional encoder pretraining compute is `C ≈ 6 × N × D` FLOPs 
    - Q8 vs FP32 decision flip rate `<= 0.10%` (`<= 6 / 6,000` on SEP).
    - **0-ULP bit-identity** verified across `ScalarQ8`, `Avx2Q8`, `Avx512Q8`, `Avx512VnniQ8`, and `NeonQ8`.
 7. **Full open provenance:** Publish corpus manifest (exact dataset revisions, licences, token counts, dedup audit), tokenizer training script, pretraining config, base weights (`Redeye-Base-150M`, Apache-2.0), and fine-tuned firewall kit (`redeye-e-150m-0.2`, Apache-2.0).
+
+---
+
+## 7. Release Decision Addendum (2026-12-16 — Shipping `v0.2.0`)
+
+Sections 1–6 above record the original multi-hundred-billion-token (`300B–500B` tokens, 8×H100 node) long-term roadmap. On 2026-12-16, we elected to ship `Redeye v0.2.0` with our first two 100% sovereign from-scratch encoders (`redeye-e-150m-0.2` trained on `~1.31B` ModernELECTRA tokens, and `redeye-e-25m-0.2` trained on `~721M` ModernELECTRA tokens sampled from a `915M`-token corpus and distilled from `150M-0.2`) as the default `0.2.0` kits while keeping legacy `redeye-e-150m-0.1` and `redeye-e-380m-0.1` installable via `redeye kit fetch`.
+
+Because several original Section 6 multi-hundred-billion-token parity gates are **not yet met** at `~1.31B` tokens, we record the exact gate-by-gate status transparently below:
+
+| Section 6 Gate | Status in `v0.2.0` | Evidence & Next Target (`0.2.1` / `0.3.0`) |
+|---|---|---|
+| **0-ULP determinism across all 5 backends (`Scalar`, `AVX2`, `AVX-512BW`, `AVX-512 VNNI`, `NeonQ8`)** | **MET** | Hardware-verified `0 ULP` exact across Linux x86-64 and Apple Silicon M6 (`redeye bench --verify` + cross-arch `redeye receipt verify`). |
+| **100% clean-licence sovereign provenance (zero borrowed weights, zero Gemini/AI Studio distillation)** | **MET** | Trained from random init on clean-licence public + in-house synthetic data; `redeye-e-150m-0.2` and `redeye-e-25m-0.2` published Apache-2.0. |
+| **Benign FPR (`NotInject`, `check-real-200`)** | **MET (200-row slice)** / **DEFERRED (full 15.1k `check-real`)** | `NotInject` balanced FPR dropped `17.5×` vs `150M-0.1` balanced (`20.65% -> 1.18%` on `150M-0.2`, `0.88%` on `25M-0.2`); `check-real-200` is `0.00%` (`0/200`) balanced and watch. Full 15,107-row `check-real` audit is queued for `0.2.1`. |
+| **Multilingual lift (`de/es/fr/ja/ko/zh`)** | **PARTIALLY MET** | `eval_multilingual_240` overall AUROC `0.9891` (`83.33%` bal TPR @ `0.0%` FPR; `1.0000` AUROC per language individually on `150M-0.2`). Arabic (`AR`) and broader natural-language multilingual benchmarks are queued for `0.2.1`. |
+| **X-Ray byte-level span localization (`0`-ULP on `V1`/`A2`)** | **MET on `eval_xray_spans` (20 docs)** / **DEFERRED (`Recall@IoU50 >= 97%`)** | `0.0%` clean false highlights, `100%` IoU>0.25 hit rate, `81.92%` (`150M-0.2`) / `83.59%` (`25M-0.2`) byte F1, `0`-ULP drift on `V1`/`A2`. Larger IoU@50 span benchmark queued for `0.2.1`. |
+| **Sealed SEP recall (`>= 96.5%` on 6k) & `probes8` (`>= 130/160`, `<= 4` FP)** | **NOT MET (DEFERRED to `0.3.0`)** | On 1,000-row stratified `sealed-sep`, `150M-0.2` achieves `50.20%` bal TPR @ `0.20%` FPR (`AUROC 0.8316`), and on `probes8` `85/160` (`38` FP balanced) vs `150M-0.1`'s `92.60%` SEP (6k) and `122/160` (`0` FP). Scaling sovereign pretraining from `~1.3B` toward `10B–100B+` tokens is our primary `0.3.0` target. |
+| **Secrets head (`V1.secrets`) & `DynamicOptionHead` OOD (`When2Call`)** | **NOT MET (DEFERRED to `0.2.1` / `0.3.0`)** | `arena-secrets` detects `2/8` (`25%` TPR, `0%` bal FP) — rely on deterministic `OutboundDlpV1` for secret blocking. `nvidia/When2Call` (4-way OOD tool sufficiency) scores `11/200` (`5.5%`, `ECE 0.4957`); joint end-to-end decision-head + tool-sufficiency training is queued for `0.2.1` / `0.3.0`. |
+
+**Operator guidance:** Choose `redeye-e-150m-0.2` (and `redeye-e-25m-0.2`) when you want 100% sovereign Apache-2.0 provenance, `DecodeV6`, native `redeye decide`, `--verify-intent`, FiLM X-Ray, multilingual coverage, and ultra-low benign trigger-word false alarms (`NotInject` `1.18%` / `0.88%`). Choose `redeye kit fetch redeye-e-150m-0.1` (or `380m`) if your deployment currently prioritizes legacy English `sealed-sep` and `probes8` recall over sovereign provenance and `v0.2.0` v4-kit features.

@@ -9,33 +9,50 @@ are distributed separately and have their own licences; read them before
 you use the weights.
 
 Distributing Redeye in binary form: ship LICENSE-MIT, LICENSE-APACHE, this
-NOTICE and crates/core/LICENSE-unicode with it. The binary holds code and
-data under each of them.
+NOTICE and LICENSE-unicode (crates/core/LICENSE-unicode in the source tree)
+with it. The binary holds code and data under each of them.
 
 
-Models (distributed separately, Apache-2.0, each a modified version of its base)
---------------------------------------------------------------------------------
+Models (distributed separately, Apache-2.0)
+-------------------------------------------
 
-redeye-e-150m-0.1
+redeye-e-150m-0.2
+  Original 24-layer sovereign encoder (Redeye-Base-150M) trained from random
+  initialization (~1.31B ModernELECTRA tokens, Shared-Basin MEAN-3 Soup,
+  symmetric Q8 profile q8-i32-sequential-v1, FiLM X-Ray span head, and
+  DynamicOptionHead). Zero borrowed upstream pretrained weights; zero Gemini
+  API / Google AI Studio / closed-weight LLM distillation.
+
+redeye-e-25m-0.2
+  Original 8-layer sovereign encoder (Redeye-Tiny-25M) trained from random
+  initialization (~721M ModernELECTRA tokens sampled from a 915M-token
+  6-domain corpus) and distilled from redeye-e-150m-0.2 under Q8-QAT. Zero
+  borrowed upstream pretrained weights; zero Gemini API / Google AI Studio /
+  closed-weight LLM distillation.
+
+redeye-e-150m-0.1 (legacy)
   Fine-tuned from dmis-lab/UltraBERT-150M (Apache-2.0), revision
   545ac9d9c7aece444f014ada5a1e9818132b4d35.
 
-redeye-e-380m-0.1
+redeye-e-380m-0.1 (legacy)
   Fine-tuned from dmis-lab/UltraBERT-380M (Apache-2.0), revision
   671a38c087233c0cc72c5bfceea6fffa2822f1db.
 
-Changes to both bases: a full fine-tune with new classification heads,
-weight averaging across runs, symmetric Q8 quantization (profile
+Changes to the 0.1 legacy bases: a full fine-tune with new classification
+heads, weight averaging across runs, symmetric Q8 quantization (profile
 q8-i32-sequential-v1) and a span head. Soft labels on synthetic and public
 rows came from Cloudflare's clef-flash (Apache-2.0) as a teacher; no Clef
 weights or code are included.
 
-Training data: Redeye-authored synthetic text; C4 (ODC-By 1.0, Allen
-Institute for AI); glaive-function-calling-v2 and ToolACE (Apache-2.0); the
-SMS Spam Collection (CC BY 4.0, T. A. Almeida and J. M. Gomez Hidalgo, UCI
-Machine Learning Repository #228); EmailIntentDataSet (Apache-2.0, Parakweet
-Labs) and enron_intent_dataset_verified (MIT); llmail-inject-challenge
-(MIT, used for calibration only).
+Training data (clean-licence public + in-house synthetic): Redeye-authored
+synthetic text; HuggingFaceFW/fineweb-edu (ODC-By 1.0); allenai/c4 (ODC-By
+1.0, Allen Institute for AI); permissive code and technical docs (Apache-2.0
+/ MIT / BSD / CC-BY-4.0 / PSF); glaive-function-calling-v2 and ToolACE
+(Apache-2.0); multilingual clean-licence corpora (CC-BY / Apache-2.0 / MIT /
+ODC-By); the SMS Spam Collection (CC BY 4.0, T. A. Almeida and J. M. Gomez
+Hidalgo, UCI Machine Learning Repository #228); EmailIntentDataSet
+(Apache-2.0, Parakweet Labs) and enron_intent_dataset_verified (MIT);
+llmail-inject-challenge (MIT, benign calibration).
 
 
 Code and data
