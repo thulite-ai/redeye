@@ -355,9 +355,10 @@ fn hold_lock(dir: &Path, euid: u32) -> Result<File, String> {
     }
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(fs::TryLockError::WouldBlock) => {
-            Err(format!("another redeye daemon holds `{}`", path.display()))
-        }
+        Err(fs::TryLockError::WouldBlock) => Err(format!(
+            "another redeye daemon holds `{}` (for multi-daemon cascades, place each daemon's --socket in its own 0700 directory)",
+            path.display()
+        )),
         Err(fs::TryLockError::Error(e)) => Err(format!("cannot lock `{}`: {e}", path.display())),
     }
 }

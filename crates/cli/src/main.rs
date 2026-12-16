@@ -876,6 +876,28 @@ fn cmd_scan(args: &[String]) -> Exit {
             color.enabled(),
         );
         let _ = write!(io::stdout(), "{report}");
+        if cascade {
+            let reason = cascade_reason.unwrap_or("unknown");
+            let band_str = cascade_band
+                .map_or_else(String::new, |[lo, hi]| format!(" · band [{lo}, {hi}) ppm"));
+            if cascaded {
+                let _ = writeln!(
+                    io::stdout(),
+                    "cascade    escalated -> {} ({reason}{band_str})",
+                    loaded.card_name()
+                );
+            } else if let Some(note) = cascade_note {
+                let _ = writeln!(
+                    io::stdout(),
+                    "cascade    fast-tier fallback ({reason}{band_str} · {note})"
+                );
+            } else {
+                let _ = writeln!(
+                    io::stdout(),
+                    "cascade    fast-tier accepted ({reason}{band_str} · deep tier skipped)"
+                );
+            }
+        }
     }
 
     if scored.flagged && (mode == ProxyMode::Enforce || fail_on_flag) {

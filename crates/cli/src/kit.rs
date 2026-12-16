@@ -2688,6 +2688,25 @@ pub(crate) fn format_kit_info(kit: &LoadedKit) -> String {
     let cuts = kit.cuts();
     write_kit_thresholds(&mut out, &cuts);
 
+    write_kit_sidecars(&mut out, kit);
+
+    if !kit.card.measured().is_empty() {
+        let _ = writeln!(out, "\nmeasured totals (on card):");
+        for m in kit.card.measured() {
+            let _ = writeln!(out, "  {:<28} {} / {}", m.measure.name(), m.count, m.of);
+        }
+    }
+
+    if !kit.card.limits().is_empty() {
+        let _ = writeln!(out, "\ncard limits:");
+        for lim in kit.card.limits() {
+            let _ = writeln!(out, "  - {}", lim.name());
+        }
+    }
+    out
+}
+
+fn write_kit_sidecars(out: &mut String, kit: &LoadedKit) {
     if let Some(c) = kit.cascade {
         let _ = writeln!(
             out,
@@ -2705,21 +2724,41 @@ pub(crate) fn format_kit_info(kit: &LoadedKit) -> String {
             let _ = writeln!(out, "  cal_escalation_ppm     {esc}");
         }
     }
-
-    if !kit.card.measured().is_empty() {
-        let _ = writeln!(out, "\nmeasured totals (on card):");
-        for m in kit.card.measured() {
-            let _ = writeln!(out, "  {:<28} {} / {}", m.measure.name(), m.count, m.of);
+    let mut sidecar_lines: Vec<String> = Vec::new();
+    if kit.dir.join("decide.json").is_file()
+        && let Ok(temp) = read_decide_temperature(&kit.dir)
+    {
+        sidecar_lines.push(format!(
+            "  decide.json            temperature_floor {temp:.4}"
+        ));
+    }
+    if let Ok(Some(intent)) = read_intent_config(&kit.dir) {
+        sidecar_lines.push(format!(
+            "  intent.json            off_task_cut_ppm {} (temp {:.4}, bias {:+.4})",
+            intent.off_task_cut_ppm,
+            intent.calibration.temperature(),
+            intent.calibration.bias()
+        ));
+    }
+    if kit.drift.alarm_p0_ppm.is_some() || kit.drift.abstain_p0_ppm.is_some() {
+        let alarm_s = kit
+            .drift
+            .alarm_p0_ppm
+            .map_or_else(|| "unpinned".to_owned(), |v| v.to_string());
+        let abstain_s = kit
+            .drift
+            .abstain_p0_ppm
+            .map_or_else(|| "unpinned".to_owned(), |v| v.to_string());
+        sidecar_lines.push(format!(
+            "  drift.json             alarm_p0_ppm {alarm_s} · abstain_p0_ppm {abstain_s}"
+        ));
+    }
+    if !sidecar_lines.is_empty() {
+        let _ = writeln!(out, "\npinned sidecars:");
+        for line in sidecar_lines {
+            let _ = writeln!(out, "{line}");
         }
     }
-
-    if !kit.card.limits().is_empty() {
-        let _ = writeln!(out, "\ncard limits:");
-        for lim in kit.card.limits() {
-            let _ = writeln!(out, "  - {}", lim.name());
-        }
-    }
-    out
 }
 
 fn write_kit_thresholds(out: &mut String, cuts: &KitCuts) {
