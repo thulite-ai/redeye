@@ -1025,6 +1025,59 @@ const O_NOFOLLOW: Option<i32> = Some(0x0100);
 ))]
 const O_NOFOLLOW: Option<i32> = None;
 
+/// Target-exact `O_NONBLOCK` flag so opening a path that races to a FIFO
+/// fails fast instead of blocking.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "s390x",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const O_NONBLOCK: Option<i32> = Some(0x0800);
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const O_NONBLOCK: Option<i32> = Some(0x0004);
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "loongarch64",
+                target_arch = "s390x",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NONBLOCK: Option<i32> = None;
+
 /// Make `opts` refuse a symbolic link at the final path component, where
 /// this target's `O_NOFOLLOW` is known (see [`O_NOFOLLOW`]).
 #[cfg(unix)]
@@ -1034,6 +1087,20 @@ pub(crate) fn no_follow(opts: &mut OpenOptions) {
         opts.custom_flags(flag);
     }
 }
+
+/// Make `opts` set `O_NOFOLLOW | O_NONBLOCK` on Unix so symlinks are refused
+/// atomically and a path racing to a FIFO cannot block the open.
+#[cfg(unix)]
+pub(crate) fn no_follow_nonblock(opts: &mut OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let flags = O_NOFOLLOW.unwrap_or(0) | O_NONBLOCK.unwrap_or(0);
+    if flags != 0 {
+        opts.custom_flags(flags);
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn no_follow_nonblock(_opts: &mut OpenOptions) {}
 
 /// Open an audit log for append, owner-only (`0600`) on Unix.
 ///

@@ -739,11 +739,13 @@ pub(crate) fn seal_v4_kit(
     }
     for opt_name in ["decide.json", "drift.json", "intent.json", "cascade.json"] {
         let opt_path = dir.join(opt_name);
-        if opt_path.is_file() {
-            let bytes =
-                read_regular_file(&opt_path).map_err(|e| format!("cannot read {opt_name}: {e}"))?;
-            push_sum(opt_name, &bytes);
+        if let Err(e) = fs::symlink_metadata(&opt_path)
+            && e.kind() == std::io::ErrorKind::NotFound
+        {
+            continue;
         }
+        let bytes = crate::kit::read_single_link_regular_bounded(&opt_path, opt_name, 65_536)?;
+        push_sum(opt_name, &bytes);
     }
 
     // Atomically write model_card_v4.bin and SHA256SUMS (refusing symlinks).

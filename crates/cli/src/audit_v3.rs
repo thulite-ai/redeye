@@ -82,51 +82,13 @@ pub(crate) fn parse_expected_tip(spec: &str) -> Result<(u64, String), String> {
 }
 
 /// Read an out-of-band expected tip file (`<chain_seq>:<64_lowercase_hex>`),
-/// refusing symlinks, FIFOs, directories, and oversized files (`> 256` bytes).
+/// refusing symlinks, hardlinks, FIFOs, directories, and oversized files (`> 256` bytes).
 ///
 /// # Errors
 ///
-/// Refuses non-regular files, unreadable paths, or invalid tip syntax.
+/// Refuses non-regular files, multi-link files, unreadable paths, or invalid tip syntax.
 pub(crate) fn read_expected_tip_file(path: &Path) -> Result<(u64, String), String> {
-    let lmeta = fs::symlink_metadata(path)
-        .map_err(|e| format!("cannot stat expected-tip file `{}`: {e}", path.display()))?;
-    if !lmeta.file_type().is_file() {
-        return Err(format!(
-            "expected-tip file `{}` must be a regular file (symlinks and special files refused)",
-            path.display()
-        ));
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    crate::mcp_proxy::no_follow(&mut opts);
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("cannot open expected-tip file `{}`: {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("cannot stat expected-tip file `{}`: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "expected-tip file `{}` must be a regular file",
-            path.display()
-        ));
-    }
-    if meta.len() > 256 {
-        return Err(format!(
-            "expected-tip file `{}` exceeds 256-byte limit",
-            path.display()
-        ));
-    }
-    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(256));
-    file.take(257)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("cannot read expected-tip file `{}`: {e}", path.display()))?;
-    if buf.len() > 256 {
-        return Err(format!(
-            "expected-tip file `{}` exceeds 256-byte limit",
-            path.display()
-        ));
-    }
+    let buf = crate::kit::read_single_link_regular_bounded(path, "expected-tip file", 256)?;
     let text = core::str::from_utf8(&buf)
         .map_err(|_| format!("expected-tip file `{}` is not valid UTF-8", path.display()))?;
     parse_expected_tip(text)
@@ -960,6 +922,13 @@ mod tests {
             let err = read_expected_tip_file(&link_path).err().unwrap_or_default();
             assert!(err.contains("regular file"), "unexpected err: {err}");
             let _ = fs::remove_file(&link_path);
+
+            let hard_path = temp_log("expected-tip-hardlink.txt");
+            let _ = fs::remove_file(&hard_path);
+            fs::hard_link(&tip_file, &hard_path)?;
+            let err = read_expected_tip_file(&tip_file).err().unwrap_or_default();
+            assert!(err.contains("single-link"), "unexpected err: {err}");
+            let _ = fs::remove_file(&hard_path);
         }
 
         let _ = fs::remove_file(&tip_file);

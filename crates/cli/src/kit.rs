@@ -1331,46 +1331,79 @@ fn parse_lower_hex_32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Read a small single-link regular file fail-closed (`lstat` regular check,
+/// `O_NOFOLLOW | O_NONBLOCK` open, post-open `fstat` regular + `nlink == 1`,
+/// and bounded `max_bytes` cap).
+pub(crate) fn read_single_link_regular_bounded(
+    path: &Path,
+    label: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let lmeta = fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect {label} `{}`: {e}", path.display()))?;
+    if !lmeta.file_type().is_file() {
+        return Err(format!(
+            "{label} `{}` must be a regular file (symlinks and special files refused)",
+            path.display()
+        ));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    crate::mcp_proxy::no_follow_nonblock(&mut opts);
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("cannot open {label} `{}`: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {label} `{}`: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{label} `{}` must be a regular file (symlinks and special files refused)",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() != 1 {
+            return Err(format!(
+                "refusing {label} `{}`: must be a single-link file",
+                path.display()
+            ));
+        }
+    }
+    let cap_plus_one = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(meta.len().min(u64::try_from(max_bytes).unwrap_or(u64::MAX))).unwrap_or(0),
+    );
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, cap_plus_one), &mut bytes)
+        .map_err(|e| format!("cannot read {label} `{}`: {e}", path.display()))?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "{label} `{}` exceeds {max_bytes}-byte limit",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Read optional `SHA256SUMS`-pinned `cascade.json` split-conformal escalation
-/// band for fast -> deep cascades. Refuses symlinks, special files, unpinned
-/// or tampered files, and invalid bands fail-closed.
+/// band for fast -> deep cascades. Refuses symlinks, hardlinks, special files,
+/// oversized files, unpinned or tampered files, and invalid bands fail-closed.
 ///
 /// # Errors
 ///
 /// Refuses tampered, unreadable, non-regular, or invalid `cascade.json`.
 pub(crate) fn read_cascade_config(dir: &Path) -> Result<Option<CascadeConfig>, String> {
     let path = dir.join("cascade.json");
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot inspect cascade.json: {e}")),
-        Ok(meta) if !meta.file_type().is_file() => {
-            return Err(
-                "cascade.json must be a regular file (symlinks and special files refused)"
-                    .to_owned(),
-            );
-        }
-        Ok(_) => {}
+    if let Err(e) = fs::symlink_metadata(&path)
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        return Ok(None);
     }
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    crate::mcp_proxy::no_follow(&mut opts);
-    let file = opts
-        .open(&path)
-        .map_err(|e| format!("cannot open cascade.json: {e}"))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("cannot stat cascade.json: {e}"))?;
-    if !meta.file_type().is_file() {
-        return Err(
-            "cascade.json must be a regular file (symlinks and special files refused)".to_owned(),
-        );
-    }
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(file, 65_537), &mut bytes)
-        .map_err(|e| format!("cannot read cascade.json: {e}"))?;
-    if bytes.len() > 65_536 {
-        return Err("cascade.json exceeds 64 KiB limit".to_owned());
-    }
+    let bytes = read_single_link_regular_bounded(&path, "cascade.json", 65_536)?;
     verify_pinned_file_in_sha256sums(dir, "cascade.json", &bytes)?;
     let raw =
         core::str::from_utf8(&bytes).map_err(|_| "cascade.json is not valid UTF-8".to_owned())?;
