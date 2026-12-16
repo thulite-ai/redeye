@@ -281,6 +281,8 @@ def run_case(
     abstain_below: float | None,
     min_margin: float | None,
     threads: int,
+    daemon: str = "off",
+    socket: str | None = None,
 ) -> dict[str, Any]:
     q_obj: dict[str, Any] = {
         "id": case["id"],
@@ -311,6 +313,10 @@ def run_case(
             cmd.extend(["--abstain-below", str(abstain_below)])
         if min_margin is not None:
             cmd.extend(["--min-margin", str(min_margin)])
+        if daemon != "off":
+            cmd.extend(["--daemon", daemon])
+        if socket:
+            cmd.extend(["--socket", socket])
         proc = subprocess.run(cmd, input=str(case["text"]), capture_output=True, text=True, check=False)
         if proc.returncode not in (0, 1):
             raise RuntimeError(f"redeye decide failed ({proc.returncode}): {proc.stderr[:300]}")
@@ -331,6 +337,8 @@ def main() -> None:
     ap.add_argument("--abstain-below", type=float, default=None)
     ap.add_argument("--min-margin", type=float, default=None)
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--daemon", choices=("off", "auto", "require"), default="off")
+    ap.add_argument("--socket", default=None, help="Optional resident daemon Unix socket path")
     ap.add_argument("--fit-temp-val", action="store_true", help="Report fitted never-sharpening temperature (T >= 1.0)")
     ap.add_argument("--out-json", type=pathlib.Path, default=None)
     args = ap.parse_args()
@@ -367,6 +375,8 @@ def main() -> None:
             abstain_below=args.abstain_below,
             min_margin=args.min_margin,
             threads=args.threads,
+            daemon=args.daemon,
+            socket=args.socket,
         )
         infer_ms_list.append(float(res["infer_ms"]))
         if res.get("cascaded"):

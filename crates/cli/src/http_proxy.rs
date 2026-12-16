@@ -1940,6 +1940,7 @@ mod tests {
             require_audit: false,
             audit_v2: None,
             manifest_lock: None,
+            redact_spans: false,
         };
         let up = parse_upstream(&format!("http://127.0.0.1:{upstream}/mcp")).unwrap();
         std::thread::spawn(move || serve(&listener, cfg, up));

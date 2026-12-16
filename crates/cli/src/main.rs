@@ -1129,6 +1129,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     let mut audit_schema = audit_v2::AuditSchema::V2;
     let mut require_audit = false;
     let mut manifest_lock_path: Option<PathBuf> = None;
+    let mut redact_spans = false;
     let mut child_cmd: Option<&str> = None;
     let mut transport = "stdio";
     let mut listen: Option<&str> = None;
@@ -1185,7 +1186,10 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                         "  --require-audit        Refuse (never forward) any frame whose audit record cannot\n",
                         "                         be written and synced (needs --audit)\n",
                         "  --manifest-lock FILE   Pin MCP discovery responses against an operator-approved\n",
-                        "                         manifest lockfile created by `redeye manifest snapshot`\n\n",
+                        "                         manifest lockfile created by `redeye manifest snapshot`\n",
+                        "  --redact-spans         In --mode enforce, surgically redact X-Ray spans in flagged\n",
+                        "                         tools/call results (forwarding ONLY after a clean re-scan;\n",
+                        "                         otherwise failing closed to full blocking)\n\n",
                         "Discovery responses (initialize, tools/list, prompts/list, resources/list) are\n",
                         "inspected as one document of their prose (titles, descriptions, instructions);\n",
                         "schema keywords and plain identifiers are skipped, malformed ones are not.\n\n",
@@ -1255,6 +1259,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                 Ok(v) => manifest_lock_path = Some(PathBuf::from(v)),
                 Err(e) => return usage_err(&e),
             },
+            "--redact-spans" => redact_spans = true,
             "--transport" => match next_arg(args, &mut i, arg) {
                 Ok(v @ ("stdio" | "http")) => transport = v,
                 Ok(v) => return usage_err(&format!("--transport `{v}` (expected stdio|http)")),
@@ -1306,6 +1311,12 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     }
     if no_model && profile.is_some() {
         return usage_err("--profile requires a model kit and cannot be combined with --no-model");
+    }
+    if redact_spans && mode != ProxyMode::Enforce {
+        return usage_err("--redact-spans requires --mode enforce");
+    }
+    if redact_spans && no_model {
+        return usage_err("--redact-spans requires a model kit with X-Ray and cannot be combined with --no-model");
     }
     if require_audit && audit_path.is_none() {
         return usage_err("--require-audit needs --audit FILE");
@@ -1480,6 +1491,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
             v2
         }),
         manifest_lock,
+        redact_spans,
     };
 
     if let Some((listen, upstream)) = http_addrs {
@@ -2142,6 +2154,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         seq_start: hook_seq_start.saturating_add(2),
                     }),
                     manifest_lock: None,
+                    redact_spans: false,
                 };
                 // A second call under an id still pending is refused before
                 // it is judged: one PostToolUse must settle one call.
@@ -3940,6 +3953,8 @@ calibration, cascade & output options:
       --abstain-below P       Abstain / escalate when top-1 probability < P (0..=1)
       --min-margin M          Abstain / escalate when (top1 - top2) < M (0..=1)
       --fail-on-abstain       Exit 1 when any question abstains after local cascade
+      --daemon MODE           Resident daemon mode: off (default), auto, or require
+      --socket PATH           Absolute path to the resident daemon Unix socket
       --threads N             Worker threads for CPU inference (default: 1)
       --json                  Emit structured JSON (verdict, escalate, margin, entropy, ...)
   -h, --help                  Print this help text
@@ -4191,6 +4206,8 @@ fn cmd_decide(args: &[String]) -> Exit {
     let mut abstain_below: Option<f32> = None;
     let mut min_margin: Option<f32> = None;
     let mut fail_on_abstain = false;
+    let mut daemon_mode = DaemonMode::Off;
+    let mut socket_arg: Option<&str> = None;
     let mut threads: usize = 1;
     let mut as_json = false;
 
@@ -4262,6 +4279,14 @@ fn cmd_decide(args: &[String]) -> Exit {
                 }
             }
             "--fail-on-abstain" => fail_on_abstain = true,
+            "--daemon" => match next_arg(args, &mut i, arg).and_then(DaemonMode::parse) {
+                Ok(m) => daemon_mode = m,
+                Err(e) => return usage_err(&e),
+            },
+            "--socket" => match next_arg(args, &mut i, arg) {
+                Ok(val) => socket_arg = Some(val),
+                Err(e) => return usage_err(&e),
+            },
             "--threads" => match next_arg(args, &mut i, arg).and_then(exec::parse_threads) {
                 Ok(n) => threads = n,
                 Err(e) => return usage_err(&e),
@@ -4347,8 +4372,14 @@ fn cmd_decide(args: &[String]) -> Exit {
     };
 
     let t0 = Instant::now();
-    let primary = match LoadedKit::load(&kit_dir, BestQ8::detect()) {
-        Ok(k) => k.with_threads(threads),
+    let primary = match Scorer::open(
+        &kit_dir,
+        BestQ8::detect(),
+        threads,
+        daemon_mode,
+        socket_arg,
+    ) {
+        Ok(s) => s,
         Err(e) => return refuse_err(&e),
     };
     let mut load_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -4382,14 +4413,16 @@ fn cmd_decide(args: &[String]) -> Exit {
         .collect();
 
     let t1 = Instant::now();
-    let mut scored = match primary.decide_set(&specs, task, &content, primary_cal) {
-        Ok(s) => s,
-        Err(e) => return refuse_err(&e),
-    };
+    let (mut scored, mut option_cache_hit) =
+        match primary.decide_set(&specs, task, &content, primary_cal) {
+            Ok(pair) => pair,
+            Err(e) => return refuse_err(&e),
+        };
     let mut infer_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    let mut active_tier_name = primary.tier.name().to_owned();
+    let mut active_tier_name = primary.tier().name().to_owned();
     let mut active_identity = primary.identity_hex();
-    let mut active_backend = primary.backend_name.to_owned();
+    let mut active_backend = primary.backend_name().to_owned();
+    let mut active_is_daemon = primary.is_remote();
     let mut active_temp = primary_temp;
     let mut cascaded = false;
 
@@ -4418,14 +4451,17 @@ fn cmd_decide(args: &[String]) -> Exit {
             min_margin,
         };
         let td1 = Instant::now();
-        scored = match deep.decide_set(&specs, task, &content, deep_cal) {
-            Ok(s) => s,
+        let (deep_scored, deep_hit) = match deep.decide_set_cached(&specs, task, &content, deep_cal, None) {
+            Ok(pair) => pair,
             Err(e) => return refuse_err(&format!("deep kit {e}")),
         };
+        scored = deep_scored;
+        option_cache_hit = deep_hit;
         infer_ms += td1.elapsed().as_secs_f64() * 1000.0;
         deep.tier.name().clone_into(&mut active_tier_name);
         active_identity = deep.identity_hex();
         deep.backend_name.clone_into(&mut active_backend);
+        active_is_daemon = false;
         active_temp = deep_temp;
         cascaded = true;
     }
@@ -4447,6 +4483,8 @@ fn cmd_decide(args: &[String]) -> Exit {
             ("kit".to_owned(), Value::Str(active_tier_name)),
             ("identity".to_owned(), Value::Str(active_identity)),
             ("backend".to_owned(), Value::Str(active_backend)),
+            ("daemon".to_owned(), Value::Bool(active_is_daemon)),
+            ("option_cache_hit".to_owned(), Value::Bool(option_cache_hit)),
             ("cascaded".to_owned(), Value::Bool(cascaded)),
             ("temperature".to_owned(), Value::Float(f64::from(active_temp))),
             (

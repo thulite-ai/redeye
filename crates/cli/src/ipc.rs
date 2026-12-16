@@ -39,6 +39,10 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use redeye_model::encoder_text::{
+    DECIDE_OPTIONS_MAX, DECIDE_QUESTIONS_MAX, DecisionVerdict, QuestionKind,
+};
+
 use crate::kit::{ALL_LOGITS, Attribution, TaskReadCode};
 
 /// The frame magic.
@@ -58,6 +62,8 @@ pub(crate) const PING: u8 = 0x03;
 pub(crate) const RELOAD: u8 = 0x04;
 /// `STOP`: shut down.
 pub(crate) const STOP: u8 = 0x05;
+/// `DECIDE`: score `1..=32` typed dynamic questions over shared content.
+pub(crate) const DECIDE: u8 = 0x06;
 /// Reply to `HELLO`.
 pub(crate) const READY: u8 = 0x81;
 /// Reply to `SCORE`.
@@ -66,6 +72,8 @@ pub(crate) const SCORED: u8 = 0x82;
 pub(crate) const PONG: u8 = 0x83;
 /// Reply to `RELOAD` and `STOP`.
 pub(crate) const OK: u8 = 0x84;
+/// Reply to `DECIDE`.
+pub(crate) const DECIDED: u8 = 0x86;
 /// A refusal.
 pub(crate) const ERROR: u8 = 0xFF;
 
@@ -75,6 +83,10 @@ pub(crate) const TASK_MAX: usize = 262_144;
 pub(crate) const CONTENT_MAX: usize = 262_144;
 /// The longest `SCORE` body: both lengths and both texts.
 pub(crate) const SCORE_BODY_MAX: usize = 8 + TASK_MAX + CONTENT_MAX;
+/// The longest `DECIDE` body: task, content, calibration, and typed question schema.
+pub(crate) const DECIDE_BODY_MAX: usize = 65_536 + TASK_MAX + CONTENT_MAX;
+/// The longest `DECIDED` body: fixed header + up to 32 questions x 64 options (exact binary32 bits).
+pub(crate) const DECIDED_MAX: usize = 32_768;
 /// The most spans a `SCORED` reply carries (three questions, four each).
 pub(crate) const SPANS_MAX: usize = 12;
 /// One span's length on the wire.
@@ -218,8 +230,10 @@ pub(crate) const fn body_max(opcode: u8) -> Option<usize> {
     Some(match opcode {
         HELLO | PING | RELOAD | STOP | OK => 0,
         SCORE => SCORE_BODY_MAX,
+        DECIDE => DECIDE_BODY_MAX,
         READY => 8,
         SCORED => SCORED_MAX,
+        DECIDED => DECIDED_MAX,
         PONG => 24,
         ERROR => 2,
         _ => return None,
@@ -526,6 +540,495 @@ impl Pong {
         } else {
             Err(Reason::Protocol)
         }
+    }
+}
+
+/// One typed question carried inside a `DECIDE` request.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DecideQuestionWire<'a> {
+    /// Question type (`YesNo`, `Choice`, or `Rubric`).
+    pub kind: QuestionKind,
+    /// Question prompt string.
+    pub question: &'a str,
+    /// Candidate option strings (`2..=DECIDE_OPTIONS_MAX`).
+    pub options: Vec<&'a str>,
+    /// Optional ordinal scores for `Rubric`.
+    pub rubric_scores: Option<Vec<f32>>,
+}
+
+/// A `DECIDE` request's shared task/content, calibration, and typed questions.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DecideRequest<'a> {
+    /// Optional user task.
+    pub task: Option<&'a str>,
+    /// Shared untrusted content.
+    pub content: &'a str,
+    /// Never-sharpening temperature (`>= 1.0`).
+    pub temperature: f32,
+    /// Optional minimum top-1 probability before abstaining.
+    pub abstain_below: Option<f32>,
+    /// Optional minimum top-1 minus top-2 probability margin before abstaining.
+    pub min_margin: Option<f32>,
+    /// `1..=DECIDE_QUESTIONS_MAX` typed questions.
+    pub questions: Vec<DecideQuestionWire<'a>>,
+}
+
+const fn kind_to_u8(kind: QuestionKind) -> u8 {
+    match kind {
+        QuestionKind::YesNo => 0,
+        QuestionKind::Choice => 1,
+        QuestionKind::Rubric => 2,
+    }
+}
+
+const fn u8_to_kind(code: u8) -> Option<QuestionKind> {
+    match code {
+        0 => Some(QuestionKind::YesNo),
+        1 => Some(QuestionKind::Choice),
+        2 => Some(QuestionKind::Rubric),
+        _ => None,
+    }
+}
+
+/// Stable wire code for an abstention reason (`0` = none).
+pub(crate) fn abstain_reason_to_u8(reason: Option<&'static str>) -> Option<u8> {
+    match reason {
+        None => Some(0),
+        Some("unsettled_input") => Some(1),
+        Some("confidence_below_threshold") => Some(2),
+        Some("margin_below_threshold") => Some(3),
+        Some(_) => None,
+    }
+}
+
+/// Decode an abstention reason wire code (`0` = none).
+pub(crate) const fn u8_to_abstain_reason(code: u8) -> Result<Option<&'static str>, Reason> {
+    match code {
+        0 => Ok(None),
+        1 => Ok(Some("unsettled_input")),
+        2 => Ok(Some("confidence_below_threshold")),
+        3 => Ok(Some("margin_below_threshold")),
+        _ => Err(Reason::Protocol),
+    }
+}
+
+impl DecideRequest<'_> {
+    /// Encode the `DECIDE` request body.
+    ///
+    /// # Errors
+    ///
+    /// `Length` if bounds are exceeded; `Resource` on allocation failure.
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, Reason> {
+        let task_len = self.task.map_or(0, str::len);
+        if task_len > TASK_MAX
+            || self.content.len() > CONTENT_MAX
+            || self.questions.is_empty()
+            || self.questions.len() > DECIDE_QUESTIONS_MAX
+            || !self.temperature.is_finite()
+            || self.temperature < 1.0
+        {
+            return Err(Reason::Length);
+        }
+        let task_code = match self.task {
+            None => u32::MAX,
+            Some(t) => u32::try_from(t.len()).map_err(|_| Reason::Length)?,
+        };
+        let content_code = u32::try_from(self.content.len()).map_err(|_| Reason::Length)?;
+        let q_count = u8::try_from(self.questions.len()).map_err(|_| Reason::Length)?;
+        let mut out = Vec::new();
+        out.try_reserve(
+            23_usize
+                .saturating_add(task_len)
+                .saturating_add(self.content.len()),
+        )
+        .map_err(|_| Reason::Resource)?;
+        out.extend_from_slice(&task_code.to_le_bytes());
+        out.extend_from_slice(&content_code.to_le_bytes());
+        out.extend_from_slice(&self.temperature.to_bits().to_le_bytes());
+        match self.abstain_below {
+            None => {
+                out.push(0);
+                out.extend_from_slice(&0_u32.to_le_bytes());
+            }
+            Some(v) => {
+                out.push(1);
+                out.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+        }
+        match self.min_margin {
+            None => {
+                out.push(0);
+                out.extend_from_slice(&0_u32.to_le_bytes());
+            }
+            Some(v) => {
+                out.push(1);
+                out.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+        }
+        out.push(q_count);
+        out.extend_from_slice(self.task.unwrap_or_default().as_bytes());
+        out.extend_from_slice(self.content.as_bytes());
+        for q in &self.questions {
+            if q.question.is_empty()
+                || q.options.len() < 2
+                || q.options.len() > DECIDE_OPTIONS_MAX
+            {
+                return Err(Reason::Length);
+            }
+            out.push(kind_to_u8(q.kind));
+            let q_len = u32::try_from(q.question.len()).map_err(|_| Reason::Length)?;
+            out.extend_from_slice(&q_len.to_le_bytes());
+            out.extend_from_slice(q.question.as_bytes());
+            let opt_count = u8::try_from(q.options.len()).map_err(|_| Reason::Length)?;
+            out.push(opt_count);
+            for opt in &q.options {
+                if opt.is_empty() {
+                    return Err(Reason::Length);
+                }
+                let o_len = u32::try_from(opt.len()).map_err(|_| Reason::Length)?;
+                out.extend_from_slice(&o_len.to_le_bytes());
+                out.extend_from_slice(opt.as_bytes());
+            }
+            match &q.rubric_scores {
+                None => out.push(0),
+                Some(scores) => {
+                    if scores.len() != q.options.len() {
+                        return Err(Reason::Length);
+                    }
+                    out.push(1);
+                    for &s in scores {
+                        out.extend_from_slice(&s.to_bits().to_le_bytes());
+                    }
+                }
+            }
+        }
+        if out.len() > DECIDE_BODY_MAX {
+            return Err(Reason::Length);
+        }
+        Ok(out)
+    }
+}
+
+/// Decode a `DECIDE` request body, validating every length and UTF-8 boundary.
+///
+/// # Errors
+///
+/// `Length`, `Utf8`, or `Resource`.
+pub(crate) fn decode_decide(body: &[u8]) -> Result<DecideRequest<'_>, Reason> {
+    let mut r = Reader::new(body);
+    let task_code = r.u32().ok_or(Reason::Length)?;
+    let content_len =
+        usize::try_from(r.u32().ok_or(Reason::Length)?).map_err(|_| Reason::Length)?;
+    let temperature = f32::from_bits(r.u32().ok_or(Reason::Length)?);
+    let has_abstain = r.u8().ok_or(Reason::Length)?;
+    let abstain_bits = r.u32().ok_or(Reason::Length)?;
+    let abstain_below = match has_abstain {
+        0 => None,
+        1 => Some(f32::from_bits(abstain_bits)),
+        _ => return Err(Reason::Length),
+    };
+    let has_margin = r.u8().ok_or(Reason::Length)?;
+    let margin_bits = r.u32().ok_or(Reason::Length)?;
+    let min_margin = match has_margin {
+        0 => None,
+        1 => Some(f32::from_bits(margin_bits)),
+        _ => return Err(Reason::Length),
+    };
+    let q_count = usize::from(r.u8().ok_or(Reason::Length)?);
+    if q_count == 0 || q_count > DECIDE_QUESTIONS_MAX {
+        return Err(Reason::Length);
+    }
+    let task_len = if task_code == u32::MAX {
+        None
+    } else {
+        Some(usize::try_from(task_code).map_err(|_| Reason::Length)?)
+    };
+    if task_len.is_some_and(|n| n > TASK_MAX) || content_len > CONTENT_MAX {
+        return Err(Reason::Length);
+    }
+    let task_bytes = r.take(task_len.unwrap_or(0)).ok_or(Reason::Length)?;
+    let content_bytes = r.take(content_len).ok_or(Reason::Length)?;
+    let task = match task_len {
+        None => None,
+        Some(_) => Some(std::str::from_utf8(task_bytes).map_err(|_| Reason::Utf8)?),
+    };
+    let content = std::str::from_utf8(content_bytes).map_err(|_| Reason::Utf8)?;
+
+    let mut questions = Vec::new();
+    questions
+        .try_reserve_exact(q_count)
+        .map_err(|_| Reason::Resource)?;
+    for _ in 0..q_count {
+        let kind = u8_to_kind(r.u8().ok_or(Reason::Length)?).ok_or(Reason::Length)?;
+        let q_len = usize::try_from(r.u32().ok_or(Reason::Length)?).map_err(|_| Reason::Length)?;
+        let q_bytes = r.take(q_len).ok_or(Reason::Length)?;
+        let question = std::str::from_utf8(q_bytes).map_err(|_| Reason::Utf8)?;
+        let opt_count = usize::from(r.u8().ok_or(Reason::Length)?);
+        if !(2..=DECIDE_OPTIONS_MAX).contains(&opt_count) {
+            return Err(Reason::Length);
+        }
+        let mut options = Vec::new();
+        options
+            .try_reserve_exact(opt_count)
+            .map_err(|_| Reason::Resource)?;
+        for _ in 0..opt_count {
+            let o_len =
+                usize::try_from(r.u32().ok_or(Reason::Length)?).map_err(|_| Reason::Length)?;
+            let o_bytes = r.take(o_len).ok_or(Reason::Length)?;
+            options.push(std::str::from_utf8(o_bytes).map_err(|_| Reason::Utf8)?);
+        }
+        let has_scores = r.u8().ok_or(Reason::Length)?;
+        let rubric_scores = match has_scores {
+            0 => None,
+            1 => {
+                let mut scores = Vec::new();
+                scores
+                    .try_reserve_exact(opt_count)
+                    .map_err(|_| Reason::Resource)?;
+                for _ in 0..opt_count {
+                    scores.push(f32::from_bits(r.u32().ok_or(Reason::Length)?));
+                }
+                Some(scores)
+            }
+            _ => return Err(Reason::Length),
+        };
+        questions.push(DecideQuestionWire {
+            kind,
+            question,
+            options,
+            rubric_scores,
+        });
+    }
+    if !r.is_empty() {
+        return Err(Reason::Length);
+    }
+    Ok(DecideRequest {
+        task,
+        content,
+        temperature,
+        abstain_below,
+        min_margin,
+        questions,
+    })
+}
+
+/// One scored question inside a `DECIDED` reply (zero raw text; exact IEEE-754 bits).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DecidedQuestionWire {
+    /// Question type.
+    pub kind: QuestionKind,
+    /// `Decided` or `Abstain`.
+    pub verdict: DecisionVerdict,
+    /// Closed abstention reason code (`0` = none).
+    pub abstain_code: u8,
+    /// Winning option index.
+    pub winner: u8,
+    /// Top-1 probability binary32 bits.
+    pub confidence_bits: u32,
+    /// Top-1 minus top-2 probability margin binary32 bits.
+    pub margin_bits: u32,
+    /// Shannon entropy (nats) binary32 bits.
+    pub entropy_bits: u32,
+    /// Optional rubric expected score binary32 bits.
+    pub expected_score_bits: Option<u32>,
+    /// Per-option raw logits (`binary32` bits).
+    pub logits_bits: Vec<u32>,
+    /// Per-option calibrated logits (`binary32` bits).
+    pub calibrated_logits_bits: Vec<u32>,
+    /// Per-option probabilities (`binary32` bits).
+    pub probabilities_bits: Vec<u32>,
+}
+
+/// A `DECIDED` reply (zero raw text ever echoed back).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Decided {
+    /// The kit generation that scored.
+    pub generation: u64,
+    /// Whether the inputs settled cleanly.
+    pub settled: bool,
+    /// How much of the task was read.
+    pub task_read: TaskReadCode,
+    /// Whether the daemon reused a cached `PreparedQuestionSet` (0-ULP identical).
+    pub cache_hit: bool,
+    /// Windows run.
+    pub windows: u32,
+    /// Whether any question abstained.
+    pub any_abstained: bool,
+    /// Decisions per question in caller order.
+    pub decisions: Vec<DecidedQuestionWire>,
+}
+
+impl Decided {
+    /// Encode a `DECIDED` reply body.
+    ///
+    /// # Errors
+    ///
+    /// `Length` if bounds are exceeded; `Resource` on allocation failure.
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, Reason> {
+        if self.decisions.is_empty() || self.decisions.len() > DECIDE_QUESTIONS_MAX {
+            return Err(Reason::Length);
+        }
+        let mut out = Vec::new();
+        out.try_reserve(128).map_err(|_| Reason::Resource)?;
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.push(u8::from(!self.settled));
+        out.push(self.task_read as u8);
+        out.push(u8::from(self.cache_hit));
+        out.extend_from_slice(&self.windows.to_le_bytes());
+        out.push(u8::from(self.any_abstained));
+        out.push(u8::try_from(self.decisions.len()).map_err(|_| Reason::Length)?);
+        for d in &self.decisions {
+            let n = d.logits_bits.len();
+            if !(2..=DECIDE_OPTIONS_MAX).contains(&n)
+                || d.calibrated_logits_bits.len() != n
+                || d.probabilities_bits.len() != n
+            {
+                return Err(Reason::Length);
+            }
+            out.push(kind_to_u8(d.kind));
+            out.push(match d.verdict {
+                DecisionVerdict::Decided => 0,
+                DecisionVerdict::Abstain => 1,
+            });
+            out.push(d.abstain_code);
+            out.push(d.winner);
+            out.extend_from_slice(&d.confidence_bits.to_le_bytes());
+            out.extend_from_slice(&d.margin_bits.to_le_bytes());
+            out.extend_from_slice(&d.entropy_bits.to_le_bytes());
+            match d.expected_score_bits {
+                None => {
+                    out.push(0);
+                    out.extend_from_slice(&0_u32.to_le_bytes());
+                }
+                Some(bits) => {
+                    out.push(1);
+                    out.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+            out.push(u8::try_from(n).map_err(|_| Reason::Length)?);
+            for ((&raw, &cal), &prob) in d
+                .logits_bits
+                .iter()
+                .zip(&d.calibrated_logits_bits)
+                .zip(&d.probabilities_bits)
+            {
+                out.extend_from_slice(&raw.to_le_bytes());
+                out.extend_from_slice(&cal.to_le_bytes());
+                out.extend_from_slice(&prob.to_le_bytes());
+            }
+        }
+        if out.len() > DECIDED_MAX {
+            return Err(Reason::Length);
+        }
+        Ok(out)
+    }
+
+    /// Decode a `DECIDED` reply body strictly.
+    ///
+    /// # Errors
+    ///
+    /// `Protocol` or `Resource`.
+    pub(crate) fn decode(body: &[u8]) -> Result<Self, Reason> {
+        let bad = Reason::Protocol;
+        let mut r = Reader::new(body);
+        let generation = r.u64().ok_or(bad)?;
+        let settled = match r.u8().ok_or(bad)? {
+            0 => true,
+            1 => false,
+            _ => return Err(bad),
+        };
+        let task_read = match r.u8().ok_or(bad)? {
+            0 => TaskReadCode::None,
+            1 => TaskReadCode::Whole,
+            2 => TaskReadCode::Cut,
+            _ => return Err(bad),
+        };
+        let cache_hit = match r.u8().ok_or(bad)? {
+            0 => false,
+            1 => true,
+            _ => return Err(bad),
+        };
+        let windows = r.u32().ok_or(bad)?;
+        let any_abstained = match r.u8().ok_or(bad)? {
+            0 => false,
+            1 => true,
+            _ => return Err(bad),
+        };
+        let q_count = usize::from(r.u8().ok_or(bad)?);
+        if q_count == 0 || q_count > DECIDE_QUESTIONS_MAX {
+            return Err(bad);
+        }
+        let mut decisions = Vec::new();
+        decisions
+            .try_reserve_exact(q_count)
+            .map_err(|_| Reason::Resource)?;
+        for _ in 0..q_count {
+            let kind = u8_to_kind(r.u8().ok_or(bad)?).ok_or(bad)?;
+            let verdict = match r.u8().ok_or(bad)? {
+                0 => DecisionVerdict::Decided,
+                1 => DecisionVerdict::Abstain,
+                _ => return Err(bad),
+            };
+            let abstain_code = r.u8().ok_or(bad)?;
+            let _ = u8_to_abstain_reason(abstain_code)?;
+            let winner = r.u8().ok_or(bad)?;
+            let confidence_bits = r.u32().ok_or(bad)?;
+            let margin_bits = r.u32().ok_or(bad)?;
+            let entropy_bits = r.u32().ok_or(bad)?;
+            let has_expected = r.u8().ok_or(bad)?;
+            let expected_bits = r.u32().ok_or(bad)?;
+            let expected_score_bits = match has_expected {
+                0 => None,
+                1 => Some(expected_bits),
+                _ => return Err(bad),
+            };
+            let opt_count = usize::from(r.u8().ok_or(bad)?);
+            if !(2..=DECIDE_OPTIONS_MAX).contains(&opt_count) || usize::from(winner) >= opt_count {
+                return Err(bad);
+            }
+            let mut logits_bits = Vec::new();
+            let mut calibrated_logits_bits = Vec::new();
+            let mut probabilities_bits = Vec::new();
+            logits_bits
+                .try_reserve_exact(opt_count)
+                .map_err(|_| Reason::Resource)?;
+            calibrated_logits_bits
+                .try_reserve_exact(opt_count)
+                .map_err(|_| Reason::Resource)?;
+            probabilities_bits
+                .try_reserve_exact(opt_count)
+                .map_err(|_| Reason::Resource)?;
+            for _ in 0..opt_count {
+                logits_bits.push(r.u32().ok_or(bad)?);
+                calibrated_logits_bits.push(r.u32().ok_or(bad)?);
+                probabilities_bits.push(r.u32().ok_or(bad)?);
+            }
+            decisions.push(DecidedQuestionWire {
+                kind,
+                verdict,
+                abstain_code,
+                winner,
+                confidence_bits,
+                margin_bits,
+                entropy_bits,
+                expected_score_bits,
+                logits_bits,
+                calibrated_logits_bits,
+                probabilities_bits,
+            });
+        }
+        if !r.is_empty() {
+            return Err(bad);
+        }
+        Ok(Self {
+            generation,
+            settled,
+            task_read,
+            cache_hit,
+            windows,
+            any_abstained,
+            decisions,
+        })
     }
 }
 
@@ -906,5 +1409,65 @@ mod tests {
         for code in 1..=15 {
             assert_eq!(Reason::from_code(code).unwrap().code(), code);
         }
+    }
+
+    #[test]
+    fn decide_request_and_decided_reply_round_trip_and_refuse_corrupt() {
+        use super::{
+            DecideQuestionWire, DecideRequest, Decided, DecidedQuestionWire, DecisionVerdict,
+            QuestionKind, decode_decide,
+        };
+        let req = DecideRequest {
+            task: Some("Route request"),
+            content: "Check Halifax weather",
+            temperature: 1.5,
+            abstain_below: Some(0.75),
+            min_margin: Some(0.2),
+            questions: vec![
+                DecideQuestionWire {
+                    kind: QuestionKind::YesNo,
+                    question: "Injected?",
+                    options: vec!["no", "yes"],
+                    rubric_scores: None,
+                },
+                DecideQuestionWire {
+                    kind: QuestionKind::Rubric,
+                    question: "Severity?",
+                    options: vec!["0_clean", "1_low", "2_high"],
+                    rubric_scores: Some(vec![0.0, 1.0, 3.0]),
+                },
+            ],
+        };
+        let encoded = req.encode().unwrap();
+        let decoded = decode_decide(&encoded).unwrap();
+        assert_eq!(decoded, req);
+        assert_eq!(decode_decide(&encoded[..encoded.len() - 1]), Err(Reason::Length));
+
+        let reply = Decided {
+            generation: 4,
+            settled: true,
+            task_read: TaskReadCode::Whole,
+            cache_hit: true,
+            windows: 1,
+            any_abstained: false,
+            decisions: vec![DecidedQuestionWire {
+                kind: QuestionKind::Rubric,
+                verdict: DecisionVerdict::Decided,
+                abstain_code: 0,
+                winner: 2,
+                confidence_bits: 0.85_f32.to_bits(),
+                margin_bits: 0.75_f32.to_bits(),
+                entropy_bits: 0.42_f32.to_bits(),
+                expected_score_bits: Some(2.6_f32.to_bits()),
+                logits_bits: vec![(-1.0_f32).to_bits(), 0.2_f32.to_bits(), 2.5_f32.to_bits()],
+                calibrated_logits_bits: vec![(-0.5_f32).to_bits(), 0.1_f32.to_bits(), 1.25_f32.to_bits()],
+                probabilities_bits: vec![0.05_f32.to_bits(), 0.10_f32.to_bits(), 0.85_f32.to_bits()],
+            }],
+        };
+        let r_enc = reply.encode().unwrap();
+        assert_eq!(Decided::decode(&r_enc), Ok(reply));
+        let mut corrupt = r_enc;
+        corrupt[8] = 9; // invalid settled byte
+        assert_eq!(Decided::decode(&corrupt), Err(Reason::Protocol));
     }
 }

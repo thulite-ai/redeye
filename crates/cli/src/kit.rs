@@ -5,9 +5,11 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use redeye_core::bounds::tokenizer::INPUT_BYTES;
+use redeye_core::hash::blake3::Hasher as Blake3Hasher;
 use redeye_core::hash::sha256::sha256;
 use redeye_core::hash::{digest, hex};
 use redeye_core::name::Name;
@@ -18,8 +20,9 @@ use redeye_model::card::{
 use redeye_model::encoder_annotate::{BundleFiles, CardBoundEncoder, admit_card};
 use redeye_model::encoder_joint::{JointBoundEncoder, admit_joint_card};
 use redeye_model::encoder_text::{
-    AdmittedTokenizer, DecisionCalibration, DynamicQuestionSpec, ScoredQuestionSet, TextError,
-    score_ids, score_ids_joint, score_question_set_joint,
+    AdmittedTokenizer, DecisionCalibration, DynamicQuestionSpec, PreparedQuestionSet, QuestionKind,
+    ScoredQuestionSet, TextError, prepare_question_set_joint, score_ids, score_ids_joint,
+    score_prepared_question_set_joint,
 };
 use redeye_model::framing::{TaskMode, TaskRead};
 use redeye_model::identity::Description;
@@ -991,6 +994,95 @@ pub(crate) fn map_pre_span(pre: &Prepassed, span: PreSpan) -> Option<MappedHighl
 }
 
 /// An admitted, sealed model kit ready for inference and X-Ray attribution.
+/// Bounded exact-keyed LRU cache of pre-encoded `DynamicOptionHead` question sets.
+const OPTION_CACHE_MAX: usize = 64;
+
+type OptionCache = Mutex<Vec<([u8; 32], Arc<PreparedQuestionSet>)>>;
+
+/// Canonical domain-separated BLAKE3 key for one `(card_digest, questions)` schema.
+fn question_set_cache_key(card_digest: &[u8; 32], questions: &[DynamicQuestionSpec<'_>]) -> [u8; 32] {
+    let mut h = Blake3Hasher::new();
+    h.update(b"REDEYE-DECIDE-OPT-CACHE-V1\0");
+    h.update(card_digest);
+    h.update(
+        &u32::try_from(questions.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    for spec in questions {
+        let kind_code = match spec.kind {
+            QuestionKind::YesNo => 0_u8,
+            QuestionKind::Choice => 1_u8,
+            QuestionKind::Rubric => 2_u8,
+        };
+        h.update(&[kind_code]);
+        h.update(
+            &u32::try_from(spec.question.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        h.update(spec.question.as_bytes());
+        h.update(
+            &u32::try_from(spec.options.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        for opt in spec.options {
+            h.update(&u32::try_from(opt.len()).unwrap_or(u32::MAX).to_le_bytes());
+            h.update(opt.as_bytes());
+        }
+        match spec.rubric_scores {
+            None => h.update(&[0_u8]),
+            Some(scores) => {
+                h.update(&[1_u8]);
+                for &s in scores {
+                    h.update(&s.to_bits().to_le_bytes());
+                }
+            }
+        }
+    }
+    h.finalize()
+}
+
+/// Read optional per-kit calibrated dynamic-decision temperature from `decide.json`
+/// (verified against `SHA256SUMS` if present; never sharpens, requires `temperature >= 1.0`).
+///
+/// # Errors
+///
+/// Refuses tampered, unreadable, non-JSON, or sharpening (`< 1.0`) `decide.json`.
+pub(crate) fn read_decide_temperature(dir: &Path) -> Result<f32, String> {
+    let path = dir.join("decide.json");
+    if !path.is_file() {
+        return Ok(1.0);
+    }
+    let bytes = read_regular_file(&path).map_err(|e| format!("cannot read decide.json: {e}"))?;
+    verify_pinned_file_in_sha256sums(dir, "decide.json", &bytes)?;
+    let raw = core::str::from_utf8(&bytes)
+        .map_err(|_| "decide.json is not valid UTF-8".to_owned())?;
+    let val = crate::json::parse(raw).map_err(|e| format!("invalid decide.json: {e:?}"))?;
+    let temp_f64 = match val.get("temperature") {
+        Some(crate::json::Value::Float(f)) => *f,
+        Some(crate::json::Value::Int(n)) => {
+            #[allow(clippy::cast_precision_loss, reason = "bounded temperature scalar")]
+            {
+                *n as f64
+            }
+        }
+        _ => return Err("decide.json must contain numeric `temperature`".to_owned()),
+    };
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "temperature is a binary32 divisor"
+    )]
+    let temp = temp_f64 as f32;
+    if !temp.is_finite() || temp < 1.0 {
+        return Err(format!(
+            "decide.json temperature must be finite and >= 1.0 (never sharpens), got {temp_f64}"
+        ));
+    }
+    Ok(temp)
+}
+
 pub(crate) struct LoadedKit {
     /// Kit root directory.
     pub dir: PathBuf,
@@ -1021,6 +1113,8 @@ pub(crate) struct LoadedKit {
     /// The configuration pin ([`config_pin`]) a daemon serving this kit
     /// answers under.
     pub pin: [u8; 32],
+    /// Bounded exact-keyed LRU cache of pre-encoded `DynamicOptionHead` question sets.
+    option_cache: OptionCache,
 }
 
 /// The encoder a kit serves.
@@ -1289,6 +1383,8 @@ pub(crate) struct KitFacts {
     pub xray: bool,
     /// Per-question `X-Ray` thresholds.
     pub xray_thresholds: [f32; 3],
+    /// Calibrated `decide.json` temperature (`>= 1.0`, `1.0` when absent).
+    pub decide_temp: f32,
     /// The configuration pin.
     pub pin: [u8; 32],
 }
@@ -1367,6 +1463,7 @@ impl KitFacts {
             }
         };
         let xray_thresholds = read_xray_thresholds(dir)?;
+        let decide_temp = read_decide_temperature(dir)?;
         let pin = config_pin(
             &card_digest,
             &manifest,
@@ -1383,6 +1480,7 @@ impl KitFacts {
             cuts,
             xray,
             xray_thresholds,
+            decide_temp,
             pin,
         })
     }
@@ -1486,6 +1584,7 @@ impl LoadedKit {
                 trained_window,
                 threads: 1,
                 pin: [0; 32],
+                option_cache: Mutex::new(Vec::new()),
             };
             kit.pin = config_pin(
                 &kit.card_digest,
@@ -1561,6 +1660,7 @@ impl LoadedKit {
             trained_window,
             threads: 1,
             pin: [0; 32],
+            option_cache: Mutex::new(Vec::new()),
         };
         kit.pin = config_pin(
             &kit.card_digest,
@@ -1700,68 +1800,79 @@ impl LoadedKit {
     ///
     /// Refuses tampered, unreadable, non-JSON, or sharpening (`< 1.0`) `decide.json`.
     pub(crate) fn decide_temperature(&self) -> Result<f32, String> {
-        let path = self.dir.join("decide.json");
-        if !path.is_file() {
-            return Ok(1.0);
-        }
-        let bytes = read_regular_file(&path)
-            .map_err(|e| format!("cannot read decide.json: {e}"))?;
-        verify_pinned_file_in_sha256sums(&self.dir, "decide.json", &bytes)?;
-        let raw = core::str::from_utf8(&bytes)
-            .map_err(|_| "decide.json is not valid UTF-8".to_owned())?;
-        let val = crate::json::parse(raw)
-            .map_err(|e| format!("invalid decide.json: {e:?}"))?;
-        let temp_f64 = match val.get("temperature") {
-            Some(crate::json::Value::Float(f)) => *f,
-            Some(crate::json::Value::Int(n)) => {
-                #[allow(clippy::cast_precision_loss, reason = "bounded temperature scalar")]
-                { *n as f64 }
-            }
-            _ => return Err("decide.json must contain numeric `temperature`".to_owned()),
-        };
-        #[allow(clippy::cast_possible_truncation, reason = "temperature is a binary32 divisor")]
-        let temp = temp_f64 as f32;
-        if !temp.is_finite() || temp < 1.0 {
-            return Err(format!(
-                "decide.json temperature must be finite and >= 1.0 (never sharpens), got {temp_f64}"
-            ));
-        }
-        Ok(temp)
+        read_decide_temperature(&self.dir)
     }
 
     /// Score `1..=DECIDE_QUESTIONS_MAX` typed dynamic policy questions (`YesNo`,
     /// `Choice`, `Rubric`) against a shared `content` (with optional `task`),
-    /// encoding each input window ONCE on [`Self::threads`] workers.
+    /// reusing exact-keyed pre-encoded question/option vectors when cached and
+    /// returning `(ScoredQuestionSet, cache_hit)`.
     ///
     /// # Errors
     ///
     /// Refuses kits without a v4 `DynamicOptionHead`, invalid question/option
-    /// schemas, invalid calibration parameters, or inference refusals.
-    pub(crate) fn decide_set(
+    /// schemas, invalid calibration parameters, deadline expiry, or inference refusals.
+    pub(crate) fn decide_set_cached(
         &self,
         questions: &[DynamicQuestionSpec<'_>],
         task: Option<&str>,
         content: &str,
         cal: DecisionCalibration,
-    ) -> Result<ScoredQuestionSet, String> {
+        deadline: Option<Instant>,
+    ) -> Result<(ScoredQuestionSet, bool), String> {
         let KitEngine::V4(bound) = &self.engine else {
             return Err("kit does not include a v4 DynamicOptionHead".to_owned());
         };
         if !bound.has_dynamic() {
             return Err("kit does not include a DynamicOptionHead".to_owned());
         }
-        let exec = ScopedExecutor::new(self.threads);
-        score_question_set_joint(
+        let exec = ScopedExecutor::new(self.threads).until(deadline);
+        let key = question_set_cache_key(&self.card_digest, questions);
+        let cached = {
+            let mut guard = self
+                .option_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+                let entry = guard.remove(pos);
+                let val = Arc::clone(&entry.1);
+                guard.push(entry);
+                Some(val)
+            } else {
+                None
+            }
+        };
+        let (prepared, cache_hit) = if let Some(hit) = cached {
+            (hit, true)
+        } else {
+            let fresh = Arc::new(
+                prepare_question_set_joint(bound, &self.tokenizer, questions, &exec)
+                    .map_err(|e| format!("decide refused: {}", e.name()))?,
+            );
+            let mut guard = self
+                .option_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+                guard.remove(pos);
+            } else if guard.len() >= OPTION_CACHE_MAX {
+                guard.remove(0);
+            }
+            guard.push((key, Arc::clone(&fresh)));
+            (fresh, false)
+        };
+        let scored = score_prepared_question_set_joint(
             bound,
             &self.tokenizer,
-            questions,
+            &prepared,
             task,
             content,
             TaskMode::CutAsTrained,
             cal,
             &exec,
         )
-        .map_err(|e| format!("decide refused: {}", e.name()))
+        .map_err(|e| format!("decide refused: {}", e.name()))?;
+        Ok((scored, cache_hit))
     }
 
     /// Score `content` (with optional `task`) and, as `attribution` asks,

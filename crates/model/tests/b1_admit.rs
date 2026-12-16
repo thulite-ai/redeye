@@ -926,4 +926,33 @@ fn score_question_set_joint_shares_context_supports_typed_questions_calibration_
         margin_abstain.decisions[0].abstain_reason,
         Some("margin_below_threshold")
     );
+
+    // Pre-encoded PreparedQuestionSet must be 0-ULP bit-for-bit identical to cold scoring.
+    let prepared = redeye_model::encoder_text::prepare_question_set_joint(&bound, &tok, &specs, &Serial)
+        .unwrap();
+    let from_prepared = redeye_model::encoder_text::score_prepared_question_set_joint(
+        &bound,
+        &tok,
+        &prepared,
+        Some("Summarize"),
+        "hello world",
+        TaskMode::CutAsTrained,
+        DecisionCalibration::default(),
+        &Serial,
+    )
+    .unwrap();
+    for (a, b) in base_serial.decisions.iter().zip(&from_prepared.decisions) {
+        let la: Vec<u32> = a.logits.iter().copied().map(f32::to_bits).collect();
+        let lb: Vec<u32> = b.logits.iter().copied().map(f32::to_bits).collect();
+        let pa: Vec<u32> = a.probabilities.iter().copied().map(f32::to_bits).collect();
+        let pb: Vec<u32> = b.probabilities.iter().copied().map(f32::to_bits).collect();
+        assert_eq!(la, lb, "prepared logits diverged");
+        assert_eq!(pa, pb, "prepared probabilities diverged");
+        assert_eq!(a.entropy.to_bits(), b.entropy.to_bits());
+        assert_eq!(a.margin.to_bits(), b.margin.to_bits());
+        assert_eq!(
+            a.expected_score.map(f32::to_bits),
+            b.expected_score.map(f32::to_bits)
+        );
+    }
 }

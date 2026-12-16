@@ -976,38 +976,63 @@ fn shannon_entropy_nats(probs: &[f32]) -> Result<f32, TextError> {
 
 type WindowChoice = (Vec<f32>, Vec<f32>, Vec<f32>);
 
-/// Score `1..=DECIDE_QUESTIONS_MAX` typed dynamic policy questions (`YesNo`,
-/// `Choice`, `Rubric`) over a shared `content` (with optional `task`), encoding
-/// each document window through the backbone **exactly once** and applying
-/// optional never-sharpening temperature scaling and confidence/margin abstention.
+/// One pre-encoded question + candidate option vectors ready for zero-overhead
+/// reuse across multiple documents against the same admitted [`JointBoundEncoder`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedQuestion {
+    /// Question type (`YesNo`, `Choice`, or `Rubric`).
+    pub kind: QuestionKind,
+    /// Mean-pooled backbone vector for the question prompt (`hidden_size`).
+    pub question: Vec<f32>,
+    /// Row-major mean-pooled backbone vectors for the options (`option_count * hidden_size`).
+    pub options: Vec<f32>,
+    /// Candidate option count (`2..=DECIDE_OPTIONS_MAX`).
+    pub option_count: usize,
+    /// Optional ordinal numeric scores for [`QuestionKind::Rubric`].
+    pub rubric_scores: Option<Vec<f32>>,
+}
+
+/// Pre-encoded batch of `1..=DECIDE_QUESTIONS_MAX` typed policy questions that
+/// can be cached across calls (e.g. inside `redeyed`) without re-running the
+/// encoder on static rubric or tool-catalog option strings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedQuestionSet {
+    /// Prepared questions in caller order.
+    pub questions: Vec<PreparedQuestion>,
+    /// Combined pre-pass settling state of all question and option strings.
+    pub settling: Settling,
+    /// Tokenizer digest binding these vectors to one admitted encoder/tokenizer pair.
+    pub tokenizer: [u8; 32],
+    /// Hidden size of the encoder that produced these vectors.
+    pub hidden_size: usize,
+}
+
+/// Pre-encode `1..=DECIDE_QUESTIONS_MAX` typed dynamic policy questions and their
+/// candidate options into a reusable [`PreparedQuestionSet`].
+///
+/// Scoring any document with [`score_prepared_question_set_joint`] produces the
+/// exact same 0-ULP binary32 logits and probabilities as [`score_question_set_joint`].
 ///
 /// # Errors
 ///
 /// `TextError::Shape` on missing dynamic head, empty/oversized question or option
-/// counts, invalid calibration (`temperature < 1.0` or out-of-range thresholds),
-/// or invalid `Rubric` scores; plus any tokenizer, framing, or encoder refusal.
+/// counts, or invalid `Rubric` scores; plus any tokenizer or encoder refusal.
 #[allow(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "shared-context multi-question encoding, single-pass window loop, and deterministic calibration/abstention"
+    reason = "validates question specs and pre-encodes question/option vectors once"
 )]
-pub fn score_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
+pub fn prepare_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
     bound: &JointBoundEncoder<K>,
     tok: &AdmittedTokenizer,
     questions: &[DynamicQuestionSpec<'_>],
-    task: Option<&str>,
-    content: &str,
-    mode: TaskMode,
-    cal: DecisionCalibration,
     exec: &E,
-) -> Result<ScoredQuestionSet, TextError> {
+) -> Result<PreparedQuestionSet, TextError> {
     if !bound.has_dynamic()
         || questions.is_empty()
         || questions.len() > DECIDE_QUESTIONS_MAX
     {
         return Err(TextError::Shape);
     }
-    validate_calibration(cal)?;
     for spec in questions {
         if spec.question.is_empty() {
             return Err(TextError::Shape);
@@ -1054,7 +1079,6 @@ pub fn score_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
     let outside = |id: u32| !usize::try_from(id).is_ok_and(|id| id < vocab);
     let Framing::TaskLineContentLineShortLast = trained.framing;
 
-    // 1. Pre-encode all questions and options once into mean-pooled backbone vectors.
     let mut settling = Settling::Settled;
     let hidden = bound.config().hidden_size;
     let mut short_buf = Vec::new();
@@ -1077,8 +1101,8 @@ pub fn score_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
             })
     };
 
-    let mut owned_encoded: Vec<(Vec<f32>, Vec<f32>, usize)> = Vec::new();
-    owned_encoded
+    let mut prepared = Vec::new();
+    prepared
         .try_reserve_exact(questions.len())
         .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
     for spec in questions {
@@ -1101,19 +1125,101 @@ pub fn score_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
             let ov = encode_short(&o_ids)?;
             o_vecs.extend_from_slice(&ov);
         }
-        owned_encoded.push((q_vec, o_vecs, spec.options.len()));
+        let rubric_scores = match spec.rubric_scores {
+            Some(scores) => {
+                let mut v = Vec::new();
+                v.try_reserve_exact(scores.len())
+                    .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+                v.extend_from_slice(scores);
+                Some(v)
+            }
+            None => None,
+        };
+        prepared.push(PreparedQuestion {
+            kind: spec.kind,
+            question: q_vec,
+            options: o_vecs,
+            option_count: spec.options.len(),
+            rubric_scores,
+        });
     }
 
-    let encoded_refs: Vec<EncodedQuestion<'_>> = owned_encoded
+    Ok(PreparedQuestionSet {
+        questions: prepared,
+        settling,
+        tokenizer: tok.digest,
+        hidden_size: hidden,
+    })
+}
+
+/// Score a [`PreparedQuestionSet`] against `content` (with optional `task`),
+/// encoding each document window through the backbone **exactly once** and
+/// skipping question/option re-encoding entirely.
+///
+/// # Errors
+///
+/// `TextError::Shape` on mismatched prepared vectors, missing dynamic head, or
+/// invalid calibration (`temperature < 1.0` or out-of-range thresholds); plus
+/// any tokenizer, framing, or encoder refusal.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "single-pass window loop over prepared vectors plus deterministic calibration/abstention"
+)]
+pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
+    bound: &JointBoundEncoder<K>,
+    tok: &AdmittedTokenizer,
+    prepared: &PreparedQuestionSet,
+    task: Option<&str>,
+    content: &str,
+    mode: TaskMode,
+    cal: DecisionCalibration,
+    exec: &E,
+) -> Result<ScoredQuestionSet, TextError> {
+    if !bound.has_dynamic()
+        || prepared.questions.is_empty()
+        || prepared.questions.len() > DECIDE_QUESTIONS_MAX
+    {
+        return Err(TextError::Shape);
+    }
+    validate_calibration(cal)?;
+    let trained = bound.trained();
+    if tok.digest != trained.tokenizer || prepared.tokenizer != tok.digest {
+        return Err(TextError::TokenizerDigest);
+    }
+    if tok.prepass != trained.prepass {
+        return Err(TextError::PrepassMismatch);
+    }
+    let hidden = bound.config().hidden_size;
+    if prepared.hidden_size != hidden {
+        return Err(TextError::Shape);
+    }
+    for pq in &prepared.questions {
+        if pq.option_count < 2
+            || pq.option_count > DECIDE_OPTIONS_MAX
+            || pq.question.len() != hidden
+            || pq.options.len() != pq.option_count.saturating_mul(hidden)
+        {
+            return Err(TextError::Shape);
+        }
+    }
+
+    let vocab = bound.config().vocab_size;
+    let outside = |id: u32| !usize::try_from(id).is_ok_and(|id| id < vocab);
+    let Framing::TaskLineContentLineShortLast = trained.framing;
+
+    let encoded_refs: Vec<EncodedQuestion<'_>> = prepared
+        .questions
         .iter()
-        .map(|(q, o, k)| EncodedQuestion {
-            question: q.as_slice(),
-            options: o.as_slice(),
-            option_count: *k,
+        .map(|pq| EncodedQuestion {
+            question: pq.question.as_slice(),
+            options: pq.options.as_slice(),
+            option_count: pq.option_count,
         })
         .collect();
 
-    // 2. Encode shared task & content ONCE and frame exact windows.
+    // Encode shared task & content ONCE and frame exact windows.
+    let mut settling = prepared.settling;
     let (task_ids, task_set) = match task.map(|t| tok.encode(t)).transpose()? {
         Some((ids, s)) => (Some(ids), s),
         None => (None, Settling::Settled),
@@ -1145,12 +1251,12 @@ pub fn score_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
     )
     .map_err(TextError::Framing)?;
 
-    // 3. Run ONE backbone + joint pass per document window, keeping each question's cautious window.
+    // Run ONE backbone + joint pass per document window, keeping each question's cautious window.
     let mut best_per_q: Vec<Option<WindowChoice>> = Vec::new();
     best_per_q
-        .try_reserve_exact(questions.len())
+        .try_reserve_exact(prepared.questions.len())
         .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
-    best_per_q.resize_with(questions.len(), || None);
+    best_per_q.resize_with(prepared.questions.len(), || None);
 
     for index in 0..framed.ranges().len() {
         let window = framed
@@ -1162,11 +1268,15 @@ pub fn score_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
                 EncoderError::TokenOutOfRange { .. } => TextError::OutOfVocabulary,
                 other => TextError::Encoder(other),
             })?;
-        if batch_logits.len() != questions.len() {
+        if batch_logits.len() != prepared.questions.len() {
             return Err(TextError::Shape);
         }
-        for ((slot, raw_logits), spec) in best_per_q.iter_mut().zip(batch_logits).zip(questions) {
-            if raw_logits.len() != spec.options.len() || raw_logits.iter().any(|v| !v.is_finite()) {
+        for ((slot, raw_logits), pq) in best_per_q
+            .iter_mut()
+            .zip(batch_logits)
+            .zip(&prepared.questions)
+        {
+            if raw_logits.len() != pq.option_count || raw_logits.iter().any(|v| !v.is_finite()) {
                 return Err(TextError::Shape);
             }
             let mut cal_logits = Vec::new();
@@ -1192,14 +1302,14 @@ pub fn score_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
         }
     }
 
-    // 4. Finalize calibrated probabilities, top1/top2 margin, entropy, rubric score & abstention.
+    // Finalize calibrated probabilities, top1/top2 margin, entropy, rubric score & abstention.
     let mut decisions = Vec::new();
     decisions
-        .try_reserve_exact(questions.len())
+        .try_reserve_exact(prepared.questions.len())
         .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
     let mut any_abstained = false;
 
-    for (slot, spec) in best_per_q.into_iter().zip(questions) {
+    for (slot, pq) in best_per_q.into_iter().zip(&prepared.questions) {
         let (logits, calibrated_logits, probabilities) = slot.ok_or(TextError::Shape)?;
         let mut winner = 0_usize;
         let mut top1 = probabilities.first().copied().ok_or(TextError::Shape)?;
@@ -1215,15 +1325,16 @@ pub fn score_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
         }
         let margin = (top1 - top2).max(0.0_f32);
         let entropy = shannon_entropy_nats(&probabilities)?;
-        let expected_score = if spec.kind == QuestionKind::Rubric {
+        let expected_score = if pq.kind == QuestionKind::Rubric {
             let mut acc = 0.0_f32;
             for (idx, &p) in probabilities.iter().enumerate() {
                 #[allow(
                     clippy::cast_precision_loss,
                     reason = "idx < DECIDE_OPTIONS_MAX (64), exact in f32"
                 )]
-                let level_val = spec
+                let level_val = pq
                     .rubric_scores
+                    .as_deref()
                     .and_then(|s| s.get(idx).copied())
                     .unwrap_or(idx as f32);
                 acc += p * level_val;
@@ -1253,7 +1364,7 @@ pub fn score_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
         };
 
         decisions.push(QuestionDecision {
-            kind: spec.kind,
+            kind: pq.kind,
             logits,
             calibrated_logits,
             probabilities,
@@ -1274,6 +1385,35 @@ pub fn score_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
         settling,
         task: framed.task(),
     })
+}
+
+/// Score `1..=DECIDE_QUESTIONS_MAX` typed dynamic policy questions (`YesNo`,
+/// `Choice`, `Rubric`) over a shared `content` (with optional `task`), encoding
+/// each document window through the backbone **exactly once** and applying
+/// optional never-sharpening temperature scaling and confidence/margin abstention.
+///
+/// # Errors
+///
+/// `TextError::Shape` on missing dynamic head, empty/oversized question or option
+/// counts, invalid calibration (`temperature < 1.0` or out-of-range thresholds),
+/// or invalid `Rubric` scores; plus any tokenizer, framing, or encoder refusal.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "delegates cleanly to prepare_question_set_joint + score_prepared_question_set_joint"
+)]
+pub fn score_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
+    bound: &JointBoundEncoder<K>,
+    tok: &AdmittedTokenizer,
+    questions: &[DynamicQuestionSpec<'_>],
+    task: Option<&str>,
+    content: &str,
+    mode: TaskMode,
+    cal: DecisionCalibration,
+    exec: &E,
+) -> Result<ScoredQuestionSet, TextError> {
+    validate_calibration(cal)?;
+    let prepared = prepare_question_set_joint(bound, tok, questions, exec)?;
+    score_prepared_question_set_joint(bound, tok, &prepared, task, content, mode, cal, exec)
 }
 
 /// What the windowing core reads of a bound encoder.

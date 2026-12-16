@@ -46,11 +46,17 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use redeye_core::prepass::{Settling, SpanSource, prepass};
+use redeye_model::encoder_text::{
+    DecisionCalibration, DynamicQuestionSpec, QuestionDecision, ScoredQuestionSet,
+};
+use redeye_model::framing::TaskRead;
 use redeye_simd::BestQ8;
 
 use crate::ipc::{
-    self, ERROR, FRAME_DEADLINE, FrameError, HELLO, Header, OK, PING, PONG, Pong, READY, RELOAD,
-    Reason, SCORE, SCORED, SPANS_MAX, STOP, ScoreRequest, Scored, WireSpan,
+    self, DECIDE, DECIDED, DecideQuestionWire, DecideRequest, Decided, DecidedQuestionWire, ERROR,
+    FRAME_DEADLINE, FrameError, HELLO, Header, OK, PING, PONG, Pong, READY, RELOAD, Reason, SCORE,
+    SCORED, SPANS_MAX, STOP, ScoreRequest, Scored, WireSpan, abstain_reason_to_u8,
+    u8_to_abstain_reason,
 };
 use crate::kit::{
     ALL_LOGITS, Analysis, Attribution, KitFacts, LoadedKit, OperatingProfile, PreSpan, ScoreOutput,
@@ -505,6 +511,17 @@ pub(crate) trait Engine: Send + Sync {
         attribution: Attribution,
         deadline: Instant,
     ) -> Result<Scored, Reason>;
+
+    /// Score a typed multi-question decision request using the engine's
+    /// exact-keyed option-vector cache. Engines without a `DynamicOptionHead`
+    /// refuse with [`Reason::Refused`].
+    ///
+    /// # Errors
+    ///
+    /// A closed reason.
+    fn decide(&self, _request: DecideRequest<'_>, _deadline: Instant) -> Result<Decided, Reason> {
+        Err(Reason::Refused)
+    }
 }
 
 /// Admits an engine (at start and on every `RELOAD`).
@@ -580,6 +597,68 @@ impl Engine for LoadedKit {
             windows: u32::try_from(a.windows).map_err(|_| Reason::Refused)?,
             logits: a.logits.map(f32::to_bits),
             spans,
+        })
+    }
+
+    fn decide(&self, request: DecideRequest<'_>, deadline: Instant) -> Result<Decided, Reason> {
+        let specs: Vec<DynamicQuestionSpec<'_>> = request
+            .questions
+            .iter()
+            .map(|q| DynamicQuestionSpec {
+                kind: q.kind,
+                question: q.question,
+                options: q.options.as_slice(),
+                rubric_scores: q.rubric_scores.as_deref(),
+            })
+            .collect();
+        let cal = DecisionCalibration {
+            temperature: request.temperature,
+            abstain_below: request.abstain_below,
+            min_margin: request.min_margin,
+        };
+        let (scored, cache_hit) = self
+            .decide_set_cached(&specs, request.task, request.content, cal, Some(deadline))
+            .map_err(|_| {
+                if Instant::now() >= deadline {
+                    Reason::Budget
+                } else {
+                    Reason::Refused
+                }
+            })?;
+        let task_read = match scored.task {
+            TaskRead::None => TaskReadCode::None,
+            TaskRead::Whole { .. } => TaskReadCode::Whole,
+            TaskRead::Cut { .. } => TaskReadCode::Cut,
+        };
+        let mut decisions = Vec::new();
+        decisions
+            .try_reserve_exact(scored.decisions.len())
+            .map_err(|_| Reason::Resource)?;
+        for d in scored.decisions {
+            let abstain_code = abstain_reason_to_u8(d.abstain_reason).ok_or(Reason::Refused)?;
+            let winner = u8::try_from(d.winner).map_err(|_| Reason::Refused)?;
+            decisions.push(DecidedQuestionWire {
+                kind: d.kind,
+                verdict: d.verdict,
+                abstain_code,
+                winner,
+                confidence_bits: d.confidence.to_bits(),
+                margin_bits: d.margin.to_bits(),
+                entropy_bits: d.entropy.to_bits(),
+                expected_score_bits: d.expected_score.map(f32::to_bits),
+                logits_bits: d.logits.into_iter().map(f32::to_bits).collect(),
+                calibrated_logits_bits: d.calibrated_logits.into_iter().map(f32::to_bits).collect(),
+                probabilities_bits: d.probabilities.into_iter().map(f32::to_bits).collect(),
+            });
+        }
+        Ok(Decided {
+            generation: 0,
+            settled: scored.settling == Settling::Settled,
+            task_read,
+            cache_hit,
+            windows: u32::try_from(scored.windows).map_err(|_| Reason::Refused)?,
+            any_abstained: scored.any_abstained,
+            decisions,
         })
     }
 }
@@ -866,6 +945,25 @@ fn answer(
             shared.served.fetch_add(1, Ordering::SeqCst);
             Ok((SCORED, scored.encode()?))
         }
+        DECIDE => {
+            if header.pin != shared.current().1.pin() {
+                return Err(Reason::Pin);
+            }
+            let request = ipc::decode_decide(body)?;
+            let deadline = started.checked_add(shared.budget).unwrap_or(started);
+            let _turn = shared.gate.enter(deadline)?;
+            let (generation, engine) = shared.current();
+            if header.pin != engine.pin() {
+                return Err(Reason::Pin);
+            }
+            let mut decided = engine.decide(request, deadline)?;
+            if Instant::now() > deadline {
+                return Err(Reason::Budget);
+            }
+            decided.generation = generation;
+            shared.served.fetch_add(1, Ordering::SeqCst);
+            Ok((DECIDED, decided.encode()?))
+        }
         PING => {
             let pong = Pong {
                 generation: shared.current().0,
@@ -1048,6 +1146,34 @@ fn score_on(
     Ok(reply_body)
 }
 
+/// One `DECIDE` exchange on a fresh connection to `socket`: `HELLO` under `pin`
+/// first, then `DECIDE`, returning the verified `DECIDED` body.
+fn decide_on(socket: &Path, pin: &[u8; 32], body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut stream = match reach(socket)? {
+        Reach::Connected(s) => s,
+        Reach::Absent => {
+            return Err(format!(
+                "the daemon socket `{}` went away",
+                socket.display()
+            ));
+        }
+    };
+    hello(&mut stream, pin)?;
+    let (reply, reply_body) = call(
+        &mut stream,
+        pin,
+        DECIDE,
+        0,
+        body,
+        DECIDED,
+        INFERENCE_BUDGET.saturating_add(FRAME_DEADLINE),
+    )?;
+    if reply.pin != *pin {
+        return Err(format!("daemon reply refused: {}", Reason::Pin.name()));
+    }
+    Ok(reply_body)
+}
+
 impl Remote {
     /// Score through the daemon and judge locally: the same [`Analysis`]
     /// local inference gives (its logits, verdict, spans and excerpts; no
@@ -1126,6 +1252,94 @@ impl Remote {
             xray_logits: Vec::new(),
             pre_spans,
         })
+    }
+
+    /// Score typed dynamic questions through the resident daemon using its
+    /// exact-keyed option-vector cache. Returns `(ScoredQuestionSet, cache_hit)`.
+    ///
+    /// # Errors
+    ///
+    /// Any daemon refusal, pin mismatch, or protocol error.
+    pub(crate) fn decide_set(
+        &self,
+        questions: &[DynamicQuestionSpec<'_>],
+        task: Option<&str>,
+        content: &str,
+        cal: DecisionCalibration,
+    ) -> Result<(ScoredQuestionSet, bool), String> {
+        let wire_qs: Vec<DecideQuestionWire<'_>> = questions
+            .iter()
+            .map(|q| DecideQuestionWire {
+                kind: q.kind,
+                question: q.question,
+                options: q.options.to_vec(),
+                rubric_scores: q.rubric_scores.map(<[f32]>::to_vec),
+            })
+            .collect();
+        let req = DecideRequest {
+            task,
+            content,
+            temperature: cal.temperature,
+            abstain_below: cal.abstain_below,
+            min_margin: cal.min_margin,
+            questions: wire_qs,
+        };
+        let body = req
+            .encode()
+            .map_err(|r| format!("decide refused: {}", r.name()))?;
+        let reply_body = decide_on(&self.socket, &self.facts.pin, &body)?;
+        let protocol = || format!("daemon reply refused: {}", Reason::Protocol.name());
+        let decided = Decided::decode(&reply_body).map_err(|_| protocol())?;
+        if decided.decisions.len() != questions.len() {
+            return Err(protocol());
+        }
+        let mut decisions = Vec::with_capacity(decided.decisions.len());
+        for (d, spec) in decided.decisions.into_iter().zip(questions) {
+            if d.kind != spec.kind || d.logits_bits.len() != spec.options.len() {
+                return Err(protocol());
+            }
+            let abstain_reason = u8_to_abstain_reason(d.abstain_code).map_err(|_| protocol())?;
+            decisions.push(QuestionDecision {
+                kind: d.kind,
+                logits: d.logits_bits.into_iter().map(f32::from_bits).collect(),
+                calibrated_logits: d
+                    .calibrated_logits_bits
+                    .into_iter()
+                    .map(f32::from_bits)
+                    .collect(),
+                probabilities: d
+                    .probabilities_bits
+                    .into_iter()
+                    .map(f32::from_bits)
+                    .collect(),
+                winner: usize::from(d.winner),
+                confidence: f32::from_bits(d.confidence_bits),
+                margin: f32::from_bits(d.margin_bits),
+                entropy: f32::from_bits(d.entropy_bits),
+                expected_score: d.expected_score_bits.map(f32::from_bits),
+                verdict: d.verdict,
+                abstain_reason,
+            });
+        }
+        let task_read = match decided.task_read {
+            TaskReadCode::None => TaskRead::None,
+            TaskReadCode::Whole => TaskRead::Whole { ids: 0 },
+            TaskReadCode::Cut => TaskRead::Cut { had: 0, read: 0 },
+        };
+        Ok((
+            ScoredQuestionSet {
+                windows: usize::try_from(decided.windows).map_err(|_| protocol())?,
+                decisions,
+                any_abstained: decided.any_abstained,
+                settling: if decided.settled {
+                    Settling::Settled
+                } else {
+                    Settling::Unsettled
+                },
+                task: task_read,
+            },
+            decided.cache_hit,
+        ))
     }
 }
 
@@ -1265,6 +1479,43 @@ impl Scorer {
         match self {
             Self::Local(k) => k.backend_name,
             Self::Remote(_) => "daemon",
+        }
+    }
+
+    /// Whether this scorer routes through a resident daemon.
+    #[must_use]
+    pub(crate) const fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
+
+    /// Per-kit calibrated `decide.json` temperature (`>= 1.0`).
+    ///
+    /// # Errors
+    ///
+    /// Refuses tampered or invalid `decide.json`.
+    pub(crate) fn decide_temperature(&self) -> Result<f32, String> {
+        match self {
+            Self::Local(k) => k.decide_temperature(),
+            Self::Remote(r) => Ok(r.facts.decide_temp),
+        }
+    }
+
+    /// Score typed dynamic questions locally or via the resident daemon.
+    /// Returns `(ScoredQuestionSet, option_cache_hit)`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses missing dynamic head, invalid schema, or daemon/inference error.
+    pub(crate) fn decide_set(
+        &self,
+        questions: &[DynamicQuestionSpec<'_>],
+        task: Option<&str>,
+        content: &str,
+        cal: DecisionCalibration,
+    ) -> Result<(ScoredQuestionSet, bool), String> {
+        match self {
+            Self::Local(k) => k.decide_set_cached(questions, task, content, cal, None),
+            Self::Remote(r) => r.decide_set(questions, task, content, cal),
         }
     }
 
