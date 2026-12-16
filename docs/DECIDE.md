@@ -12,11 +12,11 @@ Encode a shared input document once and evaluate an entire batch of typed questi
 
 ```sh
 # 1. Start the resident daemon once (pays cold-start admission once + enables BLAKE3 option cache)
-redeye daemon start --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2 --threads 4
+redeye daemon start --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2.1 --threads 4
 
 # 2. Score 3 mixed typed questions against examples/invoice.eml in one shared-context pass
 redeye decide examples/invoice.eml \
-  --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2 \
+  --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2.1 \
   --daemon auto \
   --task "Summarize this vendor invoice email" \
   --questions-json examples/questions-demo.json \
@@ -41,21 +41,21 @@ Each v4 kit may optionally pin a `decide.json` file in `SHA256SUMS` specifying a
 
 When confidence drops below `--abstain-below P` or the top-1/top-2 gap drops below `--min-margin M`:
 - The question is marked `"abstained": true` and top-level `"escalate": true` (exiting `1` under `--fail-on-abstain`).
-- Pass `--deep-kit PATH` to escalate automatically from a fast local tier (`redeye-e-25m-0.2`) to a deeper local tier (`redeye-e-150m-0.2`) before ever considering external escalation.
+- Pass `--deep-kit PATH` to escalate automatically from a fast local tier (`redeye-e-25m-0.2.1`) to a deeper local tier (`redeye-e-150m-0.2.1`) before ever considering external escalation.
 - For zero-cold-start two-tier serving, run two resident daemons in **separate `0700` socket directories** (each daemon creates its own `v1.lock` alongside its socket) and pass `--socket FAST_SOCK --deep-kit DEEP_KIT --deep-socket DEEP_SOCK` to `redeye decide`, or `--cascade --deep-kit DEEP_KIT --deep-socket DEEP_SOCK` to `redeye scan`:
   ```sh
   # Each resident daemon requires its own private 0700 directory for v1.lock isolation:
   mkdir -p -m 0700 "$XDG_RUNTIME_DIR/redeye-fast" "$XDG_RUNTIME_DIR/redeye-deep"
-  redeye daemon start --kit ~/.local/share/redeye/kits/redeye-e-25m-0.2 \
+  redeye daemon start --kit ~/.local/share/redeye/kits/redeye-e-25m-0.2.1 \
     --socket "$XDG_RUNTIME_DIR/redeye-fast/v1.sock" --threads 4 &
-  redeye daemon start --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2 \
+  redeye daemon start --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2.1 \
     --socket "$XDG_RUNTIME_DIR/redeye-deep/v1.sock" --threads 4 &
 
   # Two-resident-daemon scan (uses optional SHA256SUMS-pinned cascade.json conformal band when present):
   redeye scan examples/invoice.eml \
-    --kit ~/.local/share/redeye/kits/redeye-e-25m-0.2 \
+    --kit ~/.local/share/redeye/kits/redeye-e-25m-0.2.1 \
     --daemon require --socket "$XDG_RUNTIME_DIR/redeye-fast/v1.sock" \
-    --cascade --deep-kit ~/.local/share/redeye/kits/redeye-e-150m-0.2 \
+    --cascade --deep-kit ~/.local/share/redeye/kits/redeye-e-150m-0.2.1 \
     --deep-socket "$XDG_RUNTIME_DIR/redeye-deep/v1.sock" --json
   ```
 - When the fast kit pins an optional `cascade.json` (`schema: "redeye-cascade-v1"`) in `SHA256SUMS`, `redeye scan --cascade` applies its calibrated split-conformal band `[fast_near_ppm, fast_certain_ppm)` (clamped against the active profile cut, always escalating unsettled inputs and verifying optional `deep_identity` against the deep kit before scoring).
@@ -68,12 +68,12 @@ Both `redeye scan` and `redeye decide` accept `--receipt PATH` to write a closed
 
 ```sh
 redeye decide examples/invoice.eml \
-  --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2 \
+  --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2.1 \
   --questions-json examples/questions-demo.json \
   --receipt decision.receipt.json --json
 
 redeye receipt verify decision.receipt.json \
-  --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2 \
+  --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2.1 \
   --input examples/invoice.eml \
   --questions-json examples/questions-demo.json --json
 ```

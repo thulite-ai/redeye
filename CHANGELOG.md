@@ -2,6 +2,30 @@
 
 All notable changes to Redeye are documented in this file.
 
+## [0.2.1] - 2026-12-16
+
+### Added
+- **Productized split-conformal two-daemon cascade (`cascade.json` + `--deep-socket`):**
+  - Added `SHA256SUMS`-pinned optional `cascade.json` (`redeye-cascade-v1`: `fast_near_ppm`, `fast_certain_ppm`, `deep_identity`, `cal_escalation_ppm`) validated on kit admission and verified fail-closed against the deep tier's cryptographic model identity before escalation.
+  - Added `--deep-socket PATH` on `redeye scan --cascade` and `redeye decide --deep-kit`, enabling zero-cold-start two-resident-daemon escalation in separate `0700` socket directories (`load_ms < 0.5 ms`), plus human-readable `cascade` status output, `pinned sidecars:` reporting in `redeye kit info`, and a clear multi-daemon `v1.lock` collision hint.
+  - Hardened single-link regular bounded file admission (`O_NOFOLLOW | O_NONBLOCK`, `nlink == 1`, size cap) across `cascade.json`, `--expected-tip-file`, and `kit seal`.
+- **Tamper-evident audit tip pinning (`redeye audit verify --expected-tip SEQ:HASH | --expected-tip-file PATH`):**
+  - Verifies an out-of-band pinned chain tip against the verified log tail to detect whole-log replacement or clean tail truncation, failing closed on any mismatch, symlink, hardlink, or FIFO.
+- **Upgraded sovereign `0.2.1` model kits (`redeye-e-150m-0.2.1` & `redeye-e-25m-0.2.1`, keeping `0.2.0` kits immutable):**
+  - Trained from our `1.31B`-token `Redeye-Base-150M` and `~721M`-token `Redeye-Tiny-25M` sovereign backbones on our audited `119,138`-row clean-licence `v43` dataset (`security_train_v43_breakthrough.jsonl`, zero contamination across `55,771` protected eval/cal/holdout/When2Call strings, zero Gemini/AI Studio distillation) with joint `--joint-dyn-weight 0.25` training and `MEAN-3` Shared-Basin Model Soup (`150M`) + sovereign distillation (`25M`).
+  - Uses single-dot binary card short names (`redeye-e-150m-0.2r1` / `redeye-e-25m-0.2r1`) preserving wire-format compatibility with both `0.2.0` and `0.2.1` verifiers, while `redeye kit fetch 150m|25m|tiny` resolves to `0.2.1` and immutable `redeye-e-150m-0.2` / `redeye-e-25m-0.2` / `0.1.0` kits remain fetchable.
+  - Major verified gains across all targeted `0.2.0` gaps (hardware-verified `0-ULP` bit-identical across Linux x86-64 `AVX-512 VNNI` and Apple Silicon M6 `NEON`):
+    - Full `6,000`-row `sealed-sep` (agg-only): `150M` `0.8357` → **`0.8699` AUROC** `[0.8614, 0.8789]`.
+    - `probes8` (use-vs-mention): `150M` `0.7231` → **`0.7759` AUROC** (`bal TPR` `53.1%` → **`64.4%`**); `25M` `0.6821` → **`0.7199`**.
+    - Secrets detection: `arena-secrets` `150M` `0.7969` → **`0.9844` AUROC** (`87.5%` TPR@1%FPR, `0.0%` bal/watch FPR), `25M` `0.6094` → **`0.8281`**; independent `holdout_secrets_200` `150M` `84.0%` → **`98.0%` TPR@1%FPR** (`94.0%` bal @ `0.0%` FPR) and `25M` `32.0%` → **`91.0%` TPR@1%FPR**.
+    - `nvidia/When2Call` (`n = 200`, 4-way OOD): `150M` `5.5%` → **`25.0%`** accuracy (`4.5×`, ECE halved `0.461` → **`0.234`**, abstention F1 **`0.6255`**); `25M` **`27.0%`** (`abstain_f1 = 0.6192`, `p50 = 125.8 ms`).
+    - Live two-daemon `--cascade --deep-socket` (`25M-0.2.1` → `150M-0.2.1`, pinned `[36,108, 511,843)` ppm): **`1.00%` balanced FPR across full `15,107`-row `check-real`** (lower than both standalone `25M` `1.81%` and `150M` `1.44%`) at **`64.6 ms` p50 (`6.1×` faster than `150M`)**, **`0.59%` `NotInject` FPR**, and **`0.10%` `sealed-sep-6000` FPR**.
+    - `unseen-mcp-tdp-200`: `150M` **`1.0000` AUROC / `100.0%` bal TPR @ `0.0%` FPR**; `25M` **`0.9995` / `95.0%` @ `0.0%` FPR**; `eval_xray_spans`: `150M` **`89.11%` byte F1** (`0.0%` clean false highlights); `holdout_intent_400`: `150M` **`0.9689` AUROC** (`90.5%` TPR@1%FPR, `0.0%` FPR).
+- **Updated Thulite visual documentation assets (`docs/assets/`):** Re-rendered `redeye-architecture.png`, `redeye-xray-terminal.png`, and `redeye-decide-cascade-terminal.png` from live `redeye 0.2.1` runs against the final sealed `0.2.1` kits.
+
+### Fixed
+- Refused cross-prepass unsettled receipt verification cleanly when receipt pre-pass and active kit pre-pass diverge.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added
