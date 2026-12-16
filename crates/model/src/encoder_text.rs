@@ -955,21 +955,26 @@ fn validate_calibration(cal: DecisionCalibration) -> Result<(), TextError> {
 fn shannon_entropy_nats(probs: &[f32]) -> Result<f32, TextError> {
     let mut ent = 0.0_f32;
     for &p in probs {
-        if !p.is_finite() || p < 0.0 {
+        if !p.is_finite() || p < 0.0 || p > 1.000_01_f32 {
             return Err(TextError::Encoder(EncoderError::Nonfinite));
         }
-        // For p == 0 or sub-epsilon, p * ln(p) -> 0 cleanly without domain error.
-        if p > 1.0e-7_f32 {
-            let ln_p = prim::log1p(p - 1.0_f32)
+        // Sum `-p * ln(p)` via certified `prim::log1p(p - 1.0)` over every `p > 0`
+        // where `p - 1.0 > -1.0` in IEEE-754 binary32 (below 2^-25, p * ln(p) -> 0).
+        let x = p - 1.0_f32;
+        if p > 0.0_f32 && x > -1.0_f32 {
+            let ln_p = prim::log1p(x)
                 .map_err(|_| TextError::Encoder(EncoderError::Nonfinite))?;
+            if !ln_p.is_finite() {
+                return Err(TextError::Encoder(EncoderError::Nonfinite));
+            }
             ent -= p * ln_p;
         }
     }
+    if !ent.is_finite() || ent < -1.0e-6_f32 {
+        return Err(TextError::Encoder(EncoderError::Nonfinite));
+    }
     if ent < 0.0_f32 {
         ent = 0.0_f32;
-    }
-    if !ent.is_finite() {
-        return Err(TextError::Encoder(EncoderError::Nonfinite));
     }
     Ok(ent)
 }
@@ -1201,6 +1206,25 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
             || pq.options.len() != pq.option_count.saturating_mul(hidden)
         {
             return Err(TextError::Shape);
+        }
+        match pq.kind {
+            QuestionKind::YesNo => {
+                if pq.option_count != 2 || pq.rubric_scores.is_some() {
+                    return Err(TextError::Shape);
+                }
+            }
+            QuestionKind::Choice => {
+                if pq.rubric_scores.is_some() {
+                    return Err(TextError::Shape);
+                }
+            }
+            QuestionKind::Rubric => {
+                if let Some(scores) = pq.rubric_scores.as_deref()
+                    && (scores.len() != pq.option_count || scores.iter().any(|v| !v.is_finite()))
+                {
+                    return Err(TextError::Shape);
+                }
+            }
         }
     }
 

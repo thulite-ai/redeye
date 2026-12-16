@@ -444,6 +444,10 @@ impl Scored {
     /// # Errors
     ///
     /// `Protocol`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "strict sequential wire decode of DECIDED reply with task-count validation"
+    )]
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Reason> {
         let bad = Reason::Protocol;
         let mut r = Reader::new(body);
@@ -528,6 +532,10 @@ impl Pong {
     /// # Errors
     ///
     /// `Protocol`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "strict sequential wire decode of DECIDED reply with task-count validation"
+    )]
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Reason> {
         let mut r = Reader::new(body);
         let out = Self {
@@ -848,6 +856,10 @@ pub(crate) struct Decided {
     pub settled: bool,
     /// How much of the task was read.
     pub task_read: TaskReadCode,
+    /// Task token count before cutting (`0` for `None`, `ids` for `Whole`, `had` for `Cut`).
+    pub task_had: u32,
+    /// Task tokens kept (`0` for `None`, `ids` for `Whole`, `read` for `Cut`).
+    pub task_kept: u32,
     /// Whether the daemon reused a cached `PreparedQuestionSet` (0-ULP identical).
     pub cache_hit: bool,
     /// Windows run.
@@ -873,6 +885,8 @@ impl Decided {
         out.extend_from_slice(&self.generation.to_le_bytes());
         out.push(u8::from(!self.settled));
         out.push(self.task_read as u8);
+        out.extend_from_slice(&self.task_had.to_le_bytes());
+        out.extend_from_slice(&self.task_kept.to_le_bytes());
         out.push(u8::from(self.cache_hit));
         out.extend_from_slice(&self.windows.to_le_bytes());
         out.push(u8::from(self.any_abstained));
@@ -928,6 +942,10 @@ impl Decided {
     /// # Errors
     ///
     /// `Protocol` or `Resource`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "strict sequential wire decode of DECIDED reply with task-count validation"
+    )]
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Reason> {
         let bad = Reason::Protocol;
         let mut r = Reader::new(body);
@@ -943,6 +961,16 @@ impl Decided {
             2 => TaskReadCode::Cut,
             _ => return Err(bad),
         };
+        let task_had = r.u32().ok_or(bad)?;
+        let task_kept = r.u32().ok_or(bad)?;
+        let counts_ok = match task_read {
+            TaskReadCode::None => task_had == 0 && task_kept == 0,
+            TaskReadCode::Whole => task_had == task_kept,
+            TaskReadCode::Cut => task_kept <= task_had,
+        };
+        if !counts_ok {
+            return Err(bad);
+        }
         let cache_hit = match r.u8().ok_or(bad)? {
             0 => false,
             1 => true,
@@ -1024,6 +1052,8 @@ impl Decided {
             generation,
             settled,
             task_read,
+            task_had,
+            task_kept,
             cache_hit,
             windows,
             any_abstained,
@@ -1447,6 +1477,8 @@ mod tests {
             generation: 4,
             settled: true,
             task_read: TaskReadCode::Whole,
+            task_had: 7,
+            task_kept: 7,
             cache_hit: true,
             windows: 1,
             any_abstained: false,

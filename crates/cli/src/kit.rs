@@ -1035,6 +1035,11 @@ fn question_set_cache_key(card_digest: &[u8; 32], questions: &[DynamicQuestionSp
             None => h.update(&[0_u8]),
             Some(scores) => {
                 h.update(&[1_u8]);
+                h.update(
+                    &u32::try_from(scores.len())
+                        .unwrap_or(u32::MAX)
+                        .to_le_bytes(),
+                );
                 for &s in scores {
                     h.update(&s.to_bits().to_le_bytes());
                 }
@@ -1812,6 +1817,10 @@ impl LoadedKit {
     ///
     /// Refuses kits without a v4 `DynamicOptionHead`, invalid question/option
     /// schemas, invalid calibration parameters, deadline expiry, or inference refusals.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "validates calibration and question specs before BLAKE3 LRU cache lookup and scoring"
+    )]
     pub(crate) fn decide_set_cached(
         &self,
         questions: &[DynamicQuestionSpec<'_>],
@@ -1826,6 +1835,45 @@ impl LoadedKit {
         if !bound.has_dynamic() {
             return Err("kit does not include a DynamicOptionHead".to_owned());
         }
+        // Validate calibration and question specs strictly BEFORE cache lookup
+        // so malformed inputs can never hit or pollute the option-vector cache.
+        if !cal.temperature.is_finite() || cal.temperature < 1.0 {
+            return Err("decide refused: shape".to_owned());
+        }
+        if let Some(thr) = cal.abstain_below
+            && (!thr.is_finite() || !(0.0..=1.0).contains(&thr))
+        {
+            return Err("decide refused: shape".to_owned());
+        }
+        if let Some(thr) = cal.min_margin
+            && (!thr.is_finite() || !(0.0..=1.0).contains(&thr))
+        {
+            return Err("decide refused: shape".to_owned());
+        }
+        if questions.is_empty()
+            || questions.len() > redeye_model::encoder_text::DECIDE_QUESTIONS_MAX
+        {
+            return Err("decide refused: shape".to_owned());
+        }
+        for spec in questions {
+            let max_o = redeye_model::encoder_text::DECIDE_OPTIONS_MAX;
+            let opts_ok = match spec.kind {
+                QuestionKind::YesNo => spec.options.len() == 2 && spec.rubric_scores.is_none(),
+                QuestionKind::Choice => {
+                    (2..=max_o).contains(&spec.options.len()) && spec.rubric_scores.is_none()
+                }
+                QuestionKind::Rubric => {
+                    (2..=max_o).contains(&spec.options.len())
+                        && spec.rubric_scores.is_none_or(|s| {
+                            s.len() == spec.options.len() && s.iter().all(|v| v.is_finite())
+                        })
+                }
+            };
+            if spec.question.is_empty() || !opts_ok || spec.options.iter().any(|o| o.is_empty()) {
+                return Err("decide refused: shape".to_owned());
+            }
+        }
+
         let exec = ScopedExecutor::new(self.threads).until(deadline);
         let key = question_set_cache_key(&self.card_digest, questions);
         let cached = {
@@ -1836,8 +1884,27 @@ impl LoadedKit {
             if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
                 let entry = guard.remove(pos);
                 let val = Arc::clone(&entry.1);
-                guard.push(entry);
-                Some(val)
+                let matches = val.questions.len() == questions.len()
+                    && val.questions.iter().zip(questions).all(|(pq, spec)| {
+                        pq.kind == spec.kind
+                            && pq.option_count == spec.options.len()
+                            && match (pq.rubric_scores.as_deref(), spec.rubric_scores) {
+                                (None, None) => true,
+                                (Some(a), Some(b)) => {
+                                    a.len() == b.len()
+                                        && a.iter()
+                                            .zip(b)
+                                            .all(|(x, y)| x.to_bits() == y.to_bits())
+                                }
+                                _ => false,
+                            }
+                    });
+                if matches {
+                    guard.push(entry);
+                    Some(val)
+                } else {
+                    None
+                }
             } else {
                 None
             }

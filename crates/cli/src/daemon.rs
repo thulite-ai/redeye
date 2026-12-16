@@ -601,6 +601,12 @@ impl Engine for LoadedKit {
     }
 
     fn decide(&self, request: DecideRequest<'_>, deadline: Instant) -> Result<Decided, Reason> {
+        // Enforce the kit's SHA256SUMS-pinned `decide.json` temperature floor
+        // server-side so no socket client can ever sharpen below the pinned calibration.
+        let pinned_temp = self.decide_temperature().map_err(|_| Reason::Refused)?;
+        if !request.temperature.is_finite() || request.temperature < pinned_temp {
+            return Err(Reason::Refused);
+        }
         let specs: Vec<DynamicQuestionSpec<'_>> = request
             .questions
             .iter()
@@ -625,10 +631,17 @@ impl Engine for LoadedKit {
                     Reason::Refused
                 }
             })?;
-        let task_read = match scored.task {
-            TaskRead::None => TaskReadCode::None,
-            TaskRead::Whole { .. } => TaskReadCode::Whole,
-            TaskRead::Cut { .. } => TaskReadCode::Cut,
+        let (task_read, task_had, task_kept) = match scored.task {
+            TaskRead::None => (TaskReadCode::None, 0_u32, 0_u32),
+            TaskRead::Whole { ids } => {
+                let n = u32::try_from(ids).map_err(|_| Reason::Refused)?;
+                (TaskReadCode::Whole, n, n)
+            }
+            TaskRead::Cut { had, read } => (
+                TaskReadCode::Cut,
+                u32::try_from(had).map_err(|_| Reason::Refused)?,
+                u32::try_from(read).map_err(|_| Reason::Refused)?,
+            ),
         };
         let mut decisions = Vec::new();
         decisions
@@ -655,6 +668,8 @@ impl Engine for LoadedKit {
             generation: 0,
             settled: scored.settling == Settling::Settled,
             task_read,
+            task_had,
+            task_kept,
             cache_hit,
             windows: u32::try_from(scored.windows).map_err(|_| Reason::Refused)?,
             any_abstained: scored.any_abstained,
@@ -957,7 +972,7 @@ fn answer(
                 return Err(Reason::Pin);
             }
             let mut decided = engine.decide(request, deadline)?;
-            if Instant::now() > deadline {
+            if Instant::now() >= deadline {
                 return Err(Reason::Budget);
             }
             decided.generation = generation;
@@ -1323,8 +1338,13 @@ impl Remote {
         }
         let task_read = match decided.task_read {
             TaskReadCode::None => TaskRead::None,
-            TaskReadCode::Whole => TaskRead::Whole { ids: 0 },
-            TaskReadCode::Cut => TaskRead::Cut { had: 0, read: 0 },
+            TaskReadCode::Whole => TaskRead::Whole {
+                ids: usize::try_from(decided.task_kept).map_err(|_| protocol())?,
+            },
+            TaskReadCode::Cut => TaskRead::Cut {
+                had: usize::try_from(decided.task_had).map_err(|_| protocol())?,
+                read: usize::try_from(decided.task_kept).map_err(|_| protocol())?,
+            },
         };
         Ok((
             ScoredQuestionSet {

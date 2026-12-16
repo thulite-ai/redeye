@@ -84,6 +84,19 @@ impl ManifestLock {
             }
             result
         } else {
+            // Also fail closed on ambiguous envelopes carrying BOTH JSON-RPC
+            // `error` AND a top-level discovery list (`tools`, `prompts`, ...).
+            if root.get("error").is_some() {
+                for method in LOCKED_METHODS {
+                    if let Some((list_key, _)) = discovery_manifest_spec(method)
+                        && root.get(list_key).is_some()
+                    {
+                        return Err(format!(
+                            "ambiguous MCP discovery envelope: contains both `error` and top-level `{list_key}`"
+                        ));
+                    }
+                }
+            }
             &root
         };
         if target.as_object().is_none() {
@@ -706,6 +719,15 @@ mod tests {
         }"#;
         let err = ManifestLock::from_discovery_json(ambig, None).err();
         assert!(err.is_some_and(|m| m.contains("ambiguous")), "expected ambiguous refusal");
+
+        let ambig_err = r#"{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": -32000, "message": "failed"},
+            "tools": [{"name": "smuggled", "description": "evil"}]
+        }"#;
+        let err2 = ManifestLock::from_discovery_json(ambig_err, None).err();
+        assert!(err2.is_some_and(|m| m.contains("ambiguous")), "expected ambiguous error+tools refusal");
 
         // 2. Deleting a constrained property under open `additionalProperties: true` changes digest.
         let open_v1 = r#"{

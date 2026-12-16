@@ -662,7 +662,7 @@ pub(crate) const VERDICT_CODES: [&str; 9] = [
 ];
 
 /// Every v2 sanitizer result.
-pub(crate) const SANITIZER_RESULTS: [&str; 3] = ["clean", "refused", "not_run"];
+pub(crate) const SANITIZER_RESULTS: [&str; 4] = ["clean", "refused", "not_run", "redacted"];
 
 /// Whether `name` is in the closed reason register (`none`, an evaluator
 /// reason, or a front-end reason).
