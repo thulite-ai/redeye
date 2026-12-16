@@ -15,7 +15,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
 use redeye_core::prepass::{Prepass, Settling};
 use redeye_core::wire::{DigestTag, tagged};
@@ -32,29 +32,41 @@ pub(crate) const SCHEMA_RECEIPT: &str = "redeye-receipt-v1";
 /// Receipt record format version.
 const RECEIPT_VERSION: u32 = 1;
 
-/// `O_NOFOLLOW` for this target.
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )
-))]
-const O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    ))
-))]
-const O_NOFOLLOW: i32 = 0o400_000;
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-const O_NOFOLLOW: i32 = 0x100;
+/// Closed exact top-level key set for `redeye-receipt-v1` JSON objects.
+const RECEIPT_TOP_KEYS: [&str; 19] = [
+    "schema",
+    "version",
+    "kind",
+    "model_identity",
+    "sha256sums_digest",
+    "prepass",
+    "settled",
+    "task_present",
+    "task_len",
+    "task_hash",
+    "content_len",
+    "content_hash",
+    "temperature_bits",
+    "abstain_below_bits",
+    "min_margin_bits",
+    "all_logits_bits",
+    "question_set_key",
+    "questions",
+    "receipt_digest",
+];
+
+/// Closed exact key set for each `questions[]` entry in `redeye-receipt-v1`.
+const RECEIPT_QUESTION_KEYS: [&str; 9] = [
+    "type",
+    "winner_index",
+    "abstained",
+    "margin_bits",
+    "entropy_bits",
+    "expected_score_bits",
+    "logits_bits",
+    "calibrated_logits_bits",
+    "probabilities_bits",
+];
 
 /// Which command generated the receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -504,6 +516,24 @@ impl DecisionReceipt {
     )]
     pub(crate) fn from_json_str(raw: &str) -> Result<Self, String> {
         let root = json::parse(raw).map_err(|e| format!("invalid receipt JSON: {e:?}"))?;
+        let Value::Object(top_entries) = &root else {
+            return Err("receipt root must be a JSON object".to_owned());
+        };
+        if top_entries.len() != RECEIPT_TOP_KEYS.len() {
+            return Err(format!(
+                "receipt must contain exactly {} closed keys, found {}",
+                RECEIPT_TOP_KEYS.len(),
+                top_entries.len()
+            ));
+        }
+        for (k, v) in top_entries {
+            if matches!(v, Value::Float(_)) {
+                return Err(format!("receipt key `{k}` must not be a JSON float"));
+            }
+            if !RECEIPT_TOP_KEYS.contains(&k.as_str()) {
+                return Err(format!("unknown receipt key `{k}` refused"));
+            }
+        }
         if root.get("schema").and_then(Value::as_str) != Some(SCHEMA_RECEIPT) {
             return Err(format!("receipt schema must be `{SCHEMA_RECEIPT}`"));
         }
@@ -550,6 +580,11 @@ impl DecisionReceipt {
                 .ok_or_else(|| "missing `task_hash`".to_owned())?;
             Some((l, h))
         } else {
+            if !matches!(root.get("task_len"), Some(Value::Null))
+                || !matches!(root.get("task_hash"), Some(Value::Null))
+            {
+                return Err("`task_len` and `task_hash` must be null when `task_present` is false".to_owned());
+            }
             None
         };
         let content_len = root
@@ -601,6 +636,24 @@ impl DecisionReceipt {
         };
         let mut questions = Vec::with_capacity(q_arr.len());
         for qv in q_arr {
+            let Value::Object(q_entries) = qv else {
+                return Err("receipt question entry must be a JSON object".to_owned());
+            };
+            if q_entries.len() != RECEIPT_QUESTION_KEYS.len() {
+                return Err(format!(
+                    "receipt question entry must have exactly {} closed keys, found {}",
+                    RECEIPT_QUESTION_KEYS.len(),
+                    q_entries.len()
+                ));
+            }
+            for (qk, qval) in q_entries {
+                if matches!(qval, Value::Float(_)) {
+                    return Err(format!("receipt question key `{qk}` must not be a JSON float"));
+                }
+                if !RECEIPT_QUESTION_KEYS.contains(&qk.as_str()) {
+                    return Err(format!("unknown receipt question key `{qk}` refused"));
+                }
+            }
             let qkind = qv
                 .get("type")
                 .and_then(Value::as_str)
@@ -696,49 +749,91 @@ impl DecisionReceipt {
 
 /// Write a receipt atomically as an owner-only (`0600`) `O_NOFOLLOW` regular file.
 ///
+/// Validates any existing target (refusing symlinks, non-regular files, and
+/// hardlinks with `nlink != 1`) BEFORE creating or modifying any bytes, then
+/// writes to an exclusive (`O_CREAT | O_EXCL`, `0600`, `O_NOFOLLOW`) sibling
+/// temporary file, syncs it, and atomically renames it into place.
+///
 /// # Errors
 ///
-/// Refuses symlinks, non-regular files, or write failures.
-pub(crate) fn write_receipt_file(path: &Path, receipt: &DecisionReceipt) -> Result<(), String> {
-    if let Ok(md) = fs::symlink_metadata(path) {
+/// Refuses symlinks, non-regular files, hardlinked targets, or write failures.
+pub(crate) fn write_receipt_file(target_path: &Path, receipt: &DecisionReceipt) -> Result<(), String> {
+    if let Ok(md) = fs::symlink_metadata(target_path) {
         if md.file_type().is_symlink() {
-            return Err(format!("refusing receipt path `{}`: it is a symbolic link", path.display()));
+            return Err(format!(
+                "refusing receipt path `{}`: it is a symbolic link",
+                target_path.display()
+            ));
         }
         if !md.is_file() {
-            return Err(format!("refusing receipt path `{}`: not a regular file", path.display()));
+            return Err(format!(
+                "refusing receipt path `{}`: not a regular file",
+                target_path.display()
+            ));
+        }
+        #[cfg(unix)]
+        if md.nlink() != 1 {
+            return Err(format!(
+                "refusing receipt `{}`: must be a single-link file",
+                target_path.display()
+            ));
         }
     }
+    let parent = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_path = parent.join(format!(
+        ".redeye-receipt.tmp.{}.{nanos}",
+        std::process::id()
+    ));
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        opts.mode(0o600).custom_flags(O_NOFOLLOW);
+        opts.mode(0o600);
+        crate::mcp_proxy::no_follow(&mut opts);
     }
     let mut file = opts
-        .open(path)
-        .map_err(|e| format!("cannot open receipt `{}`: {e}", path.display()))?;
-    let md = file
-        .metadata()
-        .map_err(|e| format!("cannot inspect receipt `{}`: {e}", path.display()))?;
-    if !md.is_file() {
-        return Err(format!("refusing receipt `{}`: not a regular file", path.display()));
-    }
-    #[cfg(unix)]
-    {
-        if md.nlink() != 1 {
-            return Err(format!("refusing receipt `{}`: must be a single-link file", path.display()));
-        }
-        if md.mode() & 0o777 != 0o600 {
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("cannot tighten receipt `{}` to 0600: {e}", path.display()))?;
-        }
-    }
+        .open(&tmp_path)
+        .map_err(|e| format!("cannot create temporary receipt `{}`: {e}", tmp_path.display()))?;
     let mut body = receipt.to_json_value().to_json_string();
     body.push('\n');
-    file.write_all(body.as_bytes())
-        .map_err(|e| format!("failed to write receipt `{}`: {e}", path.display()))?;
-    file.sync_data()
-        .map_err(|e| format!("failed to sync receipt `{}`: {e}", path.display()))?;
+    let write_res = (|| -> Result<(), String> {
+        file.write_all(body.as_bytes())
+            .map_err(|e| format!("failed to write receipt `{}`: {e}", tmp_path.display()))?;
+        file.sync_data()
+            .map_err(|e| format!("failed to sync receipt `{}`: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Ok(md) = fs::symlink_metadata(target_path) {
+        #[cfg(unix)]
+        let bad_link = md.nlink() != 1;
+        #[cfg(not(unix))]
+        let bad_link = false;
+        if md.file_type().is_symlink() || !md.is_file() || bad_link {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "refusing receipt path `{}`: symlink, non-regular, or hardlinked target",
+                target_path.display()
+            ));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp_path, target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "cannot move receipt into `{}`: {e}",
+            target_path.display()
+        ));
+    }
     Ok(())
 }
 
@@ -766,5 +861,39 @@ mod tests {
         let bad_hex = hex_u32(1.25_f32.to_bits() ^ 1);
         let tampered = json_str.replacen(&orig_hex, &bad_hex, 1);
         assert!(DecisionReceipt::from_json_str(&tampered).is_err());
+
+        // P1 #5: Unknown smuggled key MUST be refused even with an intact digest.
+        let smuggled = format!(
+            "{},\"smuggled\":\"secret payload\"}}",
+            json_str.trim_end_matches('}')
+        );
+        assert!(
+            DecisionReceipt::from_json_str(&smuggled).is_err(),
+            "receipt with extra key must be refused"
+        );
+
+        // P1 #6: Hardlinked target MUST be refused WITHOUT truncating its original bytes.
+        #[cfg(unix)]
+        {
+            let base = std::env::temp_dir().join(format!(
+                "redeye-rcpt-hardlink-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            fs::create_dir_all(&base).unwrap();
+            let orig = base.join("orig.txt");
+            let link = base.join("rcpt.json");
+            fs::write(&orig, b"PRECIOUS_ORIGINAL_DATA").unwrap();
+            fs::hard_link(&orig, &link).unwrap();
+            assert!(write_receipt_file(&link, &r_none).is_err());
+            assert_eq!(
+                fs::read(&orig).unwrap(),
+                b"PRECIOUS_ORIGINAL_DATA",
+                "hardlinked target must not be truncated before nlink check"
+            );
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

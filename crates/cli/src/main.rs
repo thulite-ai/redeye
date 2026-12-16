@@ -1726,7 +1726,6 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
         manifest_lock,
         redact_spans,
         intent_checker,
-        is_hook: false,
     };
 
     if let Some((listen, upstream)) = http_addrs {
@@ -2421,7 +2420,6 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     manifest_lock: None,
                     redact_spans: false,
                     intent_checker: None,
-                    is_hook: true,
                 };
                 // A second call under an id still pending is refused before
                 // it is judged: one PostToolUse must settle one call.

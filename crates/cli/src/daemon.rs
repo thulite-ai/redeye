@@ -554,7 +554,7 @@ impl Engine for LoadedKit {
     }
 
     fn drift_config(&self) -> DriftConfig {
-        self.drift_config().unwrap_or_default()
+        self.drift
     }
 
     fn is_watch_alarm(&self, logits: &[u32; ALL_LOGITS]) -> bool {

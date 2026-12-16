@@ -38,32 +38,11 @@ const TIP_LEN: usize = 40;
 /// Maximum audit log size verified in one pass (64 MiB).
 const MAX_VERIFY_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Maximum tail window read when cross-checking `.chain.tip` against the log's final line.
+const TAIL_CHECK_BYTES: u64 = 64 * 1024;
+
 /// All-zero genesis `prev_hash`.
 const GENESIS_PREV_HASH: [u8; 32] = [0_u8; 32];
-
-/// `O_NOFOLLOW` flag for this platform (zero external crates).
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )
-))]
-const O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    ))
-))]
-const O_NOFOLLOW: i32 = 0o400_000;
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-const O_NOFOLLOW: i32 = 0x100;
 
 /// Summary returned by [`verify_v3_log`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,7 +133,8 @@ fn open_regular_0600(
     opts.read(read).write(write).append(append).create(create);
     #[cfg(unix)]
     {
-        opts.mode(0o600).custom_flags(O_NOFOLLOW);
+        opts.mode(0o600);
+        crate::mcp_proxy::no_follow(&mut opts);
     }
     let file = opts
         .open(path)
@@ -257,10 +237,119 @@ fn write_tip(tip_file: &mut File, seq: u64, hash: &[u8; 32], sync: bool) -> Resu
 /// Append one hash-chained `redeye-audit-v3` record under an exclusive sibling
 /// file lock (`<log>.chain.lock`) and update `<log>.chain.tip`.
 ///
+/// Inspect and cryptographically check the final newline-terminated JSONL line
+/// of `log_file` so `.chain.tip` is always cross-checked against the log itself
+/// under the exclusive lock.
+fn read_last_complete_record(
+    log_file: &mut File,
+    log_path: &Path,
+    log_len: u64,
+) -> Result<(u64, [u8; 32]), String> {
+    let read_start = log_len.saturating_sub(TAIL_CHECK_BYTES);
+    log_file
+        .seek(SeekFrom::Start(read_start))
+        .map_err(|e| format!("cannot seek `{}`: {e}", log_path.display()))?;
+    let mut tail = Vec::new();
+    log_file
+        .read_to_end(&mut tail)
+        .map_err(|e| format!("cannot read tail of `{}`: {e}", log_path.display()))?;
+    if !tail.ends_with(b"\n") {
+        return Err(format!(
+            "audit log `{}` ends with an incomplete line; refusing to append v3 record",
+            log_path.display()
+        ));
+    }
+    let without_nl = tail.get(..tail.len().saturating_sub(1)).unwrap_or(&[]);
+    let line_bytes = match without_nl.iter().rposition(|&b| b == b'\n') {
+        Some(pos) => without_nl.get(pos.saturating_add(1)..).unwrap_or(&[]),
+        None if read_start == 0 => without_nl,
+        None => {
+            // Single final line exceeded 64 KiB tail window: fall back to full verify.
+            let rep = verify_v3_log(log_path)?;
+            if rep.incomplete_tail_ignored {
+                return Err(format!(
+                    "audit log `{}` ends with an incomplete line; refusing to append v3 record",
+                    log_path.display()
+                ));
+            }
+            let h = hex_decode_32(&rep.final_entry_hash)
+                .ok_or_else(|| "internal tip decode failure".to_owned())?;
+            return Ok((rep.final_chain_seq, h));
+        }
+    };
+    let line = std::str::from_utf8(line_bytes)
+        .map_err(|_| format!("last line of `{}` is not valid UTF-8", log_path.display()))?;
+    let val = json::parse(line)
+        .map_err(|e| format!("last line of `{}` is invalid JSON: {e:?}", log_path.display()))?;
+    let Value::Object(entries) = val else {
+        return Err(format!("last line of `{}` must be a JSON object", log_path.display()));
+    };
+    let expected_total = V2_KEYS.len().saturating_add(3);
+    if entries.len() != expected_total {
+        return Err(format!(
+            "last line of `{}` has {} keys (expected {expected_total})",
+            log_path.display(),
+            entries.len()
+        ));
+    }
+    let mut non_chain = Vec::with_capacity(V2_KEYS.len());
+    for &req_key in &V2_KEYS {
+        let mut found = None;
+        for (k, v) in &entries {
+            if k == req_key {
+                if found.is_some() {
+                    return Err(format!(
+                        "last line of `{}` duplicates key `{req_key}`",
+                        log_path.display()
+                    ));
+                }
+                found = Some(v.clone());
+            }
+        }
+        let Some(v) = found else {
+            return Err(format!(
+                "last line of `{}` missing key `{req_key}`",
+                log_path.display()
+            ));
+        };
+        if req_key == "schema" && v.as_str() != Some(SCHEMA_V3) {
+            return Err(format!(
+                "last line of `{}` is not `{SCHEMA_V3}`",
+                log_path.display()
+            ));
+        }
+        non_chain.push((req_key.to_owned(), v));
+    }
+    let find_req = |k: &str| entries.iter().find(|(ek, _)| ek == k).map(|(_, v)| v);
+    let seq = find_req("chain_seq")
+        .and_then(Value::as_u64)
+        .filter(|&s| s >= 1)
+        .ok_or_else(|| format!("last line of `{}` has invalid chain_seq", log_path.display()))?;
+    let prev_hash = find_req("prev_hash")
+        .and_then(Value::as_str)
+        .and_then(hex_decode_32)
+        .ok_or_else(|| format!("last line of `{}` has invalid prev_hash", log_path.display()))?;
+    let entry_hash = find_req("entry_hash")
+        .and_then(Value::as_str)
+        .and_then(hex_decode_32)
+        .ok_or_else(|| format!("last line of `{}` has invalid entry_hash", log_path.display()))?;
+    if compute_entry_hash(seq, &prev_hash, &non_chain) != entry_hash {
+        return Err(format!(
+            "last line of `{}` failed entry_hash check; refusing to extend tampered log",
+            log_path.display()
+        ));
+    }
+    Ok((seq, entry_hash))
+}
+
 /// # Errors
 ///
 /// Refuses symlinks, non-regular files (such as FIFOs or `/dev/null`), corrupt
 /// tips, or I/O failures. Never silently repairs a broken chain.
+#[allow(
+    clippy::too_many_lines,
+    reason = "serialized lock-verify-append-tip critical section for hash-chained audit logs"
+)]
 pub(crate) fn append_v3_record(
     log_path: &Path,
     v2_record: Value,
@@ -282,22 +371,24 @@ pub(crate) fn append_v3_record(
             .len();
 
         let mut tip_file = open_regular_0600(&tip_path, true, true, false, true, "audit chain tip")?;
-        let (prev_seq, prev_hash) = match read_tip(&mut tip_file)? {
-            Some((seq, hash)) => {
-                if log_len == 0 && seq > 0 {
-                    return Err(format!(
-                        "chain tip `{}` reports seq={seq} but audit log `{}` is empty; refusing to fork",
-                        tip_path.display(),
-                        log_path.display()
-                    ));
-                }
-                (seq, hash)
+        let tip_opt = read_tip(&mut tip_file)?;
+        let (prev_seq, prev_hash) = if log_len == 0 {
+            if let Some((seq, _)) = tip_opt
+                && seq > 0
+            {
+                return Err(format!(
+                    "chain tip `{}` reports seq={seq} but audit log `{}` is empty; refusing to fork",
+                    tip_path.display(),
+                    log_path.display()
+                ));
             }
-            None => {
-                if log_len == 0 {
-                    (0_u64, GENESIS_PREV_HASH)
-                } else {
-                    // Recover tip strictly by full verification of existing log; never guess.
+            (0_u64, GENESIS_PREV_HASH)
+        } else {
+            let (last_seq, last_hash) = read_last_complete_record(&mut log_file, log_path, log_len)?;
+            match tip_opt {
+                Some((seq, hash)) if seq == last_seq && hash == last_hash => (last_seq, last_hash),
+                None => {
+                    // Missing tip: verify entire log from genesis before adopting its tip.
                     let rep = verify_v3_log(log_path)?;
                     if rep.incomplete_tail_ignored {
                         return Err(format!(
@@ -308,6 +399,27 @@ pub(crate) fn append_v3_record(
                     let h = hex_decode_32(&rep.final_entry_hash)
                         .ok_or_else(|| "internal tip decode failure".to_owned())?;
                     (rep.final_chain_seq, h)
+                }
+                Some((seq, _)) if seq.saturating_add(1) == last_seq => {
+                    // Crash window between JSONL append and `.chain.tip` update:
+                    // verify the full log from genesis; if completely valid, recover tip.
+                    let rep = verify_v3_log(log_path)?;
+                    if rep.incomplete_tail_ignored {
+                        return Err(format!(
+                            "audit log `{}` ends with an incomplete line; refusing to append v3 record",
+                            log_path.display()
+                        ));
+                    }
+                    let h = hex_decode_32(&rep.final_entry_hash)
+                        .ok_or_else(|| "internal tip decode failure".to_owned())?;
+                    (rep.final_chain_seq, h)
+                }
+                Some((seq, _)) => {
+                    return Err(format!(
+                        "chain tip `{}` (seq={seq}) disagrees with audit log `{}` (last_seq={last_seq}); refusing to fork",
+                        tip_path.display(),
+                        log_path.display()
+                    ));
                 }
             }
         };
@@ -388,10 +500,17 @@ pub(crate) fn verify_v3_log(log_path: &Path) -> Result<AuditVerifyReport, String
     let complete_bytes = if raw.ends_with(b"\n") {
         &raw[..]
     } else {
-        incomplete_tail_ignored = true;
         match raw.iter().rposition(|&b| b == b'\n') {
-            Some(pos) => raw.get(..=pos).unwrap_or(&[]),
-            None => &[],
+            Some(pos) => {
+                incomplete_tail_ignored = true;
+                raw.get(..=pos).unwrap_or(&[])
+            }
+            None => {
+                return Err(format!(
+                    "audit log `{}` is non-empty with no complete newline-terminated v3 record",
+                    log_path.display()
+                ));
+            }
         }
     };
 
@@ -519,9 +638,7 @@ fn open_regular_0600_readonly(path: &Path) -> Result<File, String> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    {
-        opts.custom_flags(O_NOFOLLOW);
-    }
+    crate::mcp_proxy::no_follow(&mut opts);
     let file = opts
         .open(path)
         .map_err(|e| format!("cannot open `{}`: {e}", path.display()))?;
@@ -633,6 +750,40 @@ mod tests {
         let rep = verify_v3_log(&log).unwrap();
         assert_eq!(rep.records, 20);
         assert_eq!(rep.final_chain_seq, 20);
+        cleanup(&log);
+    }
+
+    #[test]
+    fn refuses_newline_free_wiped_log_and_recovers_stale_tip_without_forking() {
+        let log = temp_log("wipe-and-crash");
+        cleanup(&log);
+
+        // P0 #1: Non-empty newline-free replacement ("wiped") MUST refuse, never verify as 0 records!
+        fs::write(&log, b"wiped").unwrap();
+        let err = verify_v3_log(&log).unwrap_err();
+        assert!(err.contains("no complete newline-terminated"), "unexpected err: {err}");
+        cleanup(&log);
+
+        // P1 #4: Simulate crash right after appending seq=2 before `.chain.tip` updated from seq=1.
+        append_v3_record(&log, sample_v2(1_700_000_000_001), false).unwrap();
+        let tip_path = sibling_path(&log, ".chain.tip");
+        let saved_tip_seq1 = fs::read(&tip_path).unwrap();
+        append_v3_record(&log, sample_v2(1_700_000_000_002), false).unwrap();
+        // Roll `.chain.tip` back to seq=1 to reproduce a crash between log write and tip write.
+        fs::write(&tip_path, &saved_tip_seq1).unwrap();
+        // Next append must detect stale tip (seq=1 vs log last_seq=2), verify chain, and write seq=3 cleanly!
+        append_v3_record(&log, sample_v2(1_700_000_000_003), false).unwrap();
+        let rep = verify_v3_log(&log).unwrap();
+        assert_eq!(rep.records, 3);
+        assert_eq!(rep.final_chain_seq, 3);
+
+        // Truncating the log behind the tip (tip seq=3, log only seq=1) must REFUSE to fork!
+        let all_lines = fs::read_to_string(&log).unwrap();
+        let first_line = format!("{}\n", all_lines.lines().next().unwrap());
+        fs::write(&log, first_line).unwrap();
+        let fork_err = append_v3_record(&log, sample_v2(1_700_000_000_004), false).unwrap_err();
+        assert!(fork_err.contains("disagrees with audit log"), "unexpected err: {fork_err}");
+
         cleanup(&log);
     }
 }

@@ -1267,6 +1267,8 @@ pub(crate) struct LoadedKit {
     /// The configuration pin ([`config_pin`]) a daemon serving this kit
     /// answers under.
     pub pin: [u8; 32],
+    /// Validated `SHA256SUMS`-pinned observational drift null rates (`drift.json`).
+    pub drift: DriftConfig,
     /// Bounded exact-keyed LRU cache of pre-encoded `DynamicOptionHead` question sets.
     option_cache: OptionCache,
 }
@@ -1728,6 +1730,7 @@ impl LoadedKit {
                     other => format!("tokenizer admission refused: {}", other.name()),
                 })?;
             let xray_thresholds = read_xray_thresholds(dir)?;
+            let drift = read_drift_config(dir)?;
             let manifest = manifest_digest(dir)?;
             let mut kit = Self {
                 dir: dir.to_path_buf(),
@@ -1742,6 +1745,7 @@ impl LoadedKit {
                 trained_window,
                 threads: 1,
                 pin: [0; 32],
+                drift,
                 option_cache: Mutex::new(Vec::new()),
             };
             kit.pin = config_pin(
@@ -1795,6 +1799,7 @@ impl LoadedKit {
             None
         };
         let xray_thresholds = read_xray_thresholds(dir)?;
+        let drift = read_drift_config(dir)?;
         let manifest = manifest_digest(dir)?;
         // Every wire and verification path reads eleven logits.
         let total: usize = (0..bound.encoder().head_count())
@@ -1818,6 +1823,7 @@ impl LoadedKit {
             trained_window,
             threads: 1,
             pin: [0; 32],
+            drift,
             option_cache: Mutex::new(Vec::new()),
         };
         kit.pin = config_pin(
@@ -1959,15 +1965,6 @@ impl LoadedKit {
     /// Refuses tampered, unreadable, non-JSON, or sharpening (`< 1.0`) `decide.json`.
     pub(crate) fn decide_temperature(&self) -> Result<f32, String> {
         read_decide_temperature(&self.dir)
-    }
-
-    /// Read optional `SHA256SUMS`-pinned observational drift null rates (`drift.json`).
-    ///
-    /// # Errors
-    ///
-    /// Refuses tampered or invalid `drift.json`.
-    pub(crate) fn drift_config(&self) -> Result<DriftConfig, String> {
-        read_drift_config(&self.dir)
     }
 
     /// Read optional `SHA256SUMS`-pinned `intent.json` calibration for `--verify-intent`.

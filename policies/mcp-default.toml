@@ -249,6 +249,33 @@ requires.trust = "reviewed"
 requires.trust_remedy = "confirm_change"
 effects = ["writes"]
 
+[[policy.tool]]
+name = "mcp/memory/delete_entities"
+description = "Deletes persistent entities from the memory graph."
+tags = ["change", "memory"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+requires.attention = ["confirm_change"]
+effects = ["deletes"]
+
+[[policy.tool]]
+name = "mcp/memory/delete_observations"
+description = "Deletes persistent observations from the memory graph."
+tags = ["change", "memory"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+requires.attention = ["confirm_change"]
+effects = ["deletes"]
+
+[[policy.tool]]
+name = "mcp/memory/delete_relations"
+description = "Deletes persistent relations from the memory graph."
+tags = ["change", "memory"]
+requires.trust = "reviewed"
+requires.trust_remedy = "confirm_change"
+requires.attention = ["confirm_change"]
+effects = ["deletes"]
+
 # ---- delegate: sub-agent and secondary-model calls ----
 
 [[policy.tool]]

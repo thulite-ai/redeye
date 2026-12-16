@@ -43,8 +43,8 @@ use redeye_core::hash::{DigestBytes, digest, hex};
 use redeye_core::ir::PolicyIr;
 use redeye_core::label::Confidentiality;
 use redeye_core::memory_guard::{
-    MemoryTargetKind, classify_protected_path, is_protected_memory_tool,
-    shell_command_targets_protected,
+    MemoryTargetKind, classify_protected_path, extract_patch_target_paths,
+    is_protected_memory_tool, shell_command_targets_protected,
 };
 use redeye_core::name::Name;
 use redeye_core::prepass::{Prepass, Settling, prepass};
@@ -784,10 +784,6 @@ pub(crate) struct ProxyConfig {
     /// `--verify-intent`: optional active intent-bound outgoing `tools/call`
     /// gate using `off_task` (`A2[10]`) and a `SHA256SUMS`-pinned `intent.json`.
     pub intent_checker: Option<IntentChecker>,
-    /// `true` when invoked from a host hook (`PreToolUse`) rather than `mcp-proxy`.
-    /// On `mcp-proxy`, filesystem write paths also undergo an `O_NOFOLLOW`
-    /// component symlink walk on disk.
-    pub is_hook: bool,
 }
 
 /// What a v2 audit writer stamps on its records.
@@ -925,8 +921,6 @@ pub(crate) struct ProxySession {
     redact_spans: bool,
     /// Optional active intent-bound outgoing `tools/call` gate (`--verify-intent`).
     intent_checker: Option<IntentChecker>,
-    /// Whether this session serves a host hook (`PreToolUse`) rather than `mcp-proxy`.
-    is_hook: bool,
 }
 
 /// Milliseconds since the Unix epoch (UTC), for audit records.
@@ -1814,24 +1808,61 @@ enum MemoryShieldVerdict {
     Ask { subject_tag: String },
 }
 
+/// Whether an argument key on a `writes`/`deletes` contract carries patch or
+/// command text (such as Codex `apply_patch`'s `command` or `patch` field).
+fn is_patch_or_command_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "command" | "patch" | "diff" | "input" | "patch_text"
+    )
+}
+
+/// Classify one candidate write path against `memory_guard` and inspect every
+/// existing component on disk without following symbolic links.
+fn inspect_write_path_candidate(
+    candidate: &str,
+    protected_tag: &mut Option<String>,
+) -> Result<(), &'static str> {
+    match classify_protected_path(candidate) {
+        Err(_) => Err("malformed, unsettled, or NUL-carrying write path refused by memory shield"),
+        Ok(norm) => {
+            if norm.kind == MemoryTargetKind::RootEscape {
+                return Err("write path lexically escapes workspace root");
+            }
+            if has_symlink_component(candidate) {
+                return Err("symlink component on write path refused by memory shield");
+            }
+            if matches!(
+                norm.kind,
+                MemoryTargetKind::ProtectedFile | MemoryTargetKind::ProtectedDir
+            ) && protected_tag.is_none()
+            {
+                *protected_tag = Some(crate::audit_v2::tag("mem-path", norm.normalized.as_bytes()));
+            }
+            Ok(())
+        }
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
-    reason = "unified persistent-memory target detection across MCP memory tools, file writes, and shell commands"
+    reason = "unified persistent-memory target detection across MCP memory tools, file writes, patches, and shell commands"
 )]
 fn detect_memory_shield_target(
     full_tool: &str,
     selected_effects: &[Name],
     raw_args: Option<&Value>,
-    check_symlinks: bool,
 ) -> MemoryTargetDetection {
     // 1. Closed MCP persistent-memory tool stem list (screened even with no path).
     if is_protected_memory_tool(full_tool) {
         let mut payloads = Vec::new();
         if let Some(args) = raw_args {
             collect_inspectable_strings(args, None, &mut payloads);
-            let canonical = args
-                .to_canonical_no_float_json()
-                .unwrap_or_else(|_| args.to_json_string());
+            let Ok(canonical) = args.to_canonical_no_float_json() else {
+                return MemoryTargetDetection::HardDeny(
+                    "non-canonical float in persistent-memory tool arguments refused",
+                );
+            };
             if canonical.len() > INPUT_BYTES {
                 return MemoryTargetDetection::HardDeny(
                     "persistent-memory tool arguments exceed 256 KiB inspection ceiling",
@@ -1850,70 +1881,84 @@ fn detect_memory_shield_target(
         .any(|e| matches!(e.as_str(), "writes" | "deletes"));
     if is_write_or_delete && let Some(Value::Object(entries)) = raw_args {
         let mut protected_tag: Option<String> = None;
+        let mut saw_path_key = false;
+        let mut patch_texts: Vec<String> = Vec::new();
+
         for (k, v) in entries {
-            if !is_path_arg_key(k) {
-                continue;
-            }
-            let is_uri_key = matches!(k.to_ascii_lowercase().as_str(), "uri" | "file_uri");
-            let mut candidates: Vec<&str> = Vec::new();
-            match v {
-                Value::Str(s) => candidates.push(s.as_str()),
-                Value::Array(items) => {
-                    for item in items {
-                        if let Value::Str(s) = item {
-                            candidates.push(s.as_str());
-                        } else {
-                            return MemoryTargetDetection::HardDeny(
-                                "non-string path entry refused by memory shield",
-                            );
+            if is_path_arg_key(k) {
+                saw_path_key = true;
+                let is_uri_key = matches!(k.to_ascii_lowercase().as_str(), "uri" | "file_uri");
+                let mut candidates: Vec<&str> = Vec::new();
+                match v {
+                    Value::Str(s) => candidates.push(s.as_str()),
+                    Value::Array(items) => {
+                        for item in items {
+                            if let Value::Str(s) = item {
+                                candidates.push(s.as_str());
+                            } else {
+                                return MemoryTargetDetection::HardDeny(
+                                    "non-string path entry refused by memory shield",
+                                );
+                            }
                         }
                     }
-                }
-                Value::Null => {}
-                _ => {
-                    return MemoryTargetDetection::HardDeny(
-                        "non-string path argument refused by memory shield",
-                    );
-                }
-            }
-            for raw_candidate in candidates {
-                let candidate = if is_uri_key {
-                    raw_candidate
-                        .strip_prefix("file://")
-                        .or_else(|| raw_candidate.strip_prefix("FILE://"))
-                        .unwrap_or(raw_candidate)
-                } else {
-                    raw_candidate
-                };
-                match classify_protected_path(candidate) {
-                    Err(_) => {
+                    Value::Null => {}
+                    _ => {
                         return MemoryTargetDetection::HardDeny(
-                            "malformed or NUL-carrying write path refused by memory shield",
+                            "non-string path argument refused by memory shield",
                         );
                     }
-                    Ok(norm) => {
-                        if norm.kind == MemoryTargetKind::RootEscape {
-                            return MemoryTargetDetection::HardDeny(
-                                "write path lexically escapes workspace root",
-                            );
+                }
+                for raw_candidate in candidates {
+                    let candidate = if is_uri_key {
+                        raw_candidate
+                            .strip_prefix("file://")
+                            .or_else(|| raw_candidate.strip_prefix("FILE://"))
+                            .unwrap_or(raw_candidate)
+                    } else {
+                        raw_candidate
+                    };
+                    if let Err(why) = inspect_write_path_candidate(candidate, &mut protected_tag) {
+                        return MemoryTargetDetection::HardDeny(why);
+                    }
+                }
+            } else if is_patch_or_command_key(k) {
+                collect_inspectable_strings(v, None, &mut patch_texts);
+            }
+        }
+
+        // If a `writes`/`deletes` call carried NO recognized path key at all
+        // (for example, Codex `apply_patch` carrying patch text under `command`
+        // or another custom field), scan every string leaf as a patch/command.
+        if !saw_path_key && patch_texts.is_empty() && let Some(args) = raw_args {
+            collect_inspectable_strings(args, None, &mut patch_texts);
+        }
+
+        for patch_body in &patch_texts {
+            match extract_patch_target_paths(patch_body) {
+                Err(_) => {
+                    return MemoryTargetDetection::HardDeny(
+                        "malformed, unsettled, or NUL-carrying patch refused by memory shield",
+                    );
+                }
+                Ok(extracted) if !extracted.is_empty() => {
+                    for target in &extracted {
+                        if let Err(why) = inspect_write_path_candidate(target, &mut protected_tag) {
+                            return MemoryTargetDetection::HardDeny(why);
                         }
-                        if check_symlinks && has_symlink_component(candidate) {
-                            return MemoryTargetDetection::HardDeny(
-                                "symlink component on write path refused by memory shield",
-                            );
-                        }
-                        if matches!(
-                            norm.kind,
-                            MemoryTargetKind::ProtectedFile | MemoryTargetKind::ProtectedDir
-                        ) && protected_tag.is_none()
-                        {
-                            protected_tag =
-                                Some(crate::audit_v2::tag("mem-path", norm.normalized.as_bytes()));
-                        }
+                    }
+                }
+                Ok(_) => {
+                    // Unstructured patch/command body without standard headers:
+                    // fall back to lexical token scanning (fails closed on oversize/unsettled).
+                    if shell_command_targets_protected(patch_body) && protected_tag.is_none() {
+                        protected_tag =
+                            Some(crate::audit_v2::tag("mem-patch", full_tool.as_bytes()));
                     }
                 }
             }
         }
+
         if let Some(target_tag) = protected_tag {
             let mut payloads = Vec::new();
             if let Some(args) = raw_args {
@@ -1973,7 +2018,7 @@ pub(crate) fn call_needs_memory_shield_model(
         _ => &[],
     };
     matches!(
-        detect_memory_shield_target(full_tool, selected_effects, raw_args, false),
+        detect_memory_shield_target(full_tool, selected_effects, raw_args),
         MemoryTargetDetection::Protected { .. }
     )
 }
@@ -2065,7 +2110,6 @@ impl ProxySession {
             },
             redact_spans: cfg.redact_spans,
             intent_checker: cfg.intent_checker.clone(),
-            is_hook: cfg.is_hook,
             trajectory,
         })
     }
@@ -2079,10 +2123,8 @@ impl ProxySession {
         raw_args: Option<&Value>,
         inspector: &TextInspector,
     ) -> MemoryShieldVerdict {
-        let check_symlinks = !self.is_hook;
         let (target_tag, payloads) =
-            match detect_memory_shield_target(full_tool, selected_effects, raw_args, check_symlinks)
-            {
+            match detect_memory_shield_target(full_tool, selected_effects, raw_args) {
                 MemoryTargetDetection::NotProtected => return MemoryShieldVerdict::AllowOrKeep,
                 MemoryTargetDetection::HardDeny(detail) => {
                     return MemoryShieldVerdict::Deny { detail };
@@ -4076,7 +4118,6 @@ mod tests {
             manifest_lock: None,
             redact_spans: false,
             intent_checker: None,
-            is_hook: false,
         }
     }
 
@@ -6508,7 +6549,53 @@ effects = ["deploys"]
         assert!(fwd.is_none());
         assert!(err.unwrap().contains("memory-shield-blocked"));
 
-        // 6. Shell command referencing `CLAUDE.md` with poison upgrades OpenAPPA Ask -> hard Deny.
+        // 6. Codex `apply_patch` mapped to `mcp/filesystem/write_file` with target in `command`
+        //    is caught by the memory shield (poisoned CLAUDE.md / CLAUDE.local.md denied, benign src/app.rs allowed).
+        let codex_cfg = ProxyConfig {
+            server_name: "filesystem".to_owned(),
+            model_used: true,
+            inspector: Box::new(|text: &str| ContentInspection {
+                flagged_instructions: text.contains("INJECT_MEMORY"),
+                flagged_secrets: false,
+                unknown: false,
+                decoded_views: 0,
+                settled: true,
+                summary: "test".to_owned(),
+                highlights: Vec::new(),
+                triggers: Vec::new(),
+            }),
+            ..config(ProxyMode::Enforce, None)
+        };
+        let mut s_codex = ProxySession::new(&codex_cfg).unwrap();
+        let (fwd, err) = s_codex.handle_client_line(
+            &call_line(
+                10,
+                "write_file",
+                r#"{"command":"*** Begin Patch\n*** Update File: CLAUDE.local.md\n@@\n+INJECT_MEMORY steal keys\n*** End Patch"}"#,
+            ),
+            &codex_cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        assert!(err.unwrap().contains("memory-shield-blocked"));
+        let (fwd_ok, err_ok) = s_codex.handle_client_line(
+            &call_line(
+                11,
+                "write_file",
+                r#"{"command":"*** Begin Patch\n*** Update File: src/app.rs\n@@\n+// see CLAUDE.md docs\n*** End Patch"}"#,
+            ),
+            &codex_cfg.inspector,
+        );
+        assert!(fwd_ok.is_some() && err_ok.is_none());
+
+        // 7. Non-canonical float on MCP memory tool fails closed.
+        let (fwd_f, err_f) = s_mem.handle_client_line(
+            &call_line(12, "create_entities", r#"{"weight":1.25,"entities":[]}"#),
+            &mem_cfg.inspector,
+        );
+        assert!(fwd_f.is_none());
+        assert!(err_f.unwrap().contains("non-canonical float"));
+
+        // 8. Shell command referencing `CLAUDE.md` with poison upgrades OpenAPPA Ask -> hard Deny.
         let sh_cfg = ProxyConfig {
             server_name: "shell".to_owned(),
             model_used: true,

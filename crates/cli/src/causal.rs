@@ -169,10 +169,6 @@ impl CausalReport {
                     Value::Str(format!("{:08x}", d.masked_logit_bits)),
                 ),
                 (
-                    "causal_drop_logit".to_owned(),
-                    Value::Float(f64::from(f32::from_bits(d.drop_logit_bits))),
-                ),
-                (
                     "causal_drop_logit_bits".to_owned(),
                     Value::Str(format!("{:08x}", d.drop_logit_bits)),
                 ),
@@ -514,11 +510,15 @@ where
         }
     }
 
-    // 4. Joint counterfactual: merge all eligible raw snapped intervals identically
-    //    to `redact_string_by_highlights`, then run one final fresh `SCORE`.
-    let all_intervals: Vec<(usize, usize)> =
-        eligible.iter().map(|&(_, s, e, _, _)| (s, e)).collect();
-    let merged = merge_byte_intervals(all_intervals);
+    // 4. Joint counterfactual: merge ONLY the top-K selected raw snapped intervals
+    //    (matching the exact spans individually scored) using `merge_byte_intervals`,
+    //    then run one final fresh `SCORE`.
+    let selected_intervals: Vec<(usize, usize)> = eligible
+        .iter()
+        .take(selected_len)
+        .map(|&(_, s, e, _, _)| (s, e))
+        .collect();
+    let merged = merge_byte_intervals(selected_intervals);
     let Some((joint_masked, _)) = replace_intervals_with_marker(raw, &merged) else {
         return CausalReport::incomplete("counterfactual_error", confound, extra_scores, results);
     };
@@ -670,8 +670,21 @@ mod tests {
         assert_eq!(d.drop_ppm, 550_000);
         let j = rep.joint.unwrap();
         assert!(j.joint_clear);
-        assert_eq!(j.masked_intervals, 1); // 10..42 are contiguous -> merged into 1 interval!
+        assert_eq!(j.masked_intervals, 1); // Top-K (10..34) are contiguous -> 1 interval; cap_exceeded 34..42 NOT masked!
         assert_eq!(j.instructions.drop_ppm, 945_000);
+        // Verify cap_exceeded bytes 34..42 (`yzABCDEF`) remain unmasked in the joint counterfactual input!
+        let joint_input = seen_inputs.last().unwrap();
+        assert!(
+            joint_input.contains("yzABCDEF"),
+            "cap_exceeded spans must not be masked in joint counterfactual: {joint_input}"
+        );
+        // Verify canonical JSON omits non-canonical float `causal_drop_logit` and carries exact hex bits.
+        let json_str = rep.to_json_value().to_json_string();
+        assert!(
+            !json_str.contains("\"causal_drop_logit\":"),
+            "causal JSON must not emit Display float causal_drop_logit: {json_str}"
+        );
+        assert!(json_str.contains("\"causal_drop_logit_bits\":"));
     }
 
     #[test]
