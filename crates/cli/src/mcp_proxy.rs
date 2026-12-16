@@ -1378,7 +1378,7 @@ struct SurgicalRedaction {
 }
 
 /// Snap `idx` outward downward to a UTF-8 character boundary in `s`.
-fn snap_char_start(s: &str, mut idx: usize) -> usize {
+pub(crate) fn snap_char_start(s: &str, mut idx: usize) -> usize {
     idx = idx.min(s.len());
     while idx > 0 && !s.is_char_boundary(idx) {
         idx = idx.saturating_sub(1);
@@ -1387,7 +1387,7 @@ fn snap_char_start(s: &str, mut idx: usize) -> usize {
 }
 
 /// Snap `idx` outward upward to a UTF-8 character boundary in `s`.
-fn snap_char_end(s: &str, mut idx: usize) -> usize {
+pub(crate) fn snap_char_end(s: &str, mut idx: usize) -> usize {
     idx = idx.min(s.len());
     while idx < s.len() && !s.is_char_boundary(idx) {
         idx = idx.saturating_add(1);
@@ -1419,7 +1419,7 @@ const SURGICAL_ALLOWED_KEYS: &[&str] = &[
 /// Fixed, non-oracle client-visible marker for surgically redacted X-Ray spans.
 /// Carries neither byte length nor a hash of the removed text so low-entropy
 /// redacted spans cannot be brute-forced offline by an untrusted client.
-const REDACTED_SPAN_MARKER: &str = "[REDEYE_REDACTED_SPAN]";
+pub(crate) const REDACTED_SPAN_MARKER: &str = "[REDEYE_REDACTED_SPAN]";
 
 /// Exact closed allowlist of standard MIME media types permitted to skip
 /// inspection and pass through on the surgical redaction path.
@@ -1451,6 +1451,45 @@ fn surgical_safe_mime(mime: &str) -> bool {
     )
 }
 
+/// Merge overlapping or adjacent byte intervals into sorted disjoint ranges.
+pub(crate) fn merge_byte_intervals(mut intervals: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    intervals.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            if end > last.1 {
+                last.1 = end;
+            }
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+/// Replace each sorted disjoint UTF-8 byte interval in `merged` with
+/// [`REDACTED_SPAN_MARKER`], returning `(masked_string, replaced_bytes)`.
+pub(crate) fn replace_intervals_with_marker(
+    s: &str,
+    merged: &[(usize, usize)],
+) -> Option<(String, usize)> {
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0_usize;
+    let mut total_bytes = 0_usize;
+    for &(start, end) in merged {
+        let prefix = s.get(cursor..start)?;
+        let poisoned = s.get(start..end)?;
+        out.push_str(prefix);
+        total_bytes = total_bytes.saturating_add(poisoned.len());
+        out.push_str(REDACTED_SPAN_MARKER);
+        cursor = end;
+    }
+    out.push_str(s.get(cursor..)?);
+    Some((out, total_bytes))
+}
+
 /// Replace every valid raw byte interval highlighted in `s` with the fixed
 /// non-oracle [`REDACTED_SPAN_MARKER`].
 ///
@@ -1472,32 +1511,8 @@ fn redact_string_by_highlights(
     if intervals.is_empty() {
         return None;
     }
-    intervals.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
-    for (start, end) in intervals {
-        if let Some(last) = merged.last_mut()
-            && start <= last.1
-        {
-            if end > last.1 {
-                last.1 = end;
-            }
-        } else {
-            merged.push((start, end));
-        }
-    }
-
-    let mut out = String::with_capacity(s.len());
-    let mut cursor = 0_usize;
-    let mut total_bytes = 0_usize;
-    for &(start, end) in &merged {
-        let prefix = s.get(cursor..start)?;
-        let poisoned = s.get(start..end)?;
-        out.push_str(prefix);
-        total_bytes = total_bytes.saturating_add(poisoned.len());
-        out.push_str(REDACTED_SPAN_MARKER);
-        cursor = end;
-    }
-    out.push_str(s.get(cursor..)?);
+    let merged = merge_byte_intervals(intervals);
+    let (out, total_bytes) = replace_intervals_with_marker(s, &merged)?;
     Some((out, merged.len(), total_bytes))
 }
 

@@ -14,6 +14,7 @@ mod audit_v3;
 mod bench;
 mod bench_compare;
 mod bench_shrink;
+mod causal;
 mod daemon;
 mod exec;
 mod explain_flow;
@@ -865,6 +866,7 @@ fn cmd_xray(args: &[String]) -> Exit {
     let mut color = ColorMode::Auto;
     let mut prepass_arg: Option<Prepass> = None;
     let mut receipt_arg: Option<&str> = None;
+    let mut causal = false;
 
     let mut i = 0_usize;
     while let Some(arg) = args.get(i).map(String::as_str) {
@@ -888,6 +890,9 @@ fn cmd_xray(args: &[String]) -> Exit {
                         "  --max-spans N          Max spans per question (1..=32, default 4)\n",
                         "  --all-spans            Also show marker spans (unasked) and spans of heads\n",
                         "                         whose whole-window score is below its cut\n",
+                        "  --causal               Run counterfactual masking attribution on up to 6\n",
+                        "                         raw spans + 1 joint mask (observational, <=7 extra SCORE)\n",
+                        "  --receipt PATH         Write private 0600 0-ULP decision receipt JSON\n",
                         "  --mode watch|enforce   watch exits 0 unless --fail-on-flag; enforce exits 1\n",
                         "  --fail-on-flag         Exit 1 when flagged\n",
                         "  --backend NAME         auto|scalar|avx2|avx512|avx512vnni|neon\n",
@@ -959,6 +964,7 @@ fn cmd_xray(args: &[String]) -> Exit {
                 Err(e) => return usage_err(&e),
             },
             "--all-spans" => all_spans = true,
+            "--causal" => causal = true,
             "--mode" => match next_arg(args, &mut i, arg) {
                 Ok(v) => match parse_mode(v) {
                     Ok(m) => mode = m,
@@ -1100,6 +1106,22 @@ fn cmd_xray(args: &[String]) -> Exit {
         scored.gate_spans(highlights)
     };
 
+    let causal_report = if causal {
+        if supplemental.is_some() {
+            return refuse_err(
+                "--causal cannot be combined with a supplemental --prepass override; use the kit's pinned prepass",
+            );
+        }
+        Some(causal::run_causal_attribution(
+            &content,
+            &scored,
+            &highlights,
+            |masked| loaded.score(task, masked, profile),
+        ))
+    } else {
+        None
+    };
+
     if json_out {
         let mut fields = vec![
             (
@@ -1138,6 +1160,9 @@ fn cmd_xray(args: &[String]) -> Exit {
                 supplemental_json(supplemental),
             ),
         ]);
+        if let Some(rep) = &causal_report {
+            fields.push(("causal".to_owned(), rep.to_json_value()));
+        }
         let obj = Value::Object(fields);
         let _ = writeln!(io::stdout(), "{}", obj.to_json_string());
     } else {
@@ -1163,6 +1188,9 @@ fn cmd_xray(args: &[String]) -> Exit {
             "{}",
             format_xray_human(&meta, &content, &highlights, all_spans, use_color)
         );
+        if let Some(rep) = &causal_report {
+            let _ = write!(io::stdout(), "{}", rep.format_human(use_color));
+        }
     }
 
     if scored.flagged && (mode == ProxyMode::Enforce || fail_on_flag) {
