@@ -99,7 +99,7 @@ pub(crate) fn read_expected_tip_file(path: &Path) -> Result<(u64, String), Strin
     let mut opts = OpenOptions::new();
     opts.read(true);
     crate::mcp_proxy::no_follow(&mut opts);
-    let mut file = opts
+    let file = opts
         .open(path)
         .map_err(|e| format!("cannot open expected-tip file `{}`: {e}", path.display()))?;
     let meta = file
@@ -118,8 +118,15 @@ pub(crate) fn read_expected_tip_file(path: &Path) -> Result<(u64, String), Strin
         ));
     }
     let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(256));
-    file.read_to_end(&mut buf)
+    file.take(257)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("cannot read expected-tip file `{}`: {e}", path.display()))?;
+    if buf.len() > 256 {
+        return Err(format!(
+            "expected-tip file `{}` exceeds 256-byte limit",
+            path.display()
+        ));
+    }
     let text = core::str::from_utf8(&buf)
         .map_err(|_| format!("expected-tip file `{}` is not valid UTF-8", path.display()))?;
     parse_expected_tip(text)

@@ -108,9 +108,15 @@ Each counterexample is shrunk by `bench_shrink`'s delta debugger to a 1-minimal 
 
 ```sh
 redeye audit verify ~/.local/share/redeye/audit/claude-code.jsonl --json
+# Out-of-band tip pinning against whole-log replacement or clean tail truncation:
+redeye audit verify ~/.local/share/redeye/audit/claude-code.jsonl \
+  --expected-tip "42:<64-hex-final-entry-hash>" --json
+# Or read the pinned SEQ:HASH line from a private regular file (refuses symlinks):
+redeye audit verify ~/.local/share/redeye/audit/claude-code.jsonl \
+  --expected-tip-file /var/lib/monitor/redeye.tip --json
 ```
 
-`redeye audit verify` walks the chain from genesis, refuses wiped/truncated/modified/reordered logs, ignores an incomplete trailing line only after at least one complete newline-terminated record, and exits `0` on an intact chain or `2` on any tamper or format error. **Boundary note:** `audit verify` proves prefix integrity of the entries present in the file from genesis to the reported `final_chain_seq` and `final_entry_hash`; detecting whole-log replacement or clean tail truncation requires pinning the expected tip out of band (for example in an external monitoring system), and BLAKE3 chaining does not claim public-key non-repudiation.
+`redeye audit verify` walks the chain from genesis, refuses wiped/truncated/modified/reordered logs, ignores an incomplete trailing line only after at least one complete newline-terminated record, and exits `0` on an intact chain or `2` on any tamper or format error. Pass `--expected-tip SEQ:HASH` or `--expected-tip-file PATH` (mutually exclusive; regular files only, `<= 256` bytes, symlinks refused) to fail closed (`exit 2`) if the log's final `chain_seq` or `entry_hash` differs from an out-of-band pinned checkpoint — catching whole-log replacement and clean tail truncation. **Boundary note:** BLAKE3 chaining proves prefix integrity (and tip continuity when pinned out of band), not public-key non-repudiation.
 
 ## Active Intent-Bound Outgoing `tools/call` Gate (`--verify-intent`)
 

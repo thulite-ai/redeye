@@ -1351,7 +1351,26 @@ pub(crate) fn read_cascade_config(dir: &Path) -> Result<Option<CascadeConfig>, S
         }
         Ok(_) => {}
     }
-    let bytes = read_regular_file(&path).map_err(|e| format!("cannot read cascade.json: {e}"))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    crate::mcp_proxy::no_follow(&mut opts);
+    let file = opts
+        .open(&path)
+        .map_err(|e| format!("cannot open cascade.json: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat cascade.json: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(
+            "cascade.json must be a regular file (symlinks and special files refused)".to_owned(),
+        );
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, 65_537), &mut bytes)
+        .map_err(|e| format!("cannot read cascade.json: {e}"))?;
+    if bytes.len() > 65_536 {
+        return Err("cascade.json exceeds 64 KiB limit".to_owned());
+    }
     verify_pinned_file_in_sha256sums(dir, "cascade.json", &bytes)?;
     let raw =
         core::str::from_utf8(&bytes).map_err(|_| "cascade.json is not valid UTF-8".to_owned())?;

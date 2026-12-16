@@ -3166,4 +3166,189 @@ fn decide_cli_usage_help_and_missing_options_refusal() {
         .output()
         .unwrap();
     assert_eq!(bad_abs.status.code(), Some(64));
+
+    // --deep-socket without --deep-kit -> usage exit 64
+    let bad_deep_sock = redeye_cmd()
+        .args([
+            "decide",
+            "--question",
+            "q",
+            "--type",
+            "yes_no",
+            "--deep-socket",
+            "/nonexistent/deep/v1.sock",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_deep_sock.status.code(), Some(64));
+    assert!(
+        help_out.contains("--deep-socket"),
+        "decide --help must document --deep-socket: {help_out}"
+    );
+}
+
+#[test]
+fn scan_deep_socket_usage_validation_and_help() {
+    let help = redeye_cmd().args(["scan", "--help"]).output().unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(help_out.contains("--deep-socket"), "{help_out}");
+
+    // --deep-socket without --cascade -> usage exit 64
+    let bad = redeye_cmd()
+        .args(["scan", "--no-model", "--deep-socket", "/tmp/deep.sock"])
+        .stdin(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(64));
+}
+
+#[test]
+fn audit_verify_expected_tip_and_tip_file_fail_closed() {
+    let dir = temp_dir("audit-expected-tip");
+    fs::create_dir_all(&dir).unwrap();
+    let audit = dir.join("audit.jsonl");
+
+    // Emit two real V3 hash-chained audit records via hook --no-model --audit-schema v3.
+    let audit_str = audit.to_str().unwrap();
+    let _ = pre(
+        &dir,
+        &["--no-model", "--audit-schema", "v3", "--audit", audit_str],
+        "tip-sess",
+        "Read",
+        r#"{"file_path":"README.md"}"#,
+    );
+    let _ = pre(
+        &dir,
+        &["--no-model", "--audit-schema", "v3", "--audit", audit_str],
+        "tip-sess",
+        "Read",
+        r#"{"file_path":"Cargo.toml"}"#,
+    );
+
+    // 1. Verify normally and extract seq + head_hash from --json output.
+    let v0 = redeye_cmd()
+        .args(["audit", "verify", audit_str, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        v0.status.code(),
+        Some(0),
+        "baseline verify failed: {}",
+        String::from_utf8_lossy(&v0.stderr)
+    );
+    let v0_out = String::from_utf8(v0.stdout).unwrap();
+    let seq_key = "\"final_chain_seq\":";
+    let seq_pos = v0_out.find(seq_key).expect("final_chain_seq in json") + seq_key.len();
+    let last_seq: u64 = v0_out[seq_pos..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .expect("parse final_chain_seq");
+    assert!(last_seq >= 2, "expected >= 2 audit records: {v0_out}");
+    let hash_key = "\"final_entry_hash\":\"";
+    let hash_pos = v0_out.find(hash_key).expect("final_entry_hash in json") + hash_key.len();
+    let head_hash: String = v0_out[hash_pos..]
+        .chars()
+        .take_while(|c| *c != '"')
+        .collect();
+    assert_eq!(
+        head_hash.len(),
+        64,
+        "expected 64-hex final_entry_hash: {v0_out}"
+    );
+    let tip_spec = format!("{last_seq}:{head_hash}");
+
+    // 2. Exact --expected-tip passes (exit 0).
+    let ok_tip = redeye_cmd()
+        .args([
+            "audit",
+            "verify",
+            audit_str,
+            "--expected-tip",
+            &tip_spec,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_tip.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ok_tip.stderr)
+    );
+    let ok_json = String::from_utf8(ok_tip.stdout).unwrap();
+    assert!(
+        ok_json.contains("\"expected_tip_matched\":true"),
+        "{ok_json}"
+    );
+
+    // 3. Exact --expected-tip-file passes (exit 0).
+    let tip_file = dir.join("pinned.tip");
+    fs::write(&tip_file, format!("{tip_spec}\n")).unwrap();
+    let ok_file = redeye_cmd()
+        .args([
+            "audit",
+            "verify",
+            audit_str,
+            "--expected-tip-file",
+            tip_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ok_file.status.code(), Some(0));
+
+    // 4. Both --expected-tip and --expected-tip-file -> usage error (exit 64).
+    let both = redeye_cmd()
+        .args([
+            "audit",
+            "verify",
+            audit_str,
+            "--expected-tip",
+            &tip_spec,
+            "--expected-tip-file",
+            tip_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(both.status.code(), Some(64));
+
+    // 5. Mismatched tip (wrong seq or wrong hash) fails closed with exit 2.
+    let wrong_seq = format!("{}:{head_hash}", last_seq + 1);
+    let bad_tip = redeye_cmd()
+        .args(["audit", "verify", audit_str, "--expected-tip", &wrong_seq])
+        .output()
+        .unwrap();
+    assert_eq!(bad_tip.status.code(), Some(2));
+
+    // 6. Symlink --expected-tip-file fails closed with exit 2 on Unix.
+    #[cfg(unix)]
+    {
+        let tip_link = dir.join("link.tip");
+        std::os::unix::fs::symlink(&tip_file, &tip_link).unwrap();
+        let link_res = redeye_cmd()
+            .args([
+                "audit",
+                "verify",
+                audit_str,
+                "--expected-tip-file",
+                tip_link.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(link_res.status.code(), Some(2));
+    }
+
+    // 7. Truncating the log to 1 record is caught by --expected-tip (rollback defense!).
+    let all_lines = fs::read_to_string(&audit).unwrap();
+    let first_line = all_lines.lines().next().unwrap();
+    fs::write(&audit, format!("{first_line}\n")).unwrap();
+    let rollback = redeye_cmd()
+        .args(["audit", "verify", audit_str, "--expected-tip", &tip_spec])
+        .output()
+        .unwrap();
+    assert_eq!(rollback.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&dir);
 }
