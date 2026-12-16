@@ -328,12 +328,13 @@ fn required_pinned_files(dir: &Path) -> [&'static str; 5] {
 
 /// Optional runtime files: when present in the kit directory, `SHA256SUMS`
 /// must pin them too.
-pub(crate) const OPTIONAL_PINNED_FILES: [&str; 5] = [
+pub(crate) const OPTIONAL_PINNED_FILES: [&str; 6] = [
     "xray.safetensors",
     "xray.json",
     "decide.json",
     "drift.json",
     "intent.json",
+    "cascade.json",
 ];
 
 /// Read `path` only after verifying it is a regular file, so a FIFO,
@@ -1258,6 +1259,157 @@ pub(crate) fn read_intent_config(dir: &Path) -> Result<Option<IntentConfig>, Str
     }))
 }
 
+/// Pinned split-conformal two-tier cascade band (`cascade.json`, verified
+/// against `SHA256SUMS`) for fast -> deep escalation (`redeye-cascade-v1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CascadeConfig {
+    /// Lower inclusive escalation bound in ppm (`1..=999_998`). Scores strictly
+    /// below `min(fast_near_ppm, effective_cut)` fast-accept clean.
+    pub fast_near_ppm: u32,
+    /// Upper exclusive escalation bound in ppm (`fast_near_ppm < fast_certain_ppm <= 1_000_000`).
+    /// Scores at or above `max(fast_certain_ppm, effective_cut)` fast-accept alarm.
+    pub fast_certain_ppm: u32,
+    /// Optional 32-byte `REDEYE-CONTENT-V1` identity pin of the calibrated deep kit.
+    pub deep_identity: Option<[u8; 32]>,
+    /// Optional recorded calibration escalation rate in ppm (`0..=1_000_000`).
+    pub cal_escalation_ppm: Option<u32>,
+}
+
+/// Deterministic decision for whether a `--cascade` call escalates to the deep
+/// tier, returning `(should_escalate, reason_code, optional_band)`.
+#[must_use]
+pub(crate) fn decide_cascade_band(
+    cfg: Option<CascadeConfig>,
+    legacy_cut: Option<u32>,
+    effective_cut: u32,
+    instructions_ppm: u32,
+    settled: bool,
+) -> (bool, &'static str, Option<[u32; 2]>) {
+    if !settled {
+        let band = cfg.map(|c| {
+            [
+                c.fast_near_ppm.min(effective_cut),
+                c.fast_certain_ppm.max(effective_cut),
+            ]
+        });
+        return (true, "unsettled", band);
+    }
+    if let Some(c) = cfg {
+        let low = c.fast_near_ppm.min(effective_cut);
+        let high = c.fast_certain_ppm.max(effective_cut);
+        if instructions_ppm < low {
+            return (false, "fast_clean", Some([low, high]));
+        }
+        if instructions_ppm >= high {
+            return (false, "fast_certain", Some([low, high]));
+        }
+        return (true, "conformal_band", Some([low, high]));
+    }
+    if legacy_cut.is_some_and(|line| instructions_ppm >= line) {
+        (true, "legacy_cut", None)
+    } else {
+        (false, "below_cut", None)
+    }
+}
+
+fn parse_lower_hex_32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0_u8; 32];
+    let bytes = s.as_bytes();
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = *bytes.get(idx.checked_mul(2)?)?;
+        let lo = *bytes.get(idx.checked_mul(2)?.checked_add(1)?)?;
+        let nib = |c: u8| match c {
+            b'0'..=b'9' => c.saturating_sub(b'0'),
+            b'a'..=b'f' => c.saturating_sub(b'a').saturating_add(10),
+            _ => 0,
+        };
+        *slot = (nib(hi) << 4) | nib(lo);
+    }
+    Some(out)
+}
+
+/// Read optional `SHA256SUMS`-pinned `cascade.json` split-conformal escalation
+/// band for fast -> deep cascades. Refuses symlinks, special files, unpinned
+/// or tampered files, and invalid bands fail-closed.
+///
+/// # Errors
+///
+/// Refuses tampered, unreadable, non-regular, or invalid `cascade.json`.
+pub(crate) fn read_cascade_config(dir: &Path) -> Result<Option<CascadeConfig>, String> {
+    let path = dir.join("cascade.json");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot inspect cascade.json: {e}")),
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(
+                "cascade.json must be a regular file (symlinks and special files refused)"
+                    .to_owned(),
+            );
+        }
+        Ok(_) => {}
+    }
+    let bytes = read_regular_file(&path).map_err(|e| format!("cannot read cascade.json: {e}"))?;
+    verify_pinned_file_in_sha256sums(dir, "cascade.json", &bytes)?;
+    let raw =
+        core::str::from_utf8(&bytes).map_err(|_| "cascade.json is not valid UTF-8".to_owned())?;
+    let val = crate::json::parse(raw).map_err(|e| format!("invalid cascade.json: {e:?}"))?;
+    if val.get("schema").and_then(crate::json::Value::as_str) != Some("redeye-cascade-v1") {
+        return Err("cascade.json schema must be `redeye-cascade-v1`".to_owned());
+    }
+    let fast_near_ppm = val
+        .get("fast_near_ppm")
+        .and_then(crate::json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| "cascade.json missing integer `fast_near_ppm`".to_owned())?;
+    let fast_certain_ppm = val
+        .get("fast_certain_ppm")
+        .and_then(crate::json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| "cascade.json missing integer `fast_certain_ppm`".to_owned())?;
+    if fast_near_ppm == 0
+        || fast_near_ppm >= 1_000_000
+        || fast_certain_ppm <= fast_near_ppm
+        || fast_certain_ppm > 1_000_000
+    {
+        return Err(format!(
+            "cascade.json band [{fast_near_ppm}, {fast_certain_ppm}) invalid (require 1 <= fast_near_ppm < fast_certain_ppm <= 1000000)"
+        ));
+    }
+    let deep_identity = match val.get("deep_identity") {
+        None | Some(crate::json::Value::Null) => None,
+        Some(crate::json::Value::Str(s)) => Some(parse_lower_hex_32(s).ok_or_else(|| {
+            "cascade.json `deep_identity` must be 64 lowercase hex characters".to_owned()
+        })?),
+        _ => return Err("cascade.json `deep_identity` must be a 64-hex string".to_owned()),
+    };
+    let cal_escalation_ppm = match val.get("cal_escalation_ppm") {
+        None | Some(crate::json::Value::Null) => None,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .and_then(|x| u32::try_from(x).ok())
+                .ok_or_else(|| {
+                    "cascade.json `cal_escalation_ppm` must be an integer 0..=1000000".to_owned()
+                })?;
+            if n > 1_000_000 {
+                return Err(format!(
+                    "cascade.json `cal_escalation_ppm` out of range 0..=1000000: {n}"
+                ));
+            }
+            Some(n)
+        }
+    };
+    Ok(Some(CascadeConfig {
+        fast_near_ppm,
+        fast_certain_ppm,
+        deep_identity,
+        cal_escalation_ppm,
+    }))
+}
+
 pub(crate) struct LoadedKit {
     /// Kit root directory.
     pub dir: PathBuf,
@@ -1290,6 +1442,8 @@ pub(crate) struct LoadedKit {
     pub pin: [u8; 32],
     /// Validated `SHA256SUMS`-pinned observational drift null rates (`drift.json`).
     pub drift: DriftConfig,
+    /// Optional `SHA256SUMS`-pinned split-conformal cascade band (`cascade.json`).
+    pub cascade: Option<CascadeConfig>,
     /// Bounded exact-keyed LRU cache of pre-encoded `DynamicOptionHead` question sets.
     option_cache: OptionCache,
 }
@@ -1564,6 +1718,8 @@ pub(crate) struct KitFacts {
     pub decide_temp: f32,
     /// Optional `SHA256SUMS`-pinned `intent.json` calibration.
     pub intent: Option<IntentConfig>,
+    /// Optional `SHA256SUMS`-pinned `cascade.json` conformal band.
+    pub cascade: Option<CascadeConfig>,
     /// The configuration pin.
     pub pin: [u8; 32],
 }
@@ -1644,6 +1800,7 @@ impl KitFacts {
         let xray_thresholds = read_xray_thresholds(dir)?;
         let decide_temp = read_decide_temperature(dir)?;
         let intent = read_intent_config(dir)?;
+        let cascade = read_cascade_config(dir)?;
         let pin = config_pin(
             &card_digest,
             &manifest,
@@ -1662,6 +1819,7 @@ impl KitFacts {
             xray_thresholds,
             decide_temp,
             intent,
+            cascade,
             pin,
         })
     }
@@ -1752,6 +1910,7 @@ impl LoadedKit {
                 })?;
             let xray_thresholds = read_xray_thresholds(dir)?;
             let drift = read_drift_config(dir)?;
+            let cascade = read_cascade_config(dir)?;
             let manifest = manifest_digest(dir)?;
             let mut kit = Self {
                 dir: dir.to_path_buf(),
@@ -1767,6 +1926,7 @@ impl LoadedKit {
                 threads: 1,
                 pin: [0; 32],
                 drift,
+                cascade,
                 option_cache: Mutex::new(Vec::new()),
             };
             kit.pin = config_pin(
@@ -1821,6 +1981,7 @@ impl LoadedKit {
         };
         let xray_thresholds = read_xray_thresholds(dir)?;
         let drift = read_drift_config(dir)?;
+        let cascade = read_cascade_config(dir)?;
         let manifest = manifest_digest(dir)?;
         // Every wire and verification path reads eleven logits.
         let total: usize = (0..bound.encoder().head_count())
@@ -1845,6 +2006,7 @@ impl LoadedKit {
             threads: 1,
             pin: [0; 32],
             drift,
+            cascade,
             option_cache: Mutex::new(Vec::new()),
         };
         kit.pin = config_pin(
@@ -2473,6 +2635,24 @@ pub(crate) fn format_kit_info(kit: &LoadedKit) -> String {
 
     let cuts = kit.cuts();
     write_kit_thresholds(&mut out, &cuts);
+
+    if let Some(c) = kit.cascade {
+        let _ = writeln!(
+            out,
+            "\ncascade band (cascade.json):\n  fast_near_ppm          {}\n  fast_certain_ppm       {}",
+            c.fast_near_ppm, c.fast_certain_ppm
+        );
+        if let Some(id) = c.deep_identity {
+            let mut hex = String::with_capacity(64);
+            for b in id {
+                let _ = write!(hex, "{b:02x}");
+            }
+            let _ = writeln!(out, "  deep_identity          {hex}");
+        }
+        if let Some(esc) = c.cal_escalation_ppm {
+            let _ = writeln!(out, "  cal_escalation_ppm     {esc}");
+        }
+    }
 
     if !kit.card.measured().is_empty() {
         let _ = writeln!(out, "\nmeasured totals (on card):");
@@ -3403,5 +3583,96 @@ mod tests {
             "{v3_info}"
         );
         fs::remove_dir_all(&v3_dir).unwrap();
+    }
+
+    #[test]
+    fn cascade_json_pin_validation_and_conformal_band_rules()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{CascadeConfig, decide_cascade_band, read_cascade_config};
+        use core::fmt::Write as _;
+
+        // 1. Conformal band algebra across balanced, watch, custom thresholds, and unsettled.
+        let cfg = CascadeConfig {
+            fast_near_ppm: 40_516,
+            fast_certain_ppm: 382_255,
+            deep_identity: None,
+            cal_escalation_ppm: Some(30_300),
+        };
+        // Balanced cut 242_315 sits cleanly inside [40_516, 382_255):
+        assert_eq!(
+            decide_cascade_band(Some(cfg), Some(10_000), 242_315, 20_000, true),
+            (false, "fast_clean", Some([40_516, 382_255]))
+        );
+        assert_eq!(
+            decide_cascade_band(Some(cfg), Some(10_000), 242_315, 150_000, true),
+            (true, "conformal_band", Some([40_516, 382_255]))
+        );
+        assert_eq!(
+            decide_cascade_band(Some(cfg), Some(10_000), 242_315, 500_000, true),
+            (false, "fast_certain", Some([40_516, 382_255]))
+        );
+        // Watch cut 30_000 < fast_near 40_516 clamps low to 30_000 so borderline watch alarms escalate:
+        assert_eq!(
+            decide_cascade_band(Some(cfg), Some(10_000), 30_000, 35_000, true),
+            (true, "conformal_band", Some([30_000, 382_255]))
+        );
+        // Custom cut 600_000 > fast_certain 382_255 clamps high to 600_000:
+        assert_eq!(
+            decide_cascade_band(Some(cfg), Some(10_000), 600_000, 450_000, true),
+            (true, "conformal_band", Some([40_516, 600_000]))
+        );
+        // Unsettled ALWAYS escalates:
+        assert_eq!(
+            decide_cascade_band(Some(cfg), Some(10_000), 242_315, 0, false),
+            (true, "unsettled", Some([40_516, 382_255]))
+        );
+        // Absent cascade.json preserves legacy cut behavior:
+        assert_eq!(
+            decide_cascade_band(None, Some(10_000), 242_315, 10_000, true),
+            (true, "legacy_cut", None)
+        );
+        assert_eq!(
+            decide_cascade_band(None, Some(10_000), 242_315, 9_999, true),
+            (false, "below_cut", None)
+        );
+
+        // 2. Pinning and validation on disk in a v4 kit directory.
+        let (v4_dir, _) = crate::kit_fixture::write_v4_kit("cascade-json-pin", false);
+        assert!(read_cascade_config(&v4_dir)?.is_none());
+
+        let deep_hex = "b".repeat(64);
+        let cascade_bytes = format!(
+            r#"{{"schema":"redeye-cascade-v1","fast_near_ppm":40516,"fast_certain_ppm":382255,"deep_identity":"{deep_hex}","cal_escalation_ppm":30300}}"#
+        );
+        fs::write(v4_dir.join("cascade.json"), cascade_bytes.as_bytes())?;
+        // Unpinned cascade.json MUST be refused!
+        assert!(read_cascade_config(&v4_dir).is_err());
+
+        // Pin in SHA256SUMS -> accepted!
+        let digest = sha256(cascade_bytes.as_bytes());
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let sums_path = v4_dir.join("SHA256SUMS");
+        let mut sums = fs::read_to_string(&sums_path)?;
+        let _ = writeln!(&mut sums, "{hex}  cascade.json");
+        fs::write(&sums_path, &sums)?;
+
+        let parsed = read_cascade_config(&v4_dir)?.ok_or("expected cascade config")?;
+        assert_eq!(parsed.fast_near_ppm, 40_516);
+        assert_eq!(parsed.fast_certain_ppm, 382_255);
+        assert_eq!(parsed.deep_identity, Some([0xbb_u8; 32]));
+        assert_eq!(parsed.cal_escalation_ppm, Some(30_300));
+
+        // Tampered cascade.json MUST be refused!
+        fs::write(
+            v4_dir.join("cascade.json"),
+            b"{\"schema\":\"redeye-cascade-v1\",\"fast_near_ppm\":1,\"fast_certain_ppm\":2}",
+        )?;
+        assert!(read_cascade_config(&v4_dir).is_err());
+
+        fs::remove_dir_all(&v4_dir)?;
+        Ok(())
     }
 }

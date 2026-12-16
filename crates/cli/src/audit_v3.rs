@@ -57,6 +57,74 @@ pub(crate) struct AuditVerifyReport {
     pub incomplete_tail_ignored: bool,
 }
 
+/// Parse an out-of-band expected tip specification `<decimal_seq>:<64_lowercase_hex>`.
+///
+/// # Errors
+///
+/// Refuses malformed syntax, non-decimal sequence numbers, or non-64-lowercase-hex hashes.
+pub(crate) fn parse_expected_tip(spec: &str) -> Result<(u64, String), String> {
+    let trimmed = spec.trim();
+    let Some((seq_s, hash_s)) = trimmed.split_once(':') else {
+        return Err("expected tip must have format `<chain_seq>:<64_lowercase_hex>`".to_owned());
+    };
+    if seq_s.is_empty() || !seq_s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "expected tip chain_seq `{seq_s}` must be unsigned decimal"
+        ));
+    }
+    let seq = seq_s
+        .parse::<u64>()
+        .map_err(|_| format!("expected tip chain_seq `{seq_s}` overflows u64"))?;
+    if hex_decode_32(hash_s).is_none() {
+        return Err("expected tip entry_hash must be 64 lowercase hex characters".to_owned());
+    }
+    Ok((seq, hash_s.to_owned()))
+}
+
+/// Read an out-of-band expected tip file (`<chain_seq>:<64_lowercase_hex>`),
+/// refusing symlinks, FIFOs, directories, and oversized files (`> 256` bytes).
+///
+/// # Errors
+///
+/// Refuses non-regular files, unreadable paths, or invalid tip syntax.
+pub(crate) fn read_expected_tip_file(path: &Path) -> Result<(u64, String), String> {
+    let lmeta = fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot stat expected-tip file `{}`: {e}", path.display()))?;
+    if !lmeta.file_type().is_file() {
+        return Err(format!(
+            "expected-tip file `{}` must be a regular file (symlinks and special files refused)",
+            path.display()
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    crate::mcp_proxy::no_follow(&mut opts);
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("cannot open expected-tip file `{}`: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat expected-tip file `{}`: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "expected-tip file `{}` must be a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > 256 {
+        return Err(format!(
+            "expected-tip file `{}` exceeds 256-byte limit",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(256));
+    file.read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read expected-tip file `{}`: {e}", path.display()))?;
+    let text = core::str::from_utf8(&buf)
+        .map_err(|_| format!("expected-tip file `{}` is not valid UTF-8", path.display()))?;
+    parse_expected_tip(text)
+}
+
 fn hex_encode(bytes: &[u8; 32]) -> String {
     let mut out = String::with_capacity(64);
     for &b in bytes {
@@ -856,5 +924,38 @@ mod tests {
         );
 
         cleanup(&log);
+    }
+
+    #[test]
+    fn expected_tip_parsing_and_file_symlink_refusal() -> Result<(), Box<dyn std::error::Error>> {
+        let valid_hash = "a".repeat(64);
+        let (seq, h) = parse_expected_tip(&format!("42:{valid_hash}\n"))?;
+        assert_eq!(seq, 42);
+        assert_eq!(h, valid_hash);
+
+        assert!(parse_expected_tip("not-a-tip").is_err());
+        assert!(parse_expected_tip(&format!("abc:{valid_hash}")).is_err());
+        assert!(parse_expected_tip("1:short").is_err());
+        assert!(parse_expected_tip(&format!("1:{}", "A".repeat(64))).is_err());
+
+        let tip_file = temp_log("expected-tip.txt");
+        let _ = fs::remove_file(&tip_file);
+        fs::write(&tip_file, format!("7:{valid_hash}\n"))?;
+        let (fseq, fh) = read_expected_tip_file(&tip_file)?;
+        assert_eq!(fseq, 7);
+        assert_eq!(fh, valid_hash);
+
+        #[cfg(unix)]
+        {
+            let link_path = temp_log("expected-tip-symlink.txt");
+            let _ = fs::remove_file(&link_path);
+            std::os::unix::fs::symlink(&tip_file, &link_path)?;
+            let err = read_expected_tip_file(&link_path).err().unwrap_or_default();
+            assert!(err.contains("regular file"), "unexpected err: {err}");
+            let _ = fs::remove_file(&link_path);
+        }
+
+        let _ = fs::remove_file(&tip_file);
+        Ok(())
     }
 }

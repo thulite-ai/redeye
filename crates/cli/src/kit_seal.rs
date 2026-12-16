@@ -737,7 +737,7 @@ pub(crate) fn seal_v4_kit(
     if let Some(xj) = &xray_json_bytes {
         push_sum("xray.json", xj);
     }
-    for opt_name in ["decide.json", "drift.json", "intent.json"] {
+    for opt_name in ["decide.json", "drift.json", "intent.json", "cascade.json"] {
         let opt_path = dir.join(opt_name);
         if opt_path.is_file() {
             let bytes =

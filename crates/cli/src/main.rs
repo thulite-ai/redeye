@@ -339,6 +339,7 @@ fn cmd_scan(args: &[String]) -> Exit {
     let mut file: Option<&str> = None;
     let mut kit_arg: Option<&str> = None;
     let mut deep_kit_arg: Option<&str> = None;
+    let mut deep_socket_arg: Option<&str> = None;
     let mut deep = false;
     let mut cascade = false;
     let mut task: Option<&str> = None;
@@ -369,8 +370,10 @@ fn cmd_scan(args: &[String]) -> Exit {
                         "options:\n",
                         "  --kit DIR              Explicit model kit directory (else auto-discovered)\n",
                         "  --deep                 Prefer the 380M kit when auto-discovering\n",
-                        "  --cascade              Escalate near-line hits to a larger kit (25M->150M or 150M->380M)\n",
+                        "  --cascade              Escalate uncertain/near-line hits to a larger kit (25M->150M or 150M->380M;\n",
+                        "                         honors pinned cascade.json split-conformal band when present)\n",
                         "  --deep-kit DIR         Explicit deeper kit directory for --cascade escalation\n",
+                        "  --deep-socket PATH     Resident daemon socket for the deeper cascade tier (zero cold-start)\n",
                         "  --no-model             Run DecodeV5 pre-pass only (does not classify)\n",
                         "  --prepass v5|v6        Pre-pass: v5 (default; what 0.1.0 kits pin) or v6 (nested\n",
                         "                         carriers); with a kit pinned to v5, v6 runs as a supplemental\n",
@@ -404,6 +407,13 @@ fn cmd_scan(args: &[String]) -> Exit {
             "--deep-kit" => match next_arg(args, &mut i, arg) {
                 Ok(v) => {
                     deep_kit_arg = Some(v);
+                    cascade = true;
+                }
+                Err(e) => return usage_err(&e),
+            },
+            "--deep-socket" => match next_arg(args, &mut i, arg) {
+                Ok(v) => {
+                    deep_socket_arg = Some(v);
                     cascade = true;
                 }
                 Err(e) => return usage_err(&e),
@@ -495,6 +505,11 @@ fn cmd_scan(args: &[String]) -> Exit {
     if no_model && receipt_arg.is_some() {
         return usage_err(
             "--receipt requires a verified model kit (cannot combine with --no-model)",
+        );
+    }
+    if no_model && deep_socket_arg.is_some() {
+        return usage_err(
+            "--deep-socket requires a verified model kit (cannot combine with --no-model)",
         );
     }
 
@@ -620,18 +635,28 @@ fn cmd_scan(args: &[String]) -> Exit {
     };
     let mut infer_dur = t_infer.elapsed();
 
-    // Optional fast -> deep cascade escalation at the card near line
-    // (25M -> 150M/380M or 150M -> 380M). An escalation that is due but cannot
-    // run fails closed when the verdict gates (`--mode enforce` or
-    // `--fail-on-flag`), and is never silent; the deeper tier keeps every
-    // earlier `secrets` / unsettled veto.
+    // Optional fast -> deep cascade escalation (25M -> 150M/380M or 150M -> 380M).
+    // Honors the fast kit's SHA256SUMS-pinned `cascade.json` split-conformal band
+    // `[fast_near_ppm, fast_certain_ppm)` when present, else falls back to the
+    // card's `instructions.deep` cut. Supports both local deep admission and
+    // zero-cold-start two-resident-daemon cascades via `--deep-socket PATH`.
     let mut cascaded = false;
     let mut cascade_note: Option<&str> = None;
+    let mut cascade_reason: Option<&str> = None;
+    let mut cascade_band: Option<[u32; 2]> = None;
+    let mut cross_prepass_unsettled_veto = false;
     if cascade {
-        let should_escalate = !scored.settled
-            || loaded
-                .escalate_cut_ppm()
-                .is_some_and(|line| scored.v1_ppms[0] >= line);
+        let cascade_cfg = loaded.cascade_config();
+        let effective_cut = scored.questions.first().map_or(0, |q| q.cut_ppm);
+        let (should_escalate, reason, band) = kit::decide_cascade_band(
+            cascade_cfg,
+            loaded.escalate_cut_ppm(),
+            effective_cut,
+            scored.v1_ppms[0],
+            scored.settled,
+        );
+        cascade_reason = Some(reason);
+        cascade_band = band;
         let gating = mode == ProxyMode::Enforce || fail_on_flag;
         if should_escalate {
             let fast_tier = loaded.tier();
@@ -646,9 +671,9 @@ fn cmd_scan(args: &[String]) -> Exit {
                 resolve_sibling_kit(&dir, "redeye-e-380m-0.1").filter(|d| *d != dir)
             };
             match deep_dir_opt {
-                None if gating => {
+                None if gating || deep_socket_arg.is_some() => {
                     return refuse_err(
-                        "--cascade escalation is due but the deeper kit is not installed (fail closed); pass --deep-kit DIR or install a larger sibling kit",
+                        "--cascade escalation is due but the deeper kit directory is not installed (fail closed); pass --deep-kit DIR or install a larger sibling kit",
                     );
                 }
                 None => {
@@ -659,25 +684,55 @@ fn cmd_scan(args: &[String]) -> Exit {
                     );
                 }
                 Some(deep_dir) => {
-                    if let Some(why) = deep_escalation_refusal(daemon_mode) {
+                    if deep_socket_arg.is_none()
+                        && let Some(why) = deep_escalation_refusal(daemon_mode)
+                    {
                         return refuse_err(why);
                     }
                     let t_load2 = Instant::now();
-                    let deep_kit = match admit_deep_kit_for(fast_tier, &deep_dir, backend, threads)
-                    {
-                        Ok(k) => k,
-                        Err(e) => return refuse_err(&e),
+                    let deep_engine = if let Some(deep_sock) = deep_socket_arg {
+                        let s = match Scorer::open(
+                            &deep_dir,
+                            backend,
+                            threads,
+                            DaemonMode::Require,
+                            Some(deep_sock),
+                        ) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                return refuse_err(&format!("cascade deep daemon refused: {e}"));
+                            }
+                        };
+                        if let Err(e) = check_deep_tier_for(fast_tier, s.tier()) {
+                            return refuse_err(&e);
+                        }
+                        s
+                    } else {
+                        match admit_deep_kit_for(fast_tier, &deep_dir, backend, threads) {
+                            Ok(k) => Scorer::Local(Box::new(k)),
+                            Err(e) => return refuse_err(&e),
+                        }
                     };
+                    if let Some(expected_deep_id) = cascade_cfg.and_then(|c| c.deep_identity)
+                        && deep_engine.identity_bytes() != expected_deep_id
+                    {
+                        return refuse_err(
+                            "cascade deep kit refused: admitted identity does not match cascade.json deep_identity pin (fail closed)",
+                        );
+                    }
                     load_dur = load_dur.saturating_add(t_load2.elapsed());
                     let t_infer2 = Instant::now();
-                    let mut deep_scored = match deep_kit.score(task, &content, profile) {
+                    let mut deep_scored = match deep_engine.score(task, &content, profile) {
                         Ok(s) => s,
                         Err(e) => return refuse_err(&e),
                     };
                     infer_dur = infer_dur.saturating_add(t_infer2.elapsed());
+                    if scored.unsettled && !deep_scored.unsettled {
+                        cross_prepass_unsettled_veto = true;
+                    }
                     deep_scored.keep_vetoes_of(&scored);
                     scored = deep_scored;
-                    loaded = Scorer::Local(Box::new(deep_kit));
+                    loaded = deep_engine;
                     active_kit_dir = deep_dir;
                     cascaded = true;
                 }
@@ -695,6 +750,11 @@ fn cmd_scan(args: &[String]) -> Exit {
         if supplemental.is_some() {
             return refuse_err(
                 "--receipt cannot be combined with a supplemental --prepass override; use the kit's pinned prepass",
+            );
+        }
+        if cross_prepass_unsettled_veto {
+            return refuse_err(
+                "--receipt refused: cross-prepass cascade unsettled veto differs from the deciding deep kit's standalone settled state",
             );
         }
         let sums_digest = match receipt::hash_sha256sums_file(&active_kit_dir) {
@@ -750,6 +810,16 @@ fn cmd_scan(args: &[String]) -> Exit {
                 Value::Str(loaded.backend_name().to_owned()),
             ),
             ("cascaded".to_owned(), Value::Bool(cascaded)),
+            (
+                "cascade_reason".to_owned(),
+                cascade_reason.map_or(Value::Null, |r| Value::Str(r.to_owned())),
+            ),
+            (
+                "cascade_band".to_owned(),
+                cascade_band.map_or(Value::Null, |[lo, hi]| {
+                    Value::Array(vec![Value::Int(i64::from(lo)), Value::Int(i64::from(hi))])
+                }),
+            ),
             (
                 "cascade_note".to_owned(),
                 cascade_note.map_or(Value::Null, |n| Value::Str(n.to_owned())),
@@ -4221,7 +4291,8 @@ multi-question shared-context options:
 calibration, cascade & output options:
       --task TEXT             Optional user task text for task-conditioned scoring
       --kit DIR               Primary v4 model kit directory (or REDEYE_KIT)
-      --deep-kit DIR          Optional local deep v4 kit to escalate to on abstain
+      --deep-kit DIR          Optional deeper v4 kit to escalate to on abstain
+      --deep-socket PATH      Optional resident daemon socket for the deep cascade tier
       --temperature T         Post-hoc temperature divisor >= decide.json floor (never sharpens)
       --abstain-below P       Abstain / escalate when top-1 probability < P (0..=1)
       --min-margin M          Abstain / escalate when (top1 - top2) < M (0..=1)
@@ -4493,6 +4564,7 @@ fn cmd_decide(args: &[String]) -> Exit {
     let mut task: Option<&str> = None;
     let mut kit_arg: Option<&str> = None;
     let mut deep_kit_arg: Option<&str> = None;
+    let mut deep_socket_arg: Option<&str> = None;
     let mut temp_override: Option<f32> = None;
     let mut abstain_below: Option<f32> = None;
     let mut min_margin: Option<f32> = None;
@@ -4540,6 +4612,10 @@ fn cmd_decide(args: &[String]) -> Exit {
             },
             "--deep-kit" => match next_arg(args, &mut i, arg) {
                 Ok(val) => deep_kit_arg = Some(val),
+                Err(e) => return usage_err(&e),
+            },
+            "--deep-socket" => match next_arg(args, &mut i, arg) {
+                Ok(val) => deep_socket_arg = Some(val),
                 Err(e) => return usage_err(&e),
             },
             "--temperature" => {
@@ -4599,6 +4675,12 @@ fn cmd_decide(args: &[String]) -> Exit {
             }
         }
         i = i.saturating_add(1);
+    }
+
+    if deep_socket_arg.is_some() && deep_kit_arg.is_none() {
+        return usage_err(
+            "--deep-socket requires --deep-kit DIR to pin the deep daemon's configuration and SHA256SUMS",
+        );
     }
 
     let is_multi = questions_json_arg.is_some();
@@ -4728,17 +4810,39 @@ fn cmd_decide(args: &[String]) -> Exit {
     let mut active_temp = primary_temp;
     let mut cascaded = false;
 
-    // Local 2-tier cascade: when primary kit abstains and `--deep-kit` is supplied,
-    // escalate locally to the deep kit before returning an external escalation signal.
+    // 2-tier cascade: when primary kit abstains and `--deep-kit` is supplied,
+    // escalate locally (or over `--deep-socket` with zero cold-start) before
+    // returning an external escalation signal.
     if scored.any_abstained
         && let Some(deep_arg) = deep_kit_arg
     {
         let deep_dir = PathBuf::from(deep_arg);
         let td0 = Instant::now();
-        let deep = match LoadedKit::load(&deep_dir, BestQ8::detect()) {
-            Ok(k) => k.with_threads(threads),
+        let deep_mode = if deep_socket_arg.is_some() {
+            DaemonMode::Require
+        } else {
+            DaemonMode::Off
+        };
+        let deep = match Scorer::open(
+            &deep_dir,
+            BestQ8::detect(),
+            threads,
+            deep_mode,
+            deep_socket_arg,
+        ) {
+            Ok(k) => k,
             Err(e) => return refuse_err(&format!("deep kit refused: {e}")),
         };
+        if let Err(e) = check_deep_tier_for(primary.tier(), deep.tier()) {
+            return refuse_err(&e);
+        }
+        if let Some(expected_deep_id) = primary.cascade_config().and_then(|c| c.deep_identity)
+            && deep.identity_bytes() != expected_deep_id
+        {
+            return refuse_err(
+                "deep kit refused: admitted identity does not match cascade.json deep_identity pin",
+            );
+        }
         load_ms += td0.elapsed().as_secs_f64() * 1000.0;
         let deep_pinned_temp = match deep.decide_temperature() {
             Ok(t) => t,
@@ -4759,22 +4863,21 @@ fn cmd_decide(args: &[String]) -> Exit {
             min_margin,
         };
         let td1 = Instant::now();
-        let (deep_scored, deep_hit) =
-            match deep.decide_set_cached(&specs, task, &content, deep_cal, None) {
-                Ok(pair) => pair,
-                Err(e) => return refuse_err(&format!("deep kit {e}")),
-            };
+        let (deep_scored, deep_hit) = match deep.decide_set(&specs, task, &content, deep_cal) {
+            Ok(pair) => pair,
+            Err(e) => return refuse_err(&format!("deep kit {e}")),
+        };
         scored = deep_scored;
         option_cache_hit = deep_hit;
         infer_ms += td1.elapsed().as_secs_f64() * 1000.0;
-        deep.tier.name().clone_into(&mut active_tier_name);
+        deep.tier().name().clone_into(&mut active_tier_name);
         active_identity = deep.identity_hex();
         active_identity_bytes = deep.identity_bytes();
-        active_card_digest = deep.card_digest;
-        active_prepass = deep.prepass_kind;
+        active_card_digest = deep.card_digest_bytes();
+        active_prepass = deep.prepass_kind();
         active_kit_dir = deep_dir;
-        deep.backend_name.clone_into(&mut active_backend);
-        active_is_daemon = false;
+        deep.backend_name().clone_into(&mut active_backend);
+        active_is_daemon = deep.is_remote();
         active_temp = deep_temp;
         cascaded = true;
     }
@@ -5057,14 +5160,19 @@ fn cmd_manifest(args: &[String]) -> Exit {
     reason = "CLI argument parsing and output formatting for audit v3 verification"
 )]
 fn cmd_audit(args: &[String]) -> Exit {
+    let usage = concat!(
+        "usage: redeye audit verify FILE [--expected-tip SEQ:HASH | --expected-tip-file PATH] [--json]\n\n",
+        "Verify a tamper-evident BLAKE3 hash-chained `redeye-audit-v3` JSONL log from genesis.\n",
+        "Pass --expected-tip (or --expected-tip-file) to pin the out-of-band final sequence and\n",
+        "entry hash against whole-log replacement or clean tail truncation.\n"
+    );
     let Some(action) = args.first().map(String::as_str) else {
-        return usage_err("usage: redeye audit verify FILE [--json]");
+        return usage_err(
+            "usage: redeye audit verify FILE [--expected-tip SEQ:HASH | --expected-tip-file PATH] [--json]",
+        );
     };
     if matches!(action, "-h" | "--help") {
-        let _ = write!(
-            io::stdout(),
-            "usage: redeye audit verify FILE [--json]\n\nVerify a tamper-evident BLAKE3 hash-chained `redeye-audit-v3` JSONL log from genesis.\n"
-        );
+        let _ = write!(io::stdout(), "{usage}");
         return Exit::Clean;
     }
     if action != "verify" {
@@ -5073,17 +5181,24 @@ fn cmd_audit(args: &[String]) -> Exit {
         ));
     }
     let mut log_path: Option<&str> = None;
+    let mut expected_tip_arg: Option<&str> = None;
+    let mut expected_tip_file: Option<&str> = None;
     let mut as_json = false;
     let mut i = 1_usize;
     while let Some(arg) = args.get(i).map(String::as_str) {
         match arg {
             "-h" | "--help" => {
-                let _ = write!(
-                    io::stdout(),
-                    "usage: redeye audit verify FILE [--json]\n\nVerify a tamper-evident BLAKE3 hash-chained `redeye-audit-v3` JSONL log from genesis.\n"
-                );
+                let _ = write!(io::stdout(), "{usage}");
                 return Exit::Clean;
             }
+            "--expected-tip" => match next_arg(args, &mut i, arg) {
+                Ok(v) => expected_tip_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--expected-tip-file" => match next_arg(args, &mut i, arg) {
+                Ok(v) => expected_tip_file = Some(v),
+                Err(e) => return usage_err(&e),
+            },
             "--json" => as_json = true,
             flag if flag.starts_with('-') => {
                 return usage_err(&format!("unknown flag for audit verify: `{flag}`"));
@@ -5097,13 +5212,40 @@ fn cmd_audit(args: &[String]) -> Exit {
         }
         i = i.saturating_add(1);
     }
+    if expected_tip_arg.is_some() && expected_tip_file.is_some() {
+        return usage_err("specify at most one of --expected-tip or --expected-tip-file");
+    }
     let Some(file_path) = log_path else {
         return usage_err("audit verify requires FILE");
     };
+    let expected_tip = if let Some(spec) = expected_tip_arg {
+        match audit_v3::parse_expected_tip(spec) {
+            Ok(pair) => Some(pair),
+            Err(e) => return usage_err(&e),
+        }
+    } else if let Some(tip_file) = expected_tip_file {
+        match audit_v3::read_expected_tip_file(std::path::Path::new(tip_file)) {
+            Ok(pair) => Some(pair),
+            Err(e) => return refuse_err(&format!("audit verify failed: {e}")),
+        }
+    } else {
+        None
+    };
     match audit_v3::verify_v3_log(std::path::Path::new(file_path)) {
         Ok(rep) => {
+            let expected_tip_matched = if let Some((exp_seq, exp_hash)) = expected_tip {
+                if rep.final_chain_seq != exp_seq || rep.final_entry_hash != exp_hash {
+                    return refuse_err(&format!(
+                        "audit verify failed: out-of-band expected tip mismatch (expected {exp_seq}:{exp_hash}, got {}:{})",
+                        rep.final_chain_seq, rep.final_entry_hash
+                    ));
+                }
+                Some(true)
+            } else {
+                None
+            };
             if as_json {
-                let obj = Value::Object(vec![
+                let mut fields = vec![
                     ("verified".to_owned(), Value::Bool(true)),
                     (
                         "schema".to_owned(),
@@ -5125,15 +5267,24 @@ fn cmd_audit(args: &[String]) -> Exit {
                         "incomplete_tail_ignored".to_owned(),
                         Value::Bool(rep.incomplete_tail_ignored),
                     ),
-                ]);
+                ];
+                if let Some(matched) = expected_tip_matched {
+                    fields.push(("expected_tip_matched".to_owned(), Value::Bool(matched)));
+                }
+                let obj = Value::Object(fields);
                 let _ = writeln!(io::stdout(), "{}", obj.to_json_string());
             } else {
                 let _ = writeln!(
                     io::stdout(),
-                    "OK  redeye-audit-v3 verified · {} records · final_seq {} · tip {}{}",
+                    "OK  redeye-audit-v3 verified · {} records · final_seq {} · tip {}{}{}",
                     rep.records,
                     rep.final_chain_seq,
                     rep.final_entry_hash,
+                    if expected_tip_matched == Some(true) {
+                        " · expected tip matched"
+                    } else {
+                        ""
+                    },
                     if rep.incomplete_tail_ignored {
                         " (1 incomplete trailing line ignored)"
                     } else {

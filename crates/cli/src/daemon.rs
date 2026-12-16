@@ -1608,6 +1608,15 @@ impl Scorer {
         }
     }
 
+    /// Optional `SHA256SUMS`-pinned `cascade.json` conformal band.
+    #[must_use]
+    pub(crate) fn cascade_config(&self) -> Option<crate::kit::CascadeConfig> {
+        match self {
+            Self::Local(k) => k.cascade,
+            Self::Remote(r) => r.facts.cascade,
+        }
+    }
+
     /// Score typed dynamic questions locally or via the resident daemon.
     /// Returns `(ScoredQuestionSet, option_cache_hit)`.
     ///
