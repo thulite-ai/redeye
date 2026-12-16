@@ -235,8 +235,8 @@ Measured with `redeye bench --iters 7 --threads {1,4,8} --json` (and verified `0
 
 | Stage | Linux x86-64 (`avx512vnni-q8`) | Apple Silicon M6 (`neon-q8`) | Notes |
 |---|---:|---:|---|
-| `DecodeV5` pre-pass (256 B evasion / 4 KiB clean) | **7.5–7.7 / 175.2–175.5 µs** | **6.6–6.8 / 152.1–155.1 µs** | Sub-ms; runs with `--no-model` |
-| OpenAPPA + `OutboundDlpV1` (`self -> public` crossing) | **3.20 µs** Allow · **1.27–1.28 µs** Deny | **3.29 µs** Allow · **1.21–1.25 µs** Deny | Pure deterministic `#![no_std]` Rust |
+| `DecodeV5` pre-pass (256 B evasion / 4 KiB clean) | **7.3–7.8 / 170.8–177.1 µs** | **6.5–9.7 / 151.9–162.5 µs** | Sub-ms; runs with `--no-model` |
+| OpenAPPA + `OutboundDlpV1` (`self -> public` crossing) | **3.14–3.26 µs** Allow · **1.24–1.30 µs** Deny | **3.25–3.80 µs** Allow · **1.20–1.42 µs** Deny | Pure deterministic `#![no_std]` Rust |
 | `redeye-e-25m-0.2` warm infer (4T, 40 / 160 / 420 tok) | **16.7 / 48.2 / 109.6 ms** | **18.0 / 43.1 / 90.2 ms** *(8T: 20.2 / 42.1 / 75.2)* | 0-ULP exact across x86-64 & ARM64 |
 | `redeye-e-150m-0.2` warm infer (4T, 40 / 160 / 420 tok) | **97.4 / 297.1 / 669.1 ms** *(8T: 98.1 / 292.4 / 656.3)* | **104.5 / 313.3 / 681.1 ms** *(8T: 103.5 / 253.7 / 531.9)* | 0-ULP exact across x86-64 & ARM64 |
 

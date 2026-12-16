@@ -56,7 +56,7 @@ Measured directly with `redeye bench --iters 7 --threads {1,4,8} --json` and ver
 | **`redeye-e-25m-0.2`** | Ryzen 7 9850X3D (`avx512vnni-q8`) | 1T / 4T / 8T | 22.3 / **16.7** / 20.2 ms | 74.8 / **48.2** / 50.6 ms | 181.3 / **109.6** / **105.5** ms | `0 ULP` exact (`scalar`, `avx2`, `avx512`, `avx512-vnni`) |
 | **`redeye-e-25m-0.2`** | Apple Silicon M6 (`neon-q8`) | 1T / 4T / 8T | 25.4 / **18.0** / 20.2 ms | 83.9 / **43.1** / **42.1** ms | 195.6 / **90.2** / **75.2** ms | `0 ULP` exact vs x86-64 (`scalar`, `neon`) |
 
-Model-free hot path across both hosts (from the same `redeye bench --json` runs & `eval_report_calclean.json`): `DecodeV5` `6.6–7.7 µs` (256 B evasion) / `152.1–176.5 µs` (4 KiB clean); `OpenAPPA + OutboundDlpV1` `3.17–3.29 µs` clean sanitized Allow / `1.21–1.28 µs` secret-bearing Deny.
+Model-free hot path across all recorded `redeye bench --json` (`1T/4T/8T/verify_8T`) and `eval_report_calclean.json` runs on both hosts: `DecodeV5` `6.5–9.7 µs` (256 B evasion) / `151.9–177.1 µs` (4 KiB clean); `OpenAPPA + OutboundDlpV1` `3.14–3.80 µs` clean sanitized Allow / `1.20–1.42 µs` secret-bearing Deny.
 
 ---
 
