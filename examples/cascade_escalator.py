@@ -32,6 +32,8 @@ def run_local_redeye_decide(
     abstain_below: float,
     min_margin: float,
     threads: int,
+    daemon: str = "auto",
+    socket: str | None = None,
 ) -> dict[str, Any]:
     cmd = [
         redeye_bin,
@@ -47,8 +49,12 @@ def run_local_redeye_decide(
         str(min_margin),
         "--threads",
         str(threads),
+        "--daemon",
+        daemon,
         "--json",
     ]
+    if socket:
+        cmd.extend(["--socket", socket])
     if deep_kit:
         cmd.extend(["--deep-kit", deep_kit])
     if task:
@@ -86,6 +92,13 @@ def main() -> None:
     ap.add_argument("--min-margin", type=float, default=0.25)
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument(
+        "--daemon",
+        choices=("off", "auto", "require"),
+        default="auto",
+        help="Use resident `redeye daemon` when available (default: auto; enables BLAKE3 option-vector cache)",
+    )
+    ap.add_argument("--socket", default=None, help="Optional Unix socket path for `redeye daemon`")
+    ap.add_argument(
         "--escalate-url",
         default=None,
         help="Optional Tier 3 HTTP Decisions endpoint called ONLY when local tiers return escalate=true",
@@ -108,6 +121,8 @@ def main() -> None:
         abstain_below=args.abstain_below,
         min_margin=args.min_margin,
         threads=args.threads,
+        daemon=args.daemon,
+        socket=args.socket,
     )
 
     if not local_res.get("escalate", False):
