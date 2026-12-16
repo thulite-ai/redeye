@@ -953,7 +953,7 @@ fn answer(
                 return Err(Reason::Pin);
             }
             let mut scored = engine.score(request, attribution, deadline)?;
-            if Instant::now() > deadline {
+            if Instant::now() >= deadline {
                 return Err(Reason::Budget);
             }
             scored.generation = generation;
