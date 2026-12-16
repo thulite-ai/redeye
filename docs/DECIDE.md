@@ -45,6 +45,26 @@ When confidence drops below `--abstain-below P` or the top-1/top-2 gap drops bel
 - For opt-in 3-tier escalation (`Tiny-25M` -> `Base-150M` -> optional caller-controlled HTTP endpoint), see [`examples/cascade_escalator.py`](../examples/cascade_escalator.py).
 - For reproducible `nvidia/When2Call` evaluation, see [`eval/README.md`](../eval/README.md).
 
+### Zero-Text 0-ULP Reproducibility Receipts (`--receipt` & `redeye receipt verify`)
+
+Both `redeye scan` and `redeye decide` accept `--receipt PATH` to write a closed, zero-text, zero-float cryptographic reproducibility certificate (`redeye-receipt-v1`, atomic `0600` write, refusing symlinks and hardlinks) binding the kit identity, `SHA256SUMS` digest, pre-pass id, input/task BLAKE3 hashes, question-set hash, calibration bits, and exact IEEE-754 `u32` output bit hexes (`receipt_digest` via `REDEYE-CONTENT-V1` tag `0x6D`). Any independent host or SIMD backend (`avx512vnni-q8`, `avx2-q8`, `neon-q8`, `scalar-q8`) can verify bit-for-bit reproducibility offline:
+
+```sh
+redeye decide examples/invoice.eml \
+  --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2 \
+  --questions-json examples/questions-demo.json \
+  --receipt decision.receipt.json --json
+
+redeye receipt verify decision.receipt.json \
+  --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2 \
+  --input examples/invoice.eml \
+  --questions-json examples/questions-demo.json --json
+```
+
+### Observational Abstention & Alarm Drift Sentinel (`drift.json`)
+
+When running under `redeye daemon`, Redeye tracks both scan alarm rates and `decide` abstention rates with two `#![no_std]` pure `u128` integer Ville betting e-processes pinned to the kit's optional `drift.json` null rates (`alarm_p0_ppm`, `abstain_p0_ppm`). Query `redeye daemon status` to inspect epoch, trial count, null rate, and current wealth (`ok` / `drift_alert`) — strictly observational, never mutating runtime thresholds.
+
 ---
 
 ## Fail-Closed Surgical X-Ray Span Redaction (`mcp-proxy --mode enforce --redact-spans`)

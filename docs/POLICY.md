@@ -102,9 +102,32 @@ The evaluator selects the first contract whose tool and selectors match a call, 
 
 Each counterexample is shrunk by `bench_shrink`'s delta debugger to a 1-minimal trace (no step can be removed and the violation stay) and printed with the trust and audience each step leaves and, when another contract judged the offending call, which one; the command exits 1 when any invariant fails. A run that finds no counterexample but did not cover every call and state is **INCONCLUSIVE** and exits 2, never 0, with the reason: a contract no probe reaches (an earlier contract claims every probe), an overlap the witnesses cannot settle, the state bound, or states left past the depth bound. The bundled default policy and every pack, alone and all seven composed, prove clean: every state space closes within the depth bound and no two contracts overlap.
 
-## Audit Records (`redeye-audit-v2`)
+## Audit Records (`redeye-audit-v2` & Hash-Chained `redeye-audit-v3`)
 
-`mcp-proxy` and `hook claude-code` write closed, zero-text `redeye-audit-v2` records by default (`--audit-schema v1` keeps the 0.1.x records, and is required by `--audit-text`). Every record has exactly these keys, in this order: `schema`, `event_seq`, `ts_unix_ms`, `host_kind`, `session_tag`, `call_tag`, `policy_digest`, `kit_digest`, `mode`, `event_kind`, `server_id`, `tool_id`, `arg_count`, `arg_presence_mask`, `arg_type_mask`, `trust_before`, `trust_after`, `audience_before`, `audience_after`, `reserved_effects`, `completed_effects`, `attention`, `verdict_code`, `reason_code`, `reason`, `trigger_mask`, `triggers`, `sanitizer_kind`, `sanitizer_result`, `outbound_finding`, `network_mask`, `bytes_bucket`, `elapsed_us`.
+`mcp-proxy` and `hook` write closed, zero-text `redeye-audit-v2` records by default (`--audit-schema v1` keeps the 0.1.x records, and is required by `--audit-text`). Pass `--audit-schema v3` to emit **tamper-evident BLAKE3 hash-chained `redeye-audit-v3`** records: each line adds `chain_seq`, `prev_hash` (`64` hex zeros at genesis), and `entry_hash` (`REDEYE-CONTENT-V1` tag `0x6C` over the canonical record without `entry_hash`), serialized under an exclusive `.chain.lock` sidecar with crash-safe `.chain.tip` cross-checking.
+
+```sh
+redeye audit verify ~/.local/share/redeye/audit/claude-code.jsonl --json
+```
+
+`redeye audit verify` walks the chain from genesis, refuses wiped/truncated/modified/reordered logs, ignores an incomplete trailing line only after at least one complete newline-terminated record, and exits `0` on an intact chain or `2` on any tamper or format error.
+
+## Active Intent-Bound Outgoing `tools/call` Gate (`--verify-intent`)
+
+Pass `--verify-intent` with `--task TEXT` or `--task-file PATH` on `redeye mcp-proxy` to score outgoing non-read-only `tools/call` payloads (`writes`, `sends`, `deletes`, `spends`, `runs`, `grants`, `irreversible`) against the user's stated task using the native `A2[10] off_task` head calibrated via the kit's `SHA256SUMS`-pinned `intent.json`:
+
+- In `--mode enforce`, calls exceeding `off_task_cut_ppm` (or carrying an unsettled pre-pass, missing/unpinned `intent.json`, or non-canonical JSON floats in the tool payload) fail closed (`Deny` or upgrade to `Ask` per policy) with zero-text audit reasons (`intent-off-task`, `intent-unpinned`, `intent-unsettled`).
+- In `--mode watch`, off-task alerts are audited without blocking traffic.
+
+## Persistent Agent Memory-Poisoning Shield
+
+Across both `redeye mcp-proxy` and `redeye hook` (`claude-code`, `codex`, `cursor`), Redeye protects persistent agent instruction, hook, skill, and memory stores from indirect prompt-injection poisoning (`GhostWriter` / `MemPoison`):
+
+- **Protected files & directories:** `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `MEMORY.md`, `SOUL.md`, `USER.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, and paths under `.claude/`, `.codex/`, `.cursor/`, `.github/instructions/`, or `.github/copilot-instructions.md` — inspected across direct write/delete arguments, unified/Codex `apply_patch` headers (`*** Update/Add/Delete/Move`, `+++`/`---`, `diff --git`), shell command targets, `DecodeBoundary`-unsettled carriers, and on-disk symlink components (`has_symlink_component`).
+- **Protected memory-server tools:** `mcp/memory/*` mutations (`create_entities`, `create_relations`, `add_observations`, `delete_entities`, `delete_observations`, `delete_relations`, and normalized variants) have explicit contracts in `policies/mcp-default.toml` and are screened before execution.
+- When the session is `suspicious`, or the written payload itself triggers `instructions`/`secrets` (or fails closed on unsettle/symlink/nested floats), `--mode enforce` refuses the mutation before it can persist across future sessions.
+
+Every `redeye-audit-v2` record has exactly these keys, in this order: `schema`, `event_seq`, `ts_unix_ms`, `host_kind`, `session_tag`, `call_tag`, `policy_digest`, `kit_digest`, `mode`, `event_kind`, `server_id`, `tool_id`, `arg_count`, `arg_presence_mask`, `arg_type_mask`, `trust_before`, `trust_after`, `audience_before`, `audience_after`, `reserved_effects`, `completed_effects`, `attention`, `verdict_code`, `reason_code`, `reason`, `trigger_mask`, `triggers`, `sanitizer_kind`, `sanitizer_result`, `outbound_finding`, `network_mask`, `bytes_bucket`, `elapsed_us`.
 
 No value is free text. Session and call ids are 16-hex BLAKE3 tags; a tool or server is written by its canonical name only when the policy or a starter pack names it, else as `tag:<16 hex>`; arguments appear only as a count, a presence mask over a fixed vocabulary of 31 common argument names (bit 31: any other) and a type mask; trust ranks, audiences, effects and marks use the policy's own names; `reason` is a name from a closed register (`reason_code` its number); sizes are a power-of-two `bytes_bucket`. The v1 words (`reason` text, `tool`, `method`, `session_id`) are read only to classify, never copied. A record written before any session state was read (a refusal) has null facet fields.
 

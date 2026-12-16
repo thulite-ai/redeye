@@ -131,6 +131,8 @@ commands:
   daemon        Resident pinned inference daemon (start, status, reload, stop)
   policy        Check, explain, compose, simulate, prove, or draft a policy
   explain-flow  Zero-text causal timeline of an audit log or flow state
+  audit         Verify tamper-evident BLAKE3 hash-chained audit logs (v3)
+  receipt       Verify zero-text, zero-float 0-ULP decision receipts
   help          Show help for redeye or a subcommand
 
 flags:
@@ -1790,7 +1792,7 @@ const HOOK_ADAPTER_USAGE: &str = concat!(
     "                         uninstall removes only Redeye's entries (idempotent)\n\n",
     "options (written into the hook commands; events accept the same):\n",
     "  --mode watch|enforce, --policy FILE, --kit DIR, --no-model, --profile NAME,\n",
-    "  --audit FILE, --require-audit, --audit-schema v1|v2, --threads N,\n",
+    "  --audit FILE, --require-audit, --audit-schema v1|v2|v3, --threads N,\n",
     "  --daemon MODE, --socket PATH\n\n",
     "Codex cannot ask for approval in PreToolUse: a call the policy would ask about\n",
     "is denied (fail closed). Cursor entries are installed failClosed; an\n",
@@ -2046,7 +2048,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 "  --profile NAME         Operating cut: watch or balanced\n",
                 "  --audit FILE           Zero-text JSONL audit path (default: $REDEYE_HOME/audit/claude-code.jsonl)\n",
                 "  --require-audit        Fail closed (deny / block) when an audit record cannot be durably written\n",
-                "  --audit-schema v1|v2   Audit record schema (default v2: closed, zero-text redeye-audit-v2)\n",
+                "  --audit-schema v1|v2|v3 Audit record schema (default v2: closed zero-text; v3: BLAKE3 hash-chained)\n",
                 "  --threads N            post-tool-use: encoder worker threads 1..=16 (default 1)\n",
                 "  --daemon MODE          post-tool-use: off (default) | auto | require (resident daemon)\n",
                 "  --socket PATH          post-tool-use: daemon socket (default $XDG_RUNTIME_DIR/redeye/v1.sock)\n\n",
@@ -2078,7 +2080,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     hook::out(),
                     "usage: redeye hook claude-code {action} [--mode watch|enforce] [--policy FILE]\n\
                      \x20      [--kit DIR | --no-model] [--profile watch|balanced] [--audit FILE]\n\
-                     \x20      [--require-audit] [--audit-schema v1|v2]\n\n\
+                     \x20      [--require-audit] [--audit-schema v1|v2|v3]\n\n\
                      Default zero-text audit log: $REDEYE_HOME/audit/claude-code.jsonl\n\
                      Session state dir (mode 0700/0600): $REDEYE_HOME/state/"
                 );
@@ -3510,7 +3512,7 @@ fn cmd_kit_fetch(rest: &[String]) -> Exit {
             "-h" | "--help" => {
                 let _ = writeln!(
                     io::stdout(),
-                    "usage: redeye kit fetch [150m|380m|redeye-e-150m-0.1|redeye-e-380m-0.1]\n\n\
+                    "usage: redeye kit fetch [150m|25m|redeye-e-150m-0.2|redeye-e-25m-0.2|380m|redeye-e-150m-0.1]\n\n\
                      Print exact Hugging Face CLI and pure-curl commands to download a verified\n\
                      Apache-2.0 model kit (Redeye never performs silent network downloads)."
                 );
