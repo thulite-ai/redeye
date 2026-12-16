@@ -749,9 +749,7 @@ impl DecideRequest<'_> {
         out.extend_from_slice(self.task.unwrap_or_default().as_bytes());
         out.extend_from_slice(self.content.as_bytes());
         for q in &self.questions {
-            if q.question.is_empty()
-                || q.options.len() < 2
-                || q.options.len() > DECIDE_OPTIONS_MAX
+            if q.question.is_empty() || q.options.len() < 2 || q.options.len() > DECIDE_OPTIONS_MAX
             {
                 return Err(Reason::Length);
             }
@@ -1545,7 +1543,10 @@ mod tests {
         let encoded = req.encode().unwrap();
         let decoded = decode_decide(&encoded).unwrap();
         assert_eq!(decoded, req);
-        assert_eq!(decode_decide(&encoded[..encoded.len() - 1]), Err(Reason::Length));
+        assert_eq!(
+            decode_decide(&encoded[..encoded.len() - 1]),
+            Err(Reason::Length)
+        );
 
         let reply = Decided {
             generation: 4,
@@ -1566,8 +1567,16 @@ mod tests {
                 entropy_bits: 0.42_f32.to_bits(),
                 expected_score_bits: Some(2.6_f32.to_bits()),
                 logits_bits: vec![(-1.0_f32).to_bits(), 0.2_f32.to_bits(), 2.5_f32.to_bits()],
-                calibrated_logits_bits: vec![(-0.5_f32).to_bits(), 0.1_f32.to_bits(), 1.25_f32.to_bits()],
-                probabilities_bits: vec![0.05_f32.to_bits(), 0.10_f32.to_bits(), 0.85_f32.to_bits()],
+                calibrated_logits_bits: vec![
+                    (-0.5_f32).to_bits(),
+                    0.1_f32.to_bits(),
+                    1.25_f32.to_bits(),
+                ],
+                probabilities_bits: vec![
+                    0.05_f32.to_bits(),
+                    0.10_f32.to_bits(),
+                    0.85_f32.to_bits(),
+                ],
             }],
         };
         let r_enc = reply.encode().unwrap();

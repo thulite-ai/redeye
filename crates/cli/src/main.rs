@@ -493,7 +493,9 @@ fn cmd_scan(args: &[String]) -> Exit {
         );
     }
     if no_model && receipt_arg.is_some() {
-        return usage_err("--receipt requires a verified model kit (cannot combine with --no-model)");
+        return usage_err(
+            "--receipt requires a verified model kit (cannot combine with --no-model)",
+        );
     }
 
     let (label, content) = match read_bounded_utf8_interactive(file, INPUT_BYTES) {
@@ -661,7 +663,8 @@ fn cmd_scan(args: &[String]) -> Exit {
                         return refuse_err(why);
                     }
                     let t_load2 = Instant::now();
-                    let deep_kit = match admit_deep_kit_for(fast_tier, &deep_dir, backend, threads) {
+                    let deep_kit = match admit_deep_kit_for(fast_tier, &deep_dir, backend, threads)
+                    {
                         Ok(k) => k,
                         Err(e) => return refuse_err(&e),
                     };
@@ -1519,7 +1522,9 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
         return usage_err("--redact-spans requires --mode enforce");
     }
     if redact_spans && no_model {
-        return usage_err("--redact-spans requires a model kit with X-Ray and cannot be combined with --no-model");
+        return usage_err(
+            "--redact-spans requires a model kit with X-Ray and cannot be combined with --no-model",
+        );
     }
     if task_text_arg.is_some() && task_file_arg.is_some() {
         return usage_err("pass at most one of --task or --task-file");
@@ -1696,9 +1701,10 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     let audit_desc = audit_path
         .as_ref()
         .map_or_else(|| "off".to_owned(), |p| p.display().to_string());
-    let lock_desc = manifest_lock
-        .as_ref()
-        .map_or_else(|| "session-pin".to_owned(), |m| format!("locked({})", m.len()));
+    let lock_desc = manifest_lock.as_ref().map_or_else(
+        || "session-pin".to_owned(),
+        |m| format!("locked({})", m.len()),
+    );
     let _ = writeln!(
         io::stderr().lock(),
         "redeye mcp-proxy: server={server_name} mode={} policy={policy_label} inspector={inspector_label} audit={audit_desc} manifest={lock_desc}",
@@ -4313,7 +4319,9 @@ fn parse_questions_json_file(path: &str) -> Result<Vec<OwnedDecideQuestion>, Str
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         else {
-            return Err(format!("questions[{idx}] requires non-empty `question` string"));
+            return Err(format!(
+                "questions[{idx}] requires non-empty `question` string"
+            ));
         };
         let mut opts: Vec<String> = match item.get("options") {
             Some(Value::Array(arr)) => {
@@ -4365,12 +4373,12 @@ fn parse_questions_json_file(path: &str) -> Result<Vec<OwnedDecideQuestion>, Str
                         Value::Float(x) => *x,
                         Value::Int(n) => {
                             #[allow(clippy::cast_precision_loss, reason = "bounded rubric score")]
-                            { *n as f64 }
+                            {
+                                *n as f64
+                            }
                         }
                         _ => {
-                            return Err(format!(
-                                "questions[{idx}].scores[{si}] must be numeric"
-                            ));
+                            return Err(format!("questions[{idx}].scores[{si}] must be numeric"));
                         }
                     };
                     #[allow(clippy::cast_possible_truncation, reason = "rubric score is f32")]
@@ -4403,10 +4411,7 @@ fn decision_to_json_fields(
     q: &OwnedDecideQuestion,
     dec: &QuestionDecision,
 ) -> Vec<(String, Value)> {
-    let winner_label = q
-        .options
-        .get(dec.winner)
-        .map_or("", String::as_str);
+    let winner_label = q.options.get(dec.winner).map_or("", String::as_str);
     let opts_val: Vec<Value> = q
         .options
         .iter()
@@ -4416,19 +4421,31 @@ fn decision_to_json_fields(
             let cal_logit = dec.calibrated_logits.get(idx).copied().unwrap_or(logit);
             let prob = dec.probabilities.get(idx).copied().unwrap_or(0.0);
             Value::Object(vec![
-                ("index".to_owned(), Value::Int(i64::try_from(idx).unwrap_or(0))),
+                (
+                    "index".to_owned(),
+                    Value::Int(i64::try_from(idx).unwrap_or(0)),
+                ),
                 ("label".to_owned(), Value::Str(opt.clone())),
                 ("logit".to_owned(), Value::Float(f64::from(logit))),
-                ("calibrated_logit".to_owned(), Value::Float(f64::from(cal_logit))),
+                (
+                    "calibrated_logit".to_owned(),
+                    Value::Float(f64::from(cal_logit)),
+                ),
                 ("probability".to_owned(), Value::Float(f64::from(prob))),
-                ("bits_hex".to_owned(), Value::Str(format!("{:08x}", logit.to_bits()))),
+                (
+                    "bits_hex".to_owned(),
+                    Value::Str(format!("{:08x}", logit.to_bits())),
+                ),
             ])
         })
         .collect();
     let escalate = dec.verdict == DecisionVerdict::Abstain;
     let mut fields = vec![
         ("type".to_owned(), Value::Str(q.kind.as_str().to_owned())),
-        ("verdict".to_owned(), Value::Str(dec.verdict.as_str().to_owned())),
+        (
+            "verdict".to_owned(),
+            Value::Str(dec.verdict.as_str().to_owned()),
+        ),
         ("escalate".to_owned(), Value::Bool(escalate)),
         (
             "abstain_reason".to_owned(),
@@ -4440,7 +4457,10 @@ fn decision_to_json_fields(
             Value::Int(i64::try_from(dec.winner).unwrap_or(0)),
         ),
         ("winner".to_owned(), Value::Str(winner_label.to_owned())),
-        ("confidence".to_owned(), Value::Float(f64::from(dec.confidence))),
+        (
+            "confidence".to_owned(),
+            Value::Float(f64::from(dec.confidence)),
+        ),
         ("margin".to_owned(), Value::Float(f64::from(dec.margin))),
         ("entropy".to_owned(), Value::Float(f64::from(dec.entropy))),
     ];
@@ -4449,7 +4469,10 @@ fn decision_to_json_fields(
         fields.push(("probability_yes".to_owned(), Value::Float(f64::from(p_yes))));
     }
     if let Some(exp_score) = dec.expected_score {
-        fields.push(("expected_score".to_owned(), Value::Float(f64::from(exp_score))));
+        fields.push((
+            "expected_score".to_owned(),
+            Value::Float(f64::from(exp_score)),
+        ));
     }
     fields.push(("options".to_owned(), Value::Array(opts_val)));
     fields
@@ -4598,7 +4621,9 @@ fn cmd_decide(args: &[String]) -> Exit {
             options.iter().map(|s| (*s).to_owned()).collect()
         };
         if q_kind == QuestionKind::YesNo && opts_owned.len() != 2 {
-            return usage_err("--type yes_no requires exactly 2 --option values (or omit for no/yes)");
+            return usage_err(
+                "--type yes_no requires exactly 2 --option values (or omit for no/yes)",
+            );
         }
         if opts_owned.len() < 2
             || opts_owned.len() > DECIDE_OPTIONS_MAX
@@ -4644,13 +4669,7 @@ fn cmd_decide(args: &[String]) -> Exit {
     };
 
     let t0 = Instant::now();
-    let primary = match Scorer::open(
-        &kit_dir,
-        BestQ8::detect(),
-        threads,
-        daemon_mode,
-        socket_arg,
-    ) {
+    let primary = match Scorer::open(&kit_dir, BestQ8::detect(), threads, daemon_mode, socket_arg) {
         Ok(s) => s,
         Err(e) => return refuse_err(&e),
     };
@@ -4727,10 +4746,11 @@ fn cmd_decide(args: &[String]) -> Exit {
             min_margin,
         };
         let td1 = Instant::now();
-        let (deep_scored, deep_hit) = match deep.decide_set_cached(&specs, task, &content, deep_cal, None) {
-            Ok(pair) => pair,
-            Err(e) => return refuse_err(&format!("deep kit {e}")),
-        };
+        let (deep_scored, deep_hit) =
+            match deep.decide_set_cached(&specs, task, &content, deep_cal, None) {
+                Ok(pair) => pair,
+                Err(e) => return refuse_err(&format!("deep kit {e}")),
+            };
         scored = deep_scored;
         option_cache_hit = deep_hit;
         infer_ms += td1.elapsed().as_secs_f64() * 1000.0;
@@ -4791,7 +4811,10 @@ fn cmd_decide(args: &[String]) -> Exit {
             ("daemon".to_owned(), Value::Bool(active_is_daemon)),
             ("option_cache_hit".to_owned(), Value::Bool(option_cache_hit)),
             ("cascaded".to_owned(), Value::Bool(cascaded)),
-            ("temperature".to_owned(), Value::Float(f64::from(active_temp))),
+            (
+                "temperature".to_owned(),
+                Value::Float(f64::from(active_temp)),
+            ),
             (
                 "windows".to_owned(),
                 Value::Int(i64::try_from(scored.windows).unwrap_or(0)),
@@ -4810,7 +4833,10 @@ fn cmd_decide(args: &[String]) -> Exit {
                 Value::Str(overall_verdict.as_str().to_owned()),
             ));
             root_fields.push(("escalate".to_owned(), Value::Bool(scored.any_abstained)));
-            root_fields.push(("any_abstained".to_owned(), Value::Bool(scored.any_abstained)));
+            root_fields.push((
+                "any_abstained".to_owned(),
+                Value::Bool(scored.any_abstained),
+            ));
             let q_vals: Vec<Value> = owned_questions
                 .iter()
                 .zip(&scored.decisions)
@@ -4859,7 +4885,10 @@ fn cmd_decide(args: &[String]) -> Exit {
                 let prob = dec.probabilities.get(idx).copied().unwrap_or(0.0) * 100.0;
                 let logit = dec.logits.get(idx).copied().unwrap_or(0.0);
                 let mark = if idx == dec.winner { "*" } else { " " };
-                let _ = writeln!(out, "    {mark} [{idx}] {opt}: {prob:5.1}% (logit={logit:+.4})");
+                let _ = writeln!(
+                    out,
+                    "    {mark} [{idx}] {opt}: {prob:5.1}% (logit={logit:+.4})"
+                );
             }
         }
     }
@@ -4998,7 +5027,11 @@ fn cmd_manifest(args: &[String]) -> Exit {
     let clean = diff.is_clean(allow_removed);
 
     if as_json {
-        let _ = writeln!(io::stdout(), "{}", diff.to_json(allow_removed).to_json_string());
+        let _ = writeln!(
+            io::stdout(),
+            "{}",
+            diff.to_json(allow_removed).to_json_string()
+        );
     } else {
         let _ = write!(io::stdout(), "{}", diff.format_human(allow_removed));
     }
@@ -5264,45 +5297,43 @@ fn cmd_receipt(args: &[String]) -> Exit {
             )
         }
         receipt::ReceiptKind::Decide => {
-            let owned_questions: Vec<OwnedDecideQuestion> =
-                if let Some(q_path) = questions_json_arg {
-                    match parse_questions_json_file(q_path) {
-                        Ok(qs) => qs,
-                        Err(e) => return refuse_err(&e),
+            let owned_questions: Vec<OwnedDecideQuestion> = if let Some(q_path) = questions_json_arg
+            {
+                match parse_questions_json_file(q_path) {
+                    Ok(qs) => qs,
+                    Err(e) => return refuse_err(&e),
+                }
+            } else {
+                let Some(q) = question_arg.filter(|s| !s.is_empty()) else {
+                    return usage_err(
+                        "decide receipt verify requires --questions-json FILE or --question/--option",
+                    );
+                };
+                let opts_owned: Vec<String> =
+                    if option_args.is_empty() && q_kind == QuestionKind::YesNo {
+                        vec!["no".to_owned(), "yes".to_owned()]
+                    } else {
+                        option_args.iter().map(|s| (*s).to_owned()).collect()
+                    };
+                let rubric_scores = if let Some(csv) = rubric_scores_arg {
+                    match parse_rubric_scores_csv(csv) {
+                        Ok(sv) if sv.len() == opts_owned.len() => Some(sv),
+                        Ok(_) => {
+                            return usage_err("--rubric-scores count must match --option count");
+                        }
+                        Err(e) => return usage_err(&e),
                     }
                 } else {
-                    let Some(q) = question_arg.filter(|s| !s.is_empty()) else {
-                        return usage_err(
-                            "decide receipt verify requires --questions-json FILE or --question/--option",
-                        );
-                    };
-                    let opts_owned: Vec<String> =
-                        if option_args.is_empty() && q_kind == QuestionKind::YesNo {
-                            vec!["no".to_owned(), "yes".to_owned()]
-                        } else {
-                            option_args.iter().map(|s| (*s).to_owned()).collect()
-                        };
-                    let rubric_scores = if let Some(csv) = rubric_scores_arg {
-                        match parse_rubric_scores_csv(csv) {
-                            Ok(sv) if sv.len() == opts_owned.len() => Some(sv),
-                            Ok(_) => {
-                                return usage_err(
-                                    "--rubric-scores count must match --option count",
-                                );
-                            }
-                            Err(e) => return usage_err(&e),
-                        }
-                    } else {
-                        None
-                    };
-                    vec![OwnedDecideQuestion {
-                        id: "q0".to_owned(),
-                        kind: q_kind,
-                        question: q.to_owned(),
-                        options: opts_owned,
-                        rubric_scores,
-                    }]
+                    None
                 };
+                vec![OwnedDecideQuestion {
+                    id: "q0".to_owned(),
+                    kind: q_kind,
+                    question: q.to_owned(),
+                    options: opts_owned,
+                    rubric_scores,
+                }]
+            };
             let opt_slices: Vec<Vec<&str>> = owned_questions
                 .iter()
                 .map(|q| q.options.iter().map(String::as_str).collect())
@@ -5338,11 +5369,11 @@ fn cmd_receipt(args: &[String]) -> Exit {
                 abstain_below: expected.abstain_below_bits.map(f32::from_bits),
                 min_margin: expected.min_margin_bits.map(f32::from_bits),
             };
-            let (scored, _) =
-                match loaded.decide_set_cached(&specs, task_arg, &content, cal, None) {
-                    Ok(pair) => pair,
-                    Err(e) => return refuse_err(&format!("re-execution refused: {e}")),
-                };
+            let (scored, _) = match loaded.decide_set_cached(&specs, task_arg, &content, cal, None)
+            {
+                Ok(pair) => pair,
+                Err(e) => return refuse_err(&format!("re-execution refused: {e}")),
+            };
             receipt::DecisionReceipt::for_decide(
                 loaded.identity_bytes(),
                 actual_sums,
@@ -5365,7 +5396,10 @@ fn cmd_receipt(args: &[String]) -> Exit {
         let obj = Value::Object(vec![
             ("verified".to_owned(), Value::Bool(true)),
             ("zero_ulp_exact".to_owned(), Value::Bool(true)),
-            ("kind".to_owned(), Value::Str(expected.kind.name().to_owned())),
+            (
+                "kind".to_owned(),
+                Value::Str(expected.kind.name().to_owned()),
+            ),
             (
                 "receipt_digest".to_owned(),
                 Value::Str(receipt::hex_32(&expected.receipt_digest)),

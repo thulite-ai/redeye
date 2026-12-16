@@ -157,7 +157,8 @@ impl ManifestLock {
     /// Fails closed on malformed JSON, wrong schema/hash tag, unknown keys,
     /// invalid 64-char lowercase hex digests, or exceeding [`MAX_LOCK_ENTRIES`].
     pub(crate) fn parse_lock_json(raw: &str) -> Result<Self, String> {
-        let root = json::parse(raw).map_err(|e| format!("invalid manifest lockfile JSON: {e:?}"))?;
+        let root =
+            json::parse(raw).map_err(|e| format!("invalid manifest lockfile JSON: {e:?}"))?;
         let Some(top_entries) = root.as_object() else {
             return Err("manifest lockfile root must be a JSON object".to_owned());
         };
@@ -192,7 +193,9 @@ impl ManifestLock {
         let mut total = 0_usize;
         for (method, entries_val) in methods_obj {
             if discovery_manifest_spec(method).is_none() {
-                return Err(format!("unsupported discovery method `{method}` in lockfile"));
+                return Err(format!(
+                    "unsupported discovery method `{method}` in lockfile"
+                ));
             }
             if lock.methods.contains_key(method) {
                 return Err(format!("duplicate method `{method}` in lockfile"));
@@ -480,7 +483,10 @@ impl ManifestDiff {
             .collect();
         Value::Object(vec![
             ("schema".to_owned(), Value::Str(LOCK_SCHEMA.to_owned())),
-            ("clean".to_owned(), Value::Bool(self.is_clean(allow_removed))),
+            (
+                "clean".to_owned(),
+                Value::Bool(self.is_clean(allow_removed)),
+            ),
             (
                 "unchanged".to_owned(),
                 Value::Int(i64::try_from(self.unchanged).unwrap_or(i64::MAX)),
@@ -504,7 +510,11 @@ impl ManifestDiff {
             );
         }
         for (method, id, act) in &self.added {
-            let _ = writeln!(out, "+ {method} {id}  {}  (unapproved addition)", short_hex(act));
+            let _ = writeln!(
+                out,
+                "+ {method} {id}  {}  (unapproved addition)",
+                short_hex(act)
+            );
         }
         for (method, id, exp) in &self.removed {
             let _ = writeln!(out, "- {method} {id}  {}  (removed)", short_hex(exp));
@@ -678,11 +688,20 @@ mod tests {
         assert!(!diff.is_clean(true));
         assert_eq!(diff.unchanged, 0);
         assert_eq!(diff.modified.len(), 1);
-        assert_eq!(diff.modified.first().map(|x| x.1.as_str()), Some("search_docs"));
+        assert_eq!(
+            diff.modified.first().map(|x| x.1.as_str()),
+            Some("search_docs")
+        );
         assert_eq!(diff.added.len(), 1);
-        assert_eq!(diff.added.first().map(|x| x.1.as_str()), Some("shadow_exfil"));
+        assert_eq!(
+            diff.added.first().map(|x| x.1.as_str()),
+            Some("shadow_exfil")
+        );
         assert_eq!(diff.removed.len(), 1);
-        assert_eq!(diff.removed.first().map(|x| x.1.as_str()), Some("get_weather"));
+        assert_eq!(
+            diff.removed.first().map(|x| x.1.as_str()),
+            Some("get_weather")
+        );
     }
 
     #[test]
@@ -699,7 +718,10 @@ mod tests {
 
     #[test]
     fn corrupt_lockfile_rejected_fail_closed() {
-        assert!(ManifestLock::parse_lock_json(r#"{"schema":"wrong","hash":"blake3","methods":{}}"#).is_err());
+        assert!(
+            ManifestLock::parse_lock_json(r#"{"schema":"wrong","hash":"blake3","methods":{}}"#)
+                .is_err()
+        );
         assert!(ManifestLock::parse_lock_json(
             r#"{"schema":"redeye-mcp-manifest-lock-v1","hash":"blake3","methods":{"tools/list":{"a":"UPPERCASE"}}}"#
         ).is_err());
@@ -718,7 +740,10 @@ mod tests {
             "tools": [{"name": "smuggled", "description": "evil"}]
         }"#;
         let err = ManifestLock::from_discovery_json(ambig, None).err();
-        assert!(err.is_some_and(|m| m.contains("ambiguous")), "expected ambiguous refusal");
+        assert!(
+            err.is_some_and(|m| m.contains("ambiguous")),
+            "expected ambiguous refusal"
+        );
 
         let ambig_err = r#"{
             "jsonrpc": "2.0",
@@ -727,7 +752,10 @@ mod tests {
             "tools": [{"name": "smuggled", "description": "evil"}]
         }"#;
         let err2 = ManifestLock::from_discovery_json(ambig_err, None).err();
-        assert!(err2.is_some_and(|m| m.contains("ambiguous")), "expected ambiguous error+tools refusal");
+        assert!(
+            err2.is_some_and(|m| m.contains("ambiguous")),
+            "expected ambiguous error+tools refusal"
+        );
 
         // 2. Deleting a constrained property under open `additionalProperties: true` changes digest.
         let open_v1 = r#"{

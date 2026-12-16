@@ -142,7 +142,11 @@ impl DriftSentinel {
     /// Rejection wealth threshold for `epoch` (`(200 << epoch) * WEALTH_SCALE`).
     #[must_use]
     pub const fn threshold_for_epoch(epoch: u32) -> u128 {
-        let shift = if epoch < MAX_EPOCHS { epoch } else { MAX_EPOCHS };
+        let shift = if epoch < MAX_EPOCHS {
+            epoch
+        } else {
+            MAX_EPOCHS
+        };
         (BASE_THRESHOLD_MULTIPLE << shift).saturating_mul(WEALTH_SCALE)
     }
 

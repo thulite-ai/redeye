@@ -852,8 +852,16 @@ fn score_question_set_joint_shares_context_supports_typed_questions_calibration_
     )
     .unwrap();
     assert_eq!(
-        base_serial.decisions[1].logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-        single.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        base_serial.decisions[1]
+            .logits
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        single
+            .logits
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
     );
     // Rubric returns finite expected_score in [0.0, 3.0]; YesNo/Choice have None.
     assert!(base_serial.decisions[0].expected_score.is_none());
@@ -928,8 +936,9 @@ fn score_question_set_joint_shares_context_supports_typed_questions_calibration_
     );
 
     // Pre-encoded PreparedQuestionSet must be 0-ULP bit-for-bit identical to cold scoring.
-    let prepared = redeye_model::encoder_text::prepare_question_set_joint(&bound, &tok, &specs, &Serial)
-        .unwrap();
+    let prepared =
+        redeye_model::encoder_text::prepare_question_set_joint(&bound, &tok, &specs, &Serial)
+            .unwrap();
     let from_prepared = redeye_model::encoder_text::score_prepared_question_set_joint(
         &bound,
         &tok,

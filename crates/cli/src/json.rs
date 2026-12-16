@@ -134,10 +134,8 @@ impl Value {
                 Ok(())
             }
             Value::Object(entries) => {
-                let mut sorted: Vec<(&str, &Value)> = entries
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v))
-                    .collect();
+                let mut sorted: Vec<(&str, &Value)> =
+                    entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
                 sorted.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
                 out.push('{');
                 for (i, (k, v)) in sorted.iter().enumerate() {

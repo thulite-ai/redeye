@@ -3049,7 +3049,10 @@ fn manifest_snapshot_diff_verify_cli_workflow() {
         String::from_utf8_lossy(&snap.stderr)
     );
     let lock_text = fs::read_to_string(&lock_path).unwrap();
-    assert!(lock_text.contains("\"redeye-mcp-manifest-lock-v1\""), "{lock_text}");
+    assert!(
+        lock_text.contains("\"redeye-mcp-manifest-lock-v1\""),
+        "{lock_text}"
+    );
     assert!(!lock_text.contains("Read-only documentation lookup"));
 
     // 2. Verify reordered canonical JSON matches cleanly (exit 0).
@@ -3092,7 +3095,11 @@ fn manifest_snapshot_diff_verify_cli_workflow() {
 
     // 4. Corrupt lockfile fails closed with exit 2.
     let bad_lock = dir.join("bad.lock.json");
-    fs::write(&bad_lock, r#"{"schema":"bad","hash":"blake3","methods":{}}"#).unwrap();
+    fs::write(
+        &bad_lock,
+        r#"{"schema":"bad","hash":"blake3","methods":{}}"#,
+    )
+    .unwrap();
     let refused = redeye_cmd()
         .args([
             "manifest",
@@ -3132,14 +3139,30 @@ fn decide_cli_usage_help_and_missing_options_refusal() {
 
     // Sharpening temperature (< 1.0) -> usage exit 64
     let sharp = redeye_cmd()
-        .args(["decide", "--question", "q", "--type", "yes_no", "--temperature", "0.5"])
+        .args([
+            "decide",
+            "--question",
+            "q",
+            "--type",
+            "yes_no",
+            "--temperature",
+            "0.5",
+        ])
         .output()
         .unwrap();
     assert_eq!(sharp.status.code(), Some(64));
 
     // Out-of-range abstain threshold -> usage exit 64
     let bad_abs = redeye_cmd()
-        .args(["decide", "--question", "q", "--type", "yes_no", "--abstain-below", "1.5"])
+        .args([
+            "decide",
+            "--question",
+            "q",
+            "--type",
+            "yes_no",
+            "--abstain-below",
+            "1.5",
+        ])
         .output()
         .unwrap();
     assert_eq!(bad_abs.status.code(), Some(64));

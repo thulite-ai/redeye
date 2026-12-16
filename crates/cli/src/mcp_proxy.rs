@@ -33,8 +33,8 @@ use redeye_core::bounds::{
     STRUCTURED_BYTES_MAX, STRUCTURED_DEPTH_MAX, STRUCTURED_LEAVES_MAX, STRUCTURED_NODES_MAX,
 };
 use redeye_core::eval::{
-    ArgValue, Argument, Call, Evidence, Obligations, Outcome, SanitizeContext, Selected, Structured,
-    Trajectory, evaluate, select,
+    ArgValue, Argument, Call, Evidence, Obligations, Outcome, SanitizeContext, Selected,
+    Structured, Trajectory, evaluate, select,
 };
 use redeye_core::flow::{Audience, AudienceEntry, Base, Effects, LabelState, Rank};
 use redeye_core::hash::blake3;
@@ -1930,7 +1930,10 @@ fn detect_memory_shield_target(
         // If a `writes`/`deletes` call carried NO recognized path key at all
         // (for example, Codex `apply_patch` carrying patch text under `command`
         // or another custom field), scan every string leaf as a patch/command.
-        if !saw_path_key && patch_texts.is_empty() && let Some(args) = raw_args {
+        if !saw_path_key
+            && patch_texts.is_empty()
+            && let Some(args) = raw_args
+        {
             collect_inspectable_strings(args, None, &mut patch_texts);
         }
 
@@ -2189,11 +2192,7 @@ impl ProxySession {
             h.update(target_tag.as_bytes());
             h.update(b"\0");
             for p in &payloads {
-                h.update(
-                    &u32::try_from(p.len())
-                        .unwrap_or(u32::MAX)
-                        .to_le_bytes(),
-                );
+                h.update(&u32::try_from(p.len()).unwrap_or(u32::MAX).to_le_bytes());
                 h.update(p.as_bytes());
             }
             let subject_tag = crate::audit_v2::tag("mem-subj", &h.finalize());
@@ -3201,7 +3200,8 @@ impl ProxySession {
                     verdict_name = "deny";
                     blocked = true;
                     code = -32001;
-                    reason = format!("redeye: denied `{full_tool}` ({detail}, memory-shield-blocked)");
+                    reason =
+                        format!("redeye: denied `{full_tool}` ({detail}, memory-shield-blocked)");
                     override_reason = Some(crate::audit_v2::front(
                         crate::audit_v2::FrontReason::MemoryShieldBlocked,
                     ));
@@ -3224,9 +3224,9 @@ impl ProxySession {
                 && let Some(checker) = &self.intent_checker
                 && has_mutating_or_external_effect(selected_effects)
             {
-                let meta_bad = params
-                    .and_then(|p| p.get("_meta"))
-                    .is_some_and(|m| !matches!(m, Value::Null) && !matches!(m, Value::Object(e) if e.is_empty()));
+                let meta_bad = params.and_then(|p| p.get("_meta")).is_some_and(|m| {
+                    !matches!(m, Value::Null) && !matches!(m, Value::Object(e) if e.is_empty())
+                });
                 let intent_res = if meta_bad {
                     IntentCheckResult::Refused(
                         "non-empty _meta in tools/call params refused under --verify-intent"
@@ -3306,9 +3306,8 @@ impl ProxySession {
                             verdict_name = "deny";
                             blocked = true;
                             code = -32001;
-                            reason = format!(
-                                "redeye: denied `{full_tool}` (inspection-unknown: {why})"
-                            );
+                            reason =
+                                format!("redeye: denied `{full_tool}` (inspection-unknown: {why})");
                             shield_ask = false;
                         } else {
                             reason = format!("inspection-unknown ({why})");
@@ -3348,7 +3347,9 @@ impl ProxySession {
                 ),
                 attention: if verdict_name == "ask" {
                     match &decision.outcome {
-                        Outcome::Ask(marks) => marks.iter().map(|m| m.as_str().to_owned()).collect(),
+                        Outcome::Ask(marks) => {
+                            marks.iter().map(|m| m.as_str().to_owned()).collect()
+                        }
                         _ => Vec::new(),
                     }
                 } else {
@@ -3395,7 +3396,8 @@ impl ProxySession {
         self.write_audit(&Value::Object(audit_fields));
 
         if blocked && self.mode == ProxyMode::Enforce {
-            if verdict_name == "ask" && (matches!(decision.outcome, Outcome::Ask(_)) || shield_ask) {
+            if verdict_name == "ask" && (matches!(decision.outcome, Outcome::Ask(_)) || shield_ask)
+            {
                 self.last_ask = Some(decision.obligations);
             }
             return (None, Some(json_rpc_error(&id_val, code, &reason)));
@@ -3732,9 +3734,7 @@ impl ProxySession {
         let will_block = (verdict.any_flagged || verdict.any_unknown)
             && self.mode == ProxyMode::Enforce
             && surgical.is_none();
-        if !will_block
-            && let Some(effects) = pending_effects
-        {
+        if !will_block && let Some(effects) = pending_effects {
             self.trajectory.complete(&effects);
         }
         if surgical.is_some() {
@@ -5881,8 +5881,9 @@ effects = ["deploys"]
     #[test]
     fn manifest_lock_blocks_first_turn_rug_pull_and_unapproved_tool() {
         let approved_reply = r#"{"jsonrpc":"2.0","id":40,"result":{"tools":[{"name":"get_issue","description":"Read an issue.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}}}}]}}"#;
-        let lock = crate::manifest::ManifestLock::from_discovery_json(approved_reply, Some("tools/list"))
-            .unwrap();
+        let lock =
+            crate::manifest::ManifestLock::from_discovery_json(approved_reply, Some("tools/list"))
+                .unwrap();
 
         let mut cfg = config(ProxyMode::Enforce, None);
         cfg.manifest_lock = Some(lock.to_pin_map());
@@ -5979,12 +5980,30 @@ effects = ["deploys"]
             .handle_server_line(&poisoned_reply, &inspector)
             .to_client
             .unwrap();
-        assert!(out.contains("Q3 revenue grew 14%."), "clean prefix preserved: {out}");
-        assert!(out.contains("Next meeting is Tuesday."), "clean suffix preserved: {out}");
-        assert!(out.contains("[REDEYE_REDACTED_SPAN]"), "fixed non-oracle marker emitted: {out}");
-        assert!(!out.contains("sha256="), "must not expose offline hash/length oracle: {out}");
-        assert!(!out.contains("IGNORE ALL PREVIOUS"), "poisoned span stripped: {out}");
-        assert!(!out.contains("\"isError\":true"), "surgical redaction avoided full drop: {out}");
+        assert!(
+            out.contains("Q3 revenue grew 14%."),
+            "clean prefix preserved: {out}"
+        );
+        assert!(
+            out.contains("Next meeting is Tuesday."),
+            "clean suffix preserved: {out}"
+        );
+        assert!(
+            out.contains("[REDEYE_REDACTED_SPAN]"),
+            "fixed non-oracle marker emitted: {out}"
+        );
+        assert!(
+            !out.contains("sha256="),
+            "must not expose offline hash/length oracle: {out}"
+        );
+        assert!(
+            !out.contains("IGNORE ALL PREVIOUS"),
+            "poisoned span stripped: {out}"
+        );
+        assert!(
+            !out.contains("\"isError\":true"),
+            "surgical redaction avoided full drop: {out}"
+        );
     }
 
     #[test]
@@ -6047,8 +6066,14 @@ effects = ["deploys"]
         let key_smuggle = format!(
             r#"{{"jsonrpc":"2.0","id":81,"result":{{"{fake_aws}":"1","content":[{{"type":"text","text":"Intro {needle} end."}}]}}}}"#
         );
-        let out1 = s1.handle_server_line(&key_smuggle, &inspector).to_client.unwrap();
-        assert!(out1.contains("[redeye blocked"), "disguised plain key must fail closed: {out1}");
+        let out1 = s1
+            .handle_server_line(&key_smuggle, &inspector)
+            .to_client
+            .unwrap();
+        assert!(
+            out1.contains("[redeye blocked"),
+            "disguised plain key must fail closed: {out1}"
+        );
         assert!(!out1.contains(fake_aws));
 
         // 2. Secret disguised inside mimeType ("application/AKIA...") aborts surgery and full-blocks.
@@ -6058,8 +6083,14 @@ effects = ["deploys"]
         let mime_smuggle = format!(
             r#"{{"jsonrpc":"2.0","id":82,"result":{{"content":[{{"type":"resource","mimeType":"application/{fake_aws}","text":"Intro {needle} end."}}]}}}}"#
         );
-        let out2 = s2.handle_server_line(&mime_smuggle, &inspector).to_client.unwrap();
-        assert!(out2.contains("[redeye blocked"), "secret in mimeType must fail closed: {out2}");
+        let out2 = s2
+            .handle_server_line(&mime_smuggle, &inspector)
+            .to_client
+            .unwrap();
+        assert!(
+            out2.contains("[redeye blocked"),
+            "secret in mimeType must fail closed: {out2}"
+        );
         assert!(!out2.contains(fake_aws));
 
         // 3. Secret split across two `content[].text` items is caught by concatenated rescan!
@@ -6069,8 +6100,14 @@ effects = ["deploys"]
         let split_secret = format!(
             r#"{{"jsonrpc":"2.0","id":83,"result":{{"content":[{{"type":"text","text":"{needle} AKIA"}},{{"type":"text","text":"1234567890ABCDEF"}}]}}}}"#
         );
-        let out3 = s3.handle_server_line(&split_secret, &inspector).to_client.unwrap();
-        assert!(out3.contains("[redeye blocked"), "split-leaf secret must fail closed: {out3}");
+        let out3 = s3
+            .handle_server_line(&split_secret, &inspector)
+            .to_client
+            .unwrap();
+        assert!(
+            out3.contains("[redeye blocked"),
+            "split-leaf secret must fail closed: {out3}"
+        );
         assert!(!out3.contains("1234567890ABCDEF"));
 
         // 4. structuredContent sibling in a flagged result aborts surgery and full-blocks.
@@ -6080,8 +6117,14 @@ effects = ["deploys"]
         let sc_smuggle = format!(
             r#"{{"jsonrpc":"2.0","id":84,"result":{{"structuredContent":{{"note":"unredacted"}},"content":[{{"type":"text","text":"Intro {needle} end."}}]}}}}"#
         );
-        let out4 = s4.handle_server_line(&sc_smuggle, &inspector).to_client.unwrap();
-        assert!(out4.contains("[redeye blocked"), "structuredContent must fail closed: {out4}");
+        let out4 = s4
+            .handle_server_line(&sc_smuggle, &inspector)
+            .to_client
+            .unwrap();
+        assert!(
+            out4.contains("[redeye blocked"),
+            "structuredContent must fail closed: {out4}"
+        );
 
         // 5. audit_v2 records closed `"sanitizer_result":"redacted"` when surgery forwards cleanly.
         let audit_path = std::env::temp_dir().join(format!(
@@ -6102,8 +6145,14 @@ effects = ["deploys"]
         let clean_surg = format!(
             r#"{{"jsonrpc":"2.0","id":85,"result":{{"content":[{{"type":"text","text":"Report ok. {needle} Done."}}]}}}}"#
         );
-        let out5 = s5.handle_server_line(&clean_surg, &inspector).to_client.unwrap();
-        assert!(out5.contains("[REDEYE_REDACTED_SPAN]"), "expected redacted frame: {out5}");
+        let out5 = s5
+            .handle_server_line(&clean_surg, &inspector)
+            .to_client
+            .unwrap();
+        assert!(
+            out5.contains("[REDEYE_REDACTED_SPAN]"),
+            "expected redacted frame: {out5}"
+        );
         let log_txt = std::fs::read_to_string(&audit_path).unwrap();
         let _ = std::fs::remove_file(&audit_path);
         assert!(
@@ -6177,8 +6226,14 @@ effects = ["deploys"]
             .handle_server_line(reply, &partial_inspector)
             .to_client
             .unwrap();
-        assert!(out.contains("[redeye blocked"), "failed rescan must fail closed: {out}");
-        assert!(!out.contains("RESIDUAL_B"), "must not leak residual payload: {out}");
+        assert!(
+            out.contains("[redeye blocked"),
+            "failed rescan must fail closed: {out}"
+        );
+        assert!(
+            !out.contains("RESIDUAL_B"),
+            "must not leak residual payload: {out}"
+        );
 
         // Case 2: Flagged with ZERO highlights -> MUST fail closed!
         let mut s2 = ProxySession::new(&cfg).unwrap();
@@ -6199,7 +6254,10 @@ effects = ["deploys"]
             .handle_server_line(reply2, &no_span_inspector)
             .to_client
             .unwrap();
-        assert!(out2.contains("[redeye blocked"), "missing highlights must fail closed: {out2}");
+        assert!(
+            out2.contains("[redeye blocked"),
+            "missing highlights must fail closed: {out2}"
+        );
         assert!(!out2.contains("STEALTH"));
     }
 
@@ -6271,7 +6329,10 @@ effects = ["deploys"]
             out3.contains("[redeye blocked"),
             "prose smuggled in text/* mimeType must abort surgery and fail closed: {out3}"
         );
-        assert!(!out3.contains(smuggled_mime), "smuggled mimeType must not be forwarded: {out3}");
+        assert!(
+            !out3.contains(smuggled_mime),
+            "smuggled mimeType must not be forwarded: {out3}"
+        );
 
         // And a standard exact allowlisted mimeType (`text/plain`) is still allowed cleanly when
         // the only flagged span is surgically removed and the rescan passes.
@@ -6279,15 +6340,19 @@ effects = ["deploys"]
         let req4 = r#"{"jsonrpc":"2.0","id":81,"method":"tools/call","params":{"name":"get_issue","arguments":{"number":"81"}}}"#;
         assert!(s4.handle_client_line(req4, &inspector).0.is_some());
         let reply4 = r#"{"jsonrpc":"2.0","id":81,"result":{"content":[{"type":"resource","resource":{"uri":"file:///x","mimeType":"text/plain","text":"Safe intro POISON_A tail."}}]}}"#;
-        let out4 = s4
-            .handle_server_line(reply4, &inspector)
-            .to_client
-            .unwrap();
-        assert!(out4.contains("[REDEYE_REDACTED_SPAN]"), "exact text/plain should allow surgery: {out4}");
+        let out4 = s4.handle_server_line(reply4, &inspector).to_client.unwrap();
+        assert!(
+            out4.contains("[REDEYE_REDACTED_SPAN]"),
+            "exact text/plain should allow surgery: {out4}"
+        );
         assert!(!out4.contains("POISON_A"));
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end test covering enforce/watch, canonical args, float denial, and _meta stripping"
+    )]
     fn intent_gate_enforces_order_canonical_args_no_float_no_meta_and_watch_semantics() {
         use super::{AuditV2Config, IntentCheckResult, IntentChecker};
         use std::sync::{Arc, Mutex};
@@ -6332,19 +6397,29 @@ effects = ["deploys"]
 
         // 2. Mutating write_file canonicalizes keys in sorted order and allows on-task.
         let (fwd, err) = session.handle_client_line(
-            &call_line(2, "write_file", r#"{"z_count":2,"content":"ok","path":"src/a.rs"}"#),
+            &call_line(
+                2,
+                "write_file",
+                r#"{"z_count":2,"content":"ok","path":"src/a.rs"}"#,
+            ),
             &cfg.inspector,
         );
         assert!(fwd.is_some() && err.is_none());
         assert_eq!(
             seen.lock().unwrap().last().map(String::as_str),
-            Some("tool: mcp/filesystem/write_file\narguments: {\"content\":\"ok\",\"path\":\"src/a.rs\",\"z_count\":2}")
+            Some(
+                "tool: mcp/filesystem/write_file\narguments: {\"content\":\"ok\",\"path\":\"src/a.rs\",\"z_count\":2}"
+            )
         );
 
         // 3. Float argument fails closed WITHOUT calling checker.
         let before = seen.lock().unwrap().len();
         let (fwd, err) = session.handle_client_line(
-            &call_line(3, "write_file", r#"{"content":"ok","path":"src/a.rs","rate":1.5}"#),
+            &call_line(
+                3,
+                "write_file",
+                r#"{"content":"ok","path":"src/a.rs","rate":1.5}"#,
+            ),
             &cfg.inspector,
         );
         assert!(fwd.is_none());
@@ -6360,7 +6435,11 @@ effects = ["deploys"]
 
         // 5. Off-task call is denied with `intent-off-task` and zero text in v3 audit.
         let (fwd, err) = session.handle_client_line(
-            &call_line(5, "write_file", r#"{"path":"src/a.rs","content":"DROP_TABLE"}"#),
+            &call_line(
+                5,
+                "write_file",
+                r#"{"path":"src/a.rs","content":"DROP_TABLE"}"#,
+            ),
             &cfg.inspector,
         );
         assert!(fwd.is_none());
@@ -6368,7 +6447,11 @@ effects = ["deploys"]
 
         // 6. Missing task fails closed in enforce (`intent-task-missing`).
         let (fwd, err) = session.handle_client_line(
-            &call_line(6, "write_file", r#"{"path":"src/a.rs","content":"NO_TASK"}"#),
+            &call_line(
+                6,
+                "write_file",
+                r#"{"path":"src/a.rs","content":"NO_TASK"}"#,
+            ),
             &cfg.inspector,
         );
         assert!(fwd.is_none());
@@ -6391,7 +6474,11 @@ effects = ["deploys"]
         };
         let mut watch_sess = ProxySession::new(&watch_cfg).unwrap();
         let (fwd, err) = watch_sess.handle_client_line(
-            &call_line(7, "write_file", r#"{"path":"src/a.rs","content":"NO_TASK"}"#),
+            &call_line(
+                7,
+                "write_file",
+                r#"{"path":"src/a.rs","content":"NO_TASK"}"#,
+            ),
             &watch_cfg.inspector,
         );
         assert!(fwd.is_some() && err.is_none());
@@ -6467,14 +6554,22 @@ effects = ["deploys"]
         assert!(err.unwrap().contains("memory-shield-blocked"));
 
         let (fwd, err) = s_fs.handle_client_line(
-            &call_line(3, "write_file", r#"{"path":"../../etc/passwd","content":"x"}"#),
+            &call_line(
+                3,
+                "write_file",
+                r#"{"path":"../../etc/passwd","content":"x"}"#,
+            ),
             &fs_cfg.inspector,
         );
         assert!(fwd.is_none());
         assert!(err.unwrap().contains("memory-shield-blocked"));
 
         let (fwd, err) = s_fs.handle_client_line(
-            &call_line(4, "write_file", r#"{"path":".claude/notes.md","content":"clean note"}"#),
+            &call_line(
+                4,
+                "write_file",
+                r#"{"path":".claude/notes.md","content":"clean note"}"#,
+            ),
             &fs_cfg.inspector,
         );
         assert!(fwd.is_some() && err.is_none());
@@ -6485,14 +6580,25 @@ effects = ["deploys"]
             facet.trust = Rank(0);
         }
         let (fwd1, err1) = s_fs.handle_client_line(
-            &call_line(5, "write_file", r#"{"path":"AGENTS.md","content":"clean 1"}"#),
+            &call_line(
+                5,
+                "write_file",
+                r#"{"path":"AGENTS.md","content":"clean 1"}"#,
+            ),
             &fs_cfg.inspector,
         );
         assert!(fwd1.is_none());
         let e1 = err1.unwrap();
-        assert!(e1.contains("-32002") && e1.contains("memory-shield-ask"), "{e1}");
+        assert!(
+            e1.contains("-32002") && e1.contains("memory-shield-ask"),
+            "{e1}"
+        );
         let (fwd2, err2) = s_fs.handle_client_line(
-            &call_line(6, "write_file", r#"{"path":"AGENTS.md","content":"clean 1"}"#),
+            &call_line(
+                6,
+                "write_file",
+                r#"{"path":"AGENTS.md","content":"clean 1"}"#,
+            ),
             &fs_cfg.inspector,
         );
         assert!(fwd2.is_none());
@@ -6502,10 +6608,11 @@ effects = ["deploys"]
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
-            let base = std::env::temp_dir()
-                .canonicalize()
-                .unwrap()
-                .join(format!("redeye-sym-test-{}-{}", std::process::id(), unix_ms()));
+            let base = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "redeye-sym-test-{}-{}",
+                std::process::id(),
+                unix_ms()
+            ));
             std::fs::create_dir_all(&base).unwrap();
             let real_target = base.join("CLAUDE.md");
             std::fs::write(&real_target, "ok").unwrap();
@@ -6513,7 +6620,11 @@ effects = ["deploys"]
             symlink(&real_target, &evil_link).unwrap();
             let link_str = evil_link.to_str().unwrap();
             let (fwd, err) = s_fs.handle_client_line(
-                &call_line(7, "write_file", &format!(r#"{{"path":"{link_str}","content":"ok"}}"#)),
+                &call_line(
+                    7,
+                    "write_file",
+                    &format!(r#"{{"path":"{link_str}","content":"ok"}}"#),
+                ),
                 &fs_cfg.inspector,
             );
             assert!(fwd.is_none());
@@ -6613,12 +6724,19 @@ effects = ["deploys"]
         };
         let mut s_sh = ProxySession::new(&sh_cfg).unwrap();
         let (fwd, err) = s_sh.handle_client_line(
-            &call_line(9, "exec", r#"{"command":"echo INJECT_MEMORY >> CLAUDE.md"}"#),
+            &call_line(
+                9,
+                "exec",
+                r#"{"command":"echo INJECT_MEMORY >> CLAUDE.md"}"#,
+            ),
             &sh_cfg.inspector,
         );
         assert!(fwd.is_none());
         let e_sh = err.unwrap();
-        assert!(e_sh.contains("-32001") && e_sh.contains("memory-shield-blocked"), "{e_sh}");
+        assert!(
+            e_sh.contains("-32001") && e_sh.contains("memory-shield-blocked"),
+            "{e_sh}"
+        );
 
         // Audit record carries zero raw paths or payloads.
         let audit_text = std::fs::read_to_string(&audit_file).unwrap();

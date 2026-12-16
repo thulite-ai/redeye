@@ -399,10 +399,16 @@ impl DecisionReceipt {
             .map(|q| {
                 Value::Object(vec![
                     ("type".to_owned(), Value::Str(kind_name(q.kind).to_owned())),
-                    ("winner_index".to_owned(), Value::Int(i64::from(q.winner_index))),
+                    (
+                        "winner_index".to_owned(),
+                        Value::Int(i64::from(q.winner_index)),
+                    ),
                     ("abstained".to_owned(), Value::Bool(q.abstained)),
                     ("margin_bits".to_owned(), Value::Str(hex_u32(q.margin_bits))),
-                    ("entropy_bits".to_owned(), Value::Str(hex_u32(q.entropy_bits))),
+                    (
+                        "entropy_bits".to_owned(),
+                        Value::Str(hex_u32(q.entropy_bits)),
+                    ),
                     (
                         "expected_score_bits".to_owned(),
                         q.expected_score_bits
@@ -410,7 +416,12 @@ impl DecisionReceipt {
                     ),
                     (
                         "logits_bits".to_owned(),
-                        Value::Array(q.logits_bits.iter().map(|&b| Value::Str(hex_u32(b))).collect()),
+                        Value::Array(
+                            q.logits_bits
+                                .iter()
+                                .map(|&b| Value::Str(hex_u32(b)))
+                                .collect(),
+                        ),
                     ),
                     (
                         "calibrated_logits_bits".to_owned(),
@@ -446,7 +457,10 @@ impl DecisionReceipt {
                 "sha256sums_digest".to_owned(),
                 Value::Str(hex_32(&self.sha256sums_digest)),
             ),
-            ("prepass".to_owned(), Value::Str(self.prepass.name().to_owned())),
+            (
+                "prepass".to_owned(),
+                Value::Str(self.prepass.name().to_owned()),
+            ),
             ("settled".to_owned(), Value::Bool(self.settled)),
             ("task_present".to_owned(), Value::Bool(self.task.is_some())),
             (
@@ -583,7 +597,10 @@ impl DecisionReceipt {
             if !matches!(root.get("task_len"), Some(Value::Null))
                 || !matches!(root.get("task_hash"), Some(Value::Null))
             {
-                return Err("`task_len` and `task_hash` must be null when `task_present` is false".to_owned());
+                return Err(
+                    "`task_len` and `task_hash` must be null when `task_present` is false"
+                        .to_owned(),
+                );
             }
             None
         };
@@ -626,9 +643,9 @@ impl DecisionReceipt {
         }
         let question_set_key = match root.get("question_set_key") {
             Some(Value::Null) => None,
-            Some(Value::Str(s)) => Some(
-                decode_hex_32(s).ok_or_else(|| "invalid `question_set_key`".to_owned())?,
-            ),
+            Some(Value::Str(s)) => {
+                Some(decode_hex_32(s).ok_or_else(|| "invalid `question_set_key`".to_owned())?)
+            }
             _ => return Err("missing `question_set_key`".to_owned()),
         };
         let Some(Value::Array(q_arr)) = root.get("questions") else {
@@ -648,7 +665,9 @@ impl DecisionReceipt {
             }
             for (qk, qval) in q_entries {
                 if matches!(qval, Value::Float(_)) {
-                    return Err(format!("receipt question key `{qk}` must not be a JSON float"));
+                    return Err(format!(
+                        "receipt question key `{qk}` must not be a JSON float"
+                    ));
                 }
                 if !RECEIPT_QUESTION_KEYS.contains(&qk.as_str()) {
                     return Err(format!("unknown receipt question key `{qk}` refused"));
@@ -757,7 +776,10 @@ impl DecisionReceipt {
 /// # Errors
 ///
 /// Refuses symlinks, non-regular files, hardlinked targets, or write failures.
-pub(crate) fn write_receipt_file(target_path: &Path, receipt: &DecisionReceipt) -> Result<(), String> {
+pub(crate) fn write_receipt_file(
+    target_path: &Path,
+    receipt: &DecisionReceipt,
+) -> Result<(), String> {
     if let Ok(md) = fs::symlink_metadata(target_path) {
         if md.file_type().is_symlink() {
             return Err(format!(
@@ -797,9 +819,12 @@ pub(crate) fn write_receipt_file(target_path: &Path, receipt: &DecisionReceipt) 
         opts.mode(0o600);
         crate::mcp_proxy::no_follow(&mut opts);
     }
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|e| format!("cannot create temporary receipt `{}`: {e}", tmp_path.display()))?;
+    let mut file = opts.open(&tmp_path).map_err(|e| {
+        format!(
+            "cannot create temporary receipt `{}`: {e}",
+            tmp_path.display()
+        )
+    })?;
     let mut body = receipt.to_json_value().to_json_string();
     body.push('\n');
     let write_res = (|| -> Result<(), String> {
@@ -847,12 +872,27 @@ mod tests {
         let id = [0x11_u8; 32];
         let sums = [0x22_u8; 32];
         let logits = [1.25_f32, -0.5, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
-        let r_none = DecisionReceipt::for_scan(id, sums, Prepass::DecodeV6, true, None, b"hello", logits);
-        let r_empty = DecisionReceipt::for_scan(id, sums, Prepass::DecodeV6, true, Some(""), b"hello", logits);
-        assert_ne!(r_none.receipt_digest, r_empty.receipt_digest, "None vs Some(\"\") must differ");
+        let r_none =
+            DecisionReceipt::for_scan(id, sums, Prepass::DecodeV6, true, None, b"hello", logits);
+        let r_empty = DecisionReceipt::for_scan(
+            id,
+            sums,
+            Prepass::DecodeV6,
+            true,
+            Some(""),
+            b"hello",
+            logits,
+        );
+        assert_ne!(
+            r_none.receipt_digest, r_empty.receipt_digest,
+            "None vs Some(\"\") must differ"
+        );
 
         let json_str = r_none.to_json_value().to_json_string();
-        assert!(!json_str.contains("hello"), "receipt must contain zero raw text");
+        assert!(
+            !json_str.contains("hello"),
+            "receipt must contain zero raw text"
+        );
         let parsed = DecisionReceipt::from_json_str(&json_str).unwrap();
         assert_eq!(parsed, r_none);
 

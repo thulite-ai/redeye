@@ -123,10 +123,16 @@ fn open_regular_0600(
 ) -> Result<File, String> {
     if let Ok(md) = fs::symlink_metadata(path) {
         if md.file_type().is_symlink() {
-            return Err(format!("refusing {label} `{}`: it is a symbolic link", path.display()));
+            return Err(format!(
+                "refusing {label} `{}`: it is a symbolic link",
+                path.display()
+            ));
         }
         if !md.is_file() {
-            return Err(format!("refusing {label} `{}`: v3 chaining requires a regular file", path.display()));
+            return Err(format!(
+                "refusing {label} `{}`: v3 chaining requires a regular file",
+                path.display()
+            ));
         }
     }
     let mut opts = OpenOptions::new();
@@ -143,12 +149,18 @@ fn open_regular_0600(
         .metadata()
         .map_err(|e| format!("cannot inspect {label} `{}`: {e}", path.display()))?;
     if !md.is_file() {
-        return Err(format!("refusing {label} `{}`: not a regular file", path.display()));
+        return Err(format!(
+            "refusing {label} `{}`: not a regular file",
+            path.display()
+        ));
     }
     #[cfg(unix)]
     {
         if md.nlink() != 1 {
-            return Err(format!("refusing {label} `{}`: must be a single-link file", path.display()));
+            return Err(format!(
+                "refusing {label} `{}`: must be a single-link file",
+                path.display()
+            ));
         }
         if md.mode() & 0o777 != 0o600 {
             file.set_permissions(fs::Permissions::from_mode(0o600))
@@ -177,7 +189,9 @@ fn canonical_non_chain_from_v2(v2_record: Value) -> Result<Vec<(String, Value)>,
             return Err("missing base audit field".to_owned());
         };
         if k != expected_key {
-            return Err(format!("unexpected v3 field order: got `{k}`, expected `{expected_key}`"));
+            return Err(format!(
+                "unexpected v3 field order: got `{k}`, expected `{expected_key}`"
+            ));
         }
         if idx == 0 {
             out.push(((*expected_key).to_owned(), Value::Str(SCHEMA_V3.to_owned())));
@@ -197,7 +211,9 @@ fn read_tip(tip_file: &mut File) -> Result<Option<(u64, [u8; 32])>, String> {
         return Ok(None);
     }
     if len != TIP_LEN as u64 {
-        return Err(format!("corrupt chain tip size ({len} bytes, expected {TIP_LEN})"));
+        return Err(format!(
+            "corrupt chain tip size ({len} bytes, expected {TIP_LEN})"
+        ));
     }
     tip_file
         .seek(SeekFrom::Start(0))
@@ -240,6 +256,10 @@ fn write_tip(tip_file: &mut File, seq: u64, hash: &[u8; 32], sync: bool) -> Resu
 /// Inspect and cryptographically check the final newline-terminated JSONL line
 /// of `log_file` so `.chain.tip` is always cross-checked against the log itself
 /// under the exclusive lock.
+#[allow(
+    clippy::too_many_lines,
+    reason = "parses and cryptographically verifies the final v3 record with explicit error contexts"
+)]
 fn read_last_complete_record(
     log_file: &mut File,
     log_path: &Path,
@@ -279,10 +299,17 @@ fn read_last_complete_record(
     };
     let line = std::str::from_utf8(line_bytes)
         .map_err(|_| format!("last line of `{}` is not valid UTF-8", log_path.display()))?;
-    let val = json::parse(line)
-        .map_err(|e| format!("last line of `{}` is invalid JSON: {e:?}", log_path.display()))?;
+    let val = json::parse(line).map_err(|e| {
+        format!(
+            "last line of `{}` is invalid JSON: {e:?}",
+            log_path.display()
+        )
+    })?;
     let Value::Object(entries) = val else {
-        return Err(format!("last line of `{}` must be a JSON object", log_path.display()));
+        return Err(format!(
+            "last line of `{}` must be a JSON object",
+            log_path.display()
+        ));
     };
     let expected_total = V2_KEYS.len().saturating_add(3);
     if entries.len() != expected_total {
@@ -324,15 +351,30 @@ fn read_last_complete_record(
     let seq = find_req("chain_seq")
         .and_then(Value::as_u64)
         .filter(|&s| s >= 1)
-        .ok_or_else(|| format!("last line of `{}` has invalid chain_seq", log_path.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "last line of `{}` has invalid chain_seq",
+                log_path.display()
+            )
+        })?;
     let prev_hash = find_req("prev_hash")
         .and_then(Value::as_str)
         .and_then(hex_decode_32)
-        .ok_or_else(|| format!("last line of `{}` has invalid prev_hash", log_path.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "last line of `{}` has invalid prev_hash",
+                log_path.display()
+            )
+        })?;
     let entry_hash = find_req("entry_hash")
         .and_then(Value::as_str)
         .and_then(hex_decode_32)
-        .ok_or_else(|| format!("last line of `{}` has invalid entry_hash", log_path.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "last line of `{}` has invalid entry_hash",
+                log_path.display()
+            )
+        })?;
     if compute_entry_hash(seq, &prev_hash, &non_chain) != entry_hash {
         return Err(format!(
             "last line of `{}` failed entry_hash check; refusing to extend tampered log",
@@ -370,7 +412,8 @@ pub(crate) fn append_v3_record(
             .map_err(|e| format!("cannot inspect `{}`: {e}", log_path.display()))?
             .len();
 
-        let mut tip_file = open_regular_0600(&tip_path, true, true, false, true, "audit chain tip")?;
+        let mut tip_file =
+            open_regular_0600(&tip_path, true, true, false, true, "audit chain tip")?;
         let tip_opt = read_tip(&mut tip_file)?;
         let (prev_seq, prev_hash) = if log_len == 0 {
             if let Some((seq, _)) = tip_opt
@@ -384,7 +427,8 @@ pub(crate) fn append_v3_record(
             }
             (0_u64, GENESIS_PREV_HASH)
         } else {
-            let (last_seq, last_hash) = read_last_complete_record(&mut log_file, log_path, log_len)?;
+            let (last_seq, last_hash) =
+                read_last_complete_record(&mut log_file, log_path, log_len)?;
             match tip_opt {
                 Some((seq, hash)) if seq == last_seq && hash == last_hash => (last_seq, last_hash),
                 None => {
@@ -514,8 +558,12 @@ pub(crate) fn verify_v3_log(log_path: &Path) -> Result<AuditVerifyReport, String
         }
     };
 
-    let text = std::str::from_utf8(complete_bytes)
-        .map_err(|_| format!("audit log `{}` contains non-UTF-8 bytes", log_path.display()))?;
+    let text = std::str::from_utf8(complete_bytes).map_err(|_| {
+        format!(
+            "audit log `{}` contains non-UTF-8 bytes",
+            log_path.display()
+        )
+    })?;
 
     let mut expected_seq = 1_u64;
     let mut expected_prev = GENESIS_PREV_HASH;
@@ -528,10 +576,11 @@ pub(crate) fn verify_v3_log(log_path: &Path) -> Result<AuditVerifyReport, String
             if zero_idx.saturating_add(1) == text.split('\n').count() {
                 break;
             }
-            return Err(format!("line {line_no}: unexpected blank line inside v3 chain"));
+            return Err(format!(
+                "line {line_no}: unexpected blank line inside v3 chain"
+            ));
         }
-        let val = json::parse(line)
-            .map_err(|e| format!("line {line_no}: invalid JSON: {e:?}"))?;
+        let val = json::parse(line).map_err(|e| format!("line {line_no}: invalid JSON: {e:?}"))?;
         let Value::Object(entries) = val else {
             return Err(format!("line {line_no}: record must be a JSON object"));
         };
@@ -629,7 +678,10 @@ pub(crate) fn verify_v3_log(log_path: &Path) -> Result<AuditVerifyReport, String
 fn open_regular_0600_readonly(path: &Path) -> Result<File, String> {
     if let Ok(md) = fs::symlink_metadata(path) {
         if md.file_type().is_symlink() {
-            return Err(format!("refusing `{}`: it is a symbolic link", path.display()));
+            return Err(format!(
+                "refusing `{}`: it is a symbolic link",
+                path.display()
+            ));
         }
         if !md.is_file() {
             return Err(format!("refusing `{}`: not a regular file", path.display()));
@@ -669,10 +721,16 @@ mod tests {
         );
         let v1 = vec![
             ("ts_unix_ms".to_owned(), Value::Int(seq_ms)),
-            ("direction".to_owned(), Value::Str("client->server".to_owned())),
+            (
+                "direction".to_owned(),
+                Value::Str("client->server".to_owned()),
+            ),
             ("mode".to_owned(), Value::Str("enforce".to_owned())),
             ("verdict".to_owned(), Value::Str("allow".to_owned())),
-            ("tool".to_owned(), Value::Str("mcp/github/get_issue".to_owned())),
+            (
+                "tool".to_owned(),
+                Value::Str("mcp/github/get_issue".to_owned()),
+            ),
             ("bytes".to_owned(), Value::Int(128)),
             ("elapsed_us".to_owned(), Value::Int(42)),
         ];
@@ -685,7 +743,10 @@ mod tests {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        std::env::temp_dir().join(format!("redeye-v3-{name}-{}-{nanos}.jsonl", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "redeye-v3-{name}-{}-{nanos}.jsonl",
+            std::process::id()
+        ))
     }
 
     fn cleanup(p: &Path) {
@@ -712,7 +773,8 @@ mod tests {
         // Appending one trailing partial line without '\n' is tolerated and flagged.
         {
             let mut f = OpenOptions::new().append(true).open(&log).unwrap();
-            f.write_all(b"{\"schema\":\"redeye-audit-v3\",\"truncated").unwrap();
+            f.write_all(b"{\"schema\":\"redeye-audit-v3\",\"truncated")
+                .unwrap();
         }
         let rep_partial = verify_v3_log(&log).unwrap();
         assert_eq!(rep_partial.records, 3);
@@ -724,7 +786,10 @@ mod tests {
         let tampered = raw.replacen("1700000000002", "1700000000099", 1);
         fs::write(&log, tampered).unwrap();
         let err = verify_v3_log(&log).unwrap_err();
-        assert!(err.contains("line 2") && err.contains("entry_hash mismatch"), "unexpected err: {err}");
+        assert!(
+            err.contains("line 2") && err.contains("entry_hash mismatch"),
+            "unexpected err: {err}"
+        );
 
         cleanup(&log);
     }
@@ -761,7 +826,10 @@ mod tests {
         // P0 #1: Non-empty newline-free replacement ("wiped") MUST refuse, never verify as 0 records!
         fs::write(&log, b"wiped").unwrap();
         let err = verify_v3_log(&log).unwrap_err();
-        assert!(err.contains("no complete newline-terminated"), "unexpected err: {err}");
+        assert!(
+            err.contains("no complete newline-terminated"),
+            "unexpected err: {err}"
+        );
         cleanup(&log);
 
         // P1 #4: Simulate crash right after appending seq=2 before `.chain.tip` updated from seq=1.
@@ -782,7 +850,10 @@ mod tests {
         let first_line = format!("{}\n", all_lines.lines().next().unwrap());
         fs::write(&log, first_line).unwrap();
         let fork_err = append_v3_record(&log, sample_v2(1_700_000_000_004), false).unwrap_err();
-        assert!(fork_err.contains("disagrees with audit log"), "unexpected err: {fork_err}");
+        assert!(
+            fork_err.contains("disagrees with audit log"),
+            "unexpected err: {fork_err}"
+        );
 
         cleanup(&log);
     }

@@ -335,7 +335,10 @@ fn every_format_and_size_has_one_byte_and_one_name() {
             "redeye-e-380m"
         ]
     );
-    assert_eq!(ModelTier::ALL.map(ModelTier::byte), [1, 2, 9, 10, 11, 12, 13]);
+    assert_eq!(
+        ModelTier::ALL.map(ModelTier::byte),
+        [1, 2, 9, 10, 11, 12, 13]
+    );
     assert_eq!(
         ModelTier::ALL.map(ModelTier::name),
         [

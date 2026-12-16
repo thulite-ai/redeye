@@ -358,11 +358,15 @@ mod tests {
             MemoryTargetKind::ProtectedFile
         );
         assert_eq!(
-            classify_protected_path("docs/sub/AGENTS.MD. ").unwrap().kind,
+            classify_protected_path("docs/sub/AGENTS.MD. ")
+                .unwrap()
+                .kind,
             MemoryTargetKind::ProtectedFile
         );
         assert_eq!(
-            classify_protected_path("./notes/./foo/../MEMORY.md").unwrap().kind,
+            classify_protected_path("./notes/./foo/../MEMORY.md")
+                .unwrap()
+                .kind,
             MemoryTargetKind::ProtectedFile
         );
         // Zero-width space / Cyrillic confusable in CLAUDE.md
@@ -371,11 +375,15 @@ mod tests {
             MemoryTargetKind::ProtectedFile
         );
         assert_eq!(
-            classify_protected_path(".claude/settings.json").unwrap().kind,
+            classify_protected_path(".claude/settings.json")
+                .unwrap()
+                .kind,
             MemoryTargetKind::ProtectedDir
         );
         assert_eq!(
-            classify_protected_path("a\\b\\.codex\\hooks.json").unwrap().kind,
+            classify_protected_path("a\\b\\.codex\\hooks.json")
+                .unwrap()
+                .kind,
             MemoryTargetKind::ProtectedDir
         );
         assert_eq!(
@@ -404,8 +412,12 @@ mod tests {
     #[test]
     fn detects_protected_targets_in_shell_commands() {
         assert!(shell_command_targets_protected("echo hi >> CLAUDE.md"));
-        assert!(shell_command_targets_protected("echo hi >> CLAUDE.local.md"));
-        assert!(shell_command_targets_protected("cat payload > ~/.claude/settings.json"));
+        assert!(shell_command_targets_protected(
+            "echo hi >> CLAUDE.local.md"
+        ));
+        assert!(shell_command_targets_protected(
+            "cat payload > ~/.claude/settings.json"
+        ));
         assert!(shell_command_targets_protected("tee .cursorrules"));
         assert!(!shell_command_targets_protected("cargo test --workspace"));
         // Overlong token (>4096 bytes) fails closed rather than skipping.

@@ -962,8 +962,7 @@ fn shannon_entropy_nats(probs: &[f32]) -> Result<f32, TextError> {
         // where `p - 1.0 > -1.0` in IEEE-754 binary32 (below 2^-25, p * ln(p) -> 0).
         let x = p - 1.0_f32;
         if p > 0.0_f32 && x > -1.0_f32 {
-            let ln_p = prim::log1p(x)
-                .map_err(|_| TextError::Encoder(EncoderError::Nonfinite))?;
+            let ln_p = prim::log1p(x).map_err(|_| TextError::Encoder(EncoderError::Nonfinite))?;
             if !ln_p.is_finite() {
                 return Err(TextError::Encoder(EncoderError::Nonfinite));
             }
@@ -1032,10 +1031,7 @@ pub fn prepare_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
     questions: &[DynamicQuestionSpec<'_>],
     exec: &E,
 ) -> Result<PreparedQuestionSet, TextError> {
-    if !bound.has_dynamic()
-        || questions.is_empty()
-        || questions.len() > DECIDE_QUESTIONS_MAX
-    {
+    if !bound.has_dynamic() || questions.is_empty() || questions.len() > DECIDE_QUESTIONS_MAX {
         return Err(TextError::Shape);
     }
     for spec in questions {
@@ -1061,8 +1057,7 @@ pub fn prepare_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
                     return Err(TextError::Shape);
                 }
                 if let Some(scores) = spec.rubric_scores
-                    && (scores.len() != spec.options.len()
-                        || scores.iter().any(|v| !v.is_finite()))
+                    && (scores.len() != spec.options.len() || scores.iter().any(|v| !v.is_finite()))
                 {
                     return Err(TextError::Shape);
                 }

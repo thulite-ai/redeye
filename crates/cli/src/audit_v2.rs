@@ -58,7 +58,9 @@ impl AuditSchema {
             "v1" => Ok(AuditSchema::V1),
             "v2" => Ok(AuditSchema::V2),
             "v3" => Ok(AuditSchema::V3),
-            other => Err(format!("invalid --audit-schema `{other}` (expected v1|v2|v3)")),
+            other => Err(format!(
+                "invalid --audit-schema `{other}` (expected v1|v2|v3)"
+            )),
         }
     }
 

@@ -236,7 +236,10 @@ impl CausalReport {
         });
 
         Value::Object(vec![
-            ("causal_status".to_owned(), Value::Str(self.status.to_owned())),
+            (
+                "causal_status".to_owned(),
+                Value::Str(self.status.to_owned()),
+            ),
             (
                 "incomplete_reason".to_owned(),
                 self.incomplete_reason
@@ -415,7 +418,9 @@ where
                     let start = snap_char_start(raw, h.raw.start);
                     let end = snap_char_end(raw, h.raw.end);
                     let q_idx = question_index(h.question);
-                    if start < end && raw.get(start..end).is_some_and(|s| !s.is_empty()) && q_idx < 3
+                    if start < end
+                        && raw.get(start..end).is_some_and(|s| !s.is_empty())
+                        && q_idx < 3
                     {
                         results.push(CausalSpanResult {
                             span_index: idx,
@@ -479,7 +484,12 @@ where
     let mut extra_scores = 0_usize;
     for &(orig, start, end, _, q_idx) in eligible.iter().take(selected_len) {
         let Some((masked, _)) = replace_intervals_with_marker(raw, &[(start, end)]) else {
-            return CausalReport::incomplete("counterfactual_error", confound, extra_scores, results);
+            return CausalReport::incomplete(
+                "counterfactual_error",
+                confound,
+                extra_scores,
+                results,
+            );
         };
         if masked.len() > INPUT_BYTES {
             return CausalReport::incomplete(
@@ -491,7 +501,12 @@ where
         }
         extra_scores = extra_scores.saturating_add(1);
         let Ok(cf) = score_fn(&masked) else {
-            return CausalReport::incomplete("counterfactual_error", confound, extra_scores, results);
+            return CausalReport::incomplete(
+                "counterfactual_error",
+                confound,
+                extra_scores,
+                results,
+            );
         };
         if !cf.settled {
             return CausalReport::incomplete(
@@ -571,8 +586,8 @@ where
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use redeye_core::prepass::RawSpan;
     use crate::render::QuestionScore;
+    use redeye_core::prepass::RawSpan;
 
     fn fake_score(inst_logit: f32, inst_ppm: u32, settled: bool, flagged: bool) -> ScoreOutput {
         let mut all_logits = [0.0_f32; 11];
@@ -614,12 +629,22 @@ mod tests {
             flagged_secrets: false,
             unsettled: !settled,
             flagged,
-            triggers: if flagged { vec!["instructions"] } else { Vec::new() },
+            triggers: if flagged {
+                vec!["instructions"]
+            } else {
+                Vec::new()
+            },
             verdict_detail: "test".to_owned(),
         }
     }
 
-    fn hl(question: &'static str, start: usize, end: usize, peak_ppm: u32, source: SpanSource) -> MappedHighlight {
+    fn hl(
+        question: &'static str,
+        start: usize,
+        end: usize,
+        peak_ppm: u32,
+        source: SpanSource,
+    ) -> MappedHighlight {
         MappedHighlight {
             question,
             raw: RawSpan { start, end, source },

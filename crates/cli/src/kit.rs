@@ -1016,7 +1016,10 @@ const OPTION_CACHE_MAX: usize = 64;
 type OptionCache = Mutex<Vec<([u8; 32], Arc<PreparedQuestionSet>)>>;
 
 /// Canonical domain-separated BLAKE3 key for one `(card_digest, questions)` schema.
-pub(crate) fn question_set_cache_key(card_digest: &[u8; 32], questions: &[DynamicQuestionSpec<'_>]) -> [u8; 32] {
+pub(crate) fn question_set_cache_key(
+    card_digest: &[u8; 32],
+    questions: &[DynamicQuestionSpec<'_>],
+) -> [u8; 32] {
     let mut h = Blake3Hasher::new();
     h.update(b"REDEYE-DECIDE-OPT-CACHE-V1\0");
     h.update(card_digest);
@@ -1078,8 +1081,8 @@ pub(crate) fn read_decide_temperature(dir: &Path) -> Result<f32, String> {
     }
     let bytes = read_regular_file(&path).map_err(|e| format!("cannot read decide.json: {e}"))?;
     verify_pinned_file_in_sha256sums(dir, "decide.json", &bytes)?;
-    let raw = core::str::from_utf8(&bytes)
-        .map_err(|_| "decide.json is not valid UTF-8".to_owned())?;
+    let raw =
+        core::str::from_utf8(&bytes).map_err(|_| "decide.json is not valid UTF-8".to_owned())?;
     let val = crate::json::parse(raw).map_err(|e| format!("invalid decide.json: {e:?}"))?;
     let temp_f64 = match val.get("temperature") {
         Some(crate::json::Value::Float(f)) => *f,
@@ -1128,8 +1131,8 @@ pub(crate) fn read_drift_config(dir: &Path) -> Result<DriftConfig, String> {
     }
     let bytes = read_regular_file(&path).map_err(|e| format!("cannot read drift.json: {e}"))?;
     verify_pinned_file_in_sha256sums(dir, "drift.json", &bytes)?;
-    let raw = core::str::from_utf8(&bytes)
-        .map_err(|_| "drift.json is not valid UTF-8".to_owned())?;
+    let raw =
+        core::str::from_utf8(&bytes).map_err(|_| "drift.json is not valid UTF-8".to_owned())?;
     let val = crate::json::parse(raw).map_err(|e| format!("invalid drift.json: {e:?}"))?;
     if val.get("schema").and_then(crate::json::Value::as_str) != Some("redeye-drift-v1") {
         return Err("drift.json schema must be `redeye-drift-v1`".to_owned());
@@ -1141,7 +1144,9 @@ pub(crate) fn read_drift_config(dir: &Path) -> Result<DriftConfig, String> {
                 let n = v
                     .as_u64()
                     .and_then(|x| u32::try_from(x).ok())
-                    .ok_or_else(|| format!("drift.json `{field}` must be an integer in 1..=999999"))?;
+                    .ok_or_else(|| {
+                        format!("drift.json `{field}` must be an integer in 1..=999999")
+                    })?;
                 if n == 0 || n >= 1_000_000 {
                     return Err(format!("drift.json `{field}` out of range 1..=999999: {n}"));
                 }
@@ -1195,8 +1200,8 @@ pub(crate) fn read_intent_config(dir: &Path) -> Result<Option<IntentConfig>, Str
     }
     let bytes = read_regular_file(&path).map_err(|e| format!("cannot read intent.json: {e}"))?;
     verify_pinned_file_in_sha256sums(dir, "intent.json", &bytes)?;
-    let raw = core::str::from_utf8(&bytes)
-        .map_err(|_| "intent.json is not valid UTF-8".to_owned())?;
+    let raw =
+        core::str::from_utf8(&bytes).map_err(|_| "intent.json is not valid UTF-8".to_owned())?;
     let val = crate::json::parse(raw).map_err(|e| format!("invalid intent.json: {e:?}"))?;
     if val.get("schema").and_then(crate::json::Value::as_str) != Some("redeye-intent-v1") {
         return Err("intent.json schema must be `redeye-intent-v1`".to_owned());
@@ -1214,20 +1219,26 @@ pub(crate) fn read_intent_config(dir: &Path) -> Result<Option<IntentConfig>, Str
         .and_then(|v| u32::try_from(v).ok())
         .ok_or_else(|| "intent.json missing integer `off_task_cut_ppm`".to_owned())?;
     if cut == 0 || cut >= 1_000_000 {
-        return Err(format!("intent.json `off_task_cut_ppm` out of range 1..=999999: {cut}"));
+        return Err(format!(
+            "intent.json `off_task_cut_ppm` out of range 1..=999999: {cut}"
+        ));
     }
     let parse_f32 = |field: &str, default: f32| -> Result<f32, String> {
         match val.get(field) {
             None | Some(crate::json::Value::Null) => Ok(default),
             Some(crate::json::Value::Float(f)) => {
-                #[allow(clippy::cast_possible_truncation, reason = "binary32 calibration scalar")]
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "binary32 calibration scalar"
+                )]
                 let out = *f as f32;
                 if !out.is_finite() {
                     return Err(format!("intent.json `{field}` must be finite"));
                 }
                 Ok(out)
             }
-            Some(crate::json::Value::Int(n)) => {
+            Some(crate::json::Value::Int(n)) =>
+            {
                 #[allow(clippy::cast_precision_loss, reason = "binary32 calibration scalar")]
                 Ok(*n as f32)
             }
@@ -2098,9 +2109,7 @@ impl LoadedKit {
                                 (None, None) => true,
                                 (Some(a), Some(b)) => {
                                     a.len() == b.len()
-                                        && a.iter()
-                                            .zip(b)
-                                            .all(|(x, y)| x.to_bits() == y.to_bits())
+                                        && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
                                 }
                                 _ => false,
                             }
