@@ -1032,7 +1032,8 @@ fn hook_claude_code_install_task_persistence_and_enforce() {
         .unwrap();
     assert_eq!(proxy_bad_combo.status.code(), Some(64));
 
-    // kit fetch pure-curl command MUST include --create-dirs for nested encoder/ files.
+    // kit fetch pure-curl command MUST include --create-dirs for nested encoder/ files,
+    // default aliases resolve to the latest 0.2.1 kits, and immutable 0.2.0 kits stay fetchable.
     let kf = redeye_cmd()
         .args(["kit", "fetch", "150m"])
         .output()
@@ -1040,9 +1041,31 @@ fn hook_claude_code_install_task_persistence_and_enforce() {
     assert_eq!(kf.status.code(), Some(0));
     let kf_out = String::from_utf8(kf.stdout).unwrap();
     assert!(
-        kf_out.contains("--create-dirs"),
-        "kit fetch curl command must include --create-dirs: {kf_out}"
+        kf_out.contains("--create-dirs") && kf_out.contains("thulite/redeye-e-150m-0.2.1"),
+        "kit fetch 150m must point to redeye-e-150m-0.2.1 with --create-dirs: {kf_out}"
     );
+    let kf_tiny = redeye_cmd()
+        .args(["kit", "fetch", "tiny"])
+        .output()
+        .unwrap();
+    assert_eq!(kf_tiny.status.code(), Some(0));
+    assert!(
+        String::from_utf8(kf_tiny.stdout)
+            .unwrap()
+            .contains("thulite/redeye-e-25m-0.2.1")
+    );
+    for legacy in ["redeye-e-150m-0.2", "redeye-e-25m-0.2"] {
+        let kf_leg = redeye_cmd()
+            .args(["kit", "fetch", legacy])
+            .output()
+            .unwrap();
+        assert_eq!(kf_leg.status.code(), Some(0));
+        let leg_out = String::from_utf8(kf_leg.stdout).unwrap();
+        assert!(
+            leg_out.contains(&format!("thulite/{legacy}")),
+            "immutable {legacy} kit must remain fetchable: {leg_out}"
+        );
+    }
 
     // Unwritable --audit on mcp-proxy MUST fail fast (exit 2) before spawning child!
     let bad_audit = dir.join("not-a-dir-file");
