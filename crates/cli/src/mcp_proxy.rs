@@ -764,6 +764,8 @@ pub(crate) struct ProxyConfig {
 #[derive(Clone, Debug)]
 pub(crate) struct AuditV2Config {
     pub host: crate::audit_v2::HostKind,
+    /// Closed audit schema (`V2` default or opt-in hash-chained `V3`).
+    pub schema: crate::audit_v2::AuditSchema,
     /// The kit's digest (hex), when a kit inspects.
     pub kit_digest: Option<String>,
     /// The session's tag (`None`: one is made for this process).
@@ -788,10 +790,18 @@ impl AuditV2Config {
         };
         Self {
             host,
+            schema: crate::audit_v2::AuditSchema::V2,
             kit_digest: None,
             session_tag: Some(tag),
             seq_start: 0,
         }
+    }
+
+    /// Select `V2` or opt-in hash-chained `V3`.
+    #[must_use]
+    pub(crate) fn with_schema(mut self, schema: crate::audit_v2::AuditSchema) -> Self {
+        self.schema = schema;
+        self
     }
 }
 
@@ -862,8 +872,10 @@ pub(crate) struct ProxySession {
     /// a host that completes them itself on a correlated success
     /// (`PostToolUse`).
     last_dispatched: Option<Vec<Name>>,
-    /// The v2 writer's context (`None`: v1 records).
+    /// The v2/v3 writer's context (`None`: v1 records).
     audit_ctx: Option<crate::audit_v2::AuditContext>,
+    /// Active closed schema (`V2` or `V3`).
+    audit_schema: crate::audit_v2::AuditSchema,
     /// The session's label when the frame now being handled arrived.
     audit_before: crate::audit_v2::FacetView,
     /// What the frame's handler knows beyond its v1 words, taken by the
@@ -1718,6 +1730,10 @@ impl ProxySession {
             audit_failed: Cell::new(false),
             last_dispatched: None,
             audit_before: crate::audit_v2::FacetView::of(&trajectory.label, &trajectory.reserved),
+            audit_schema: cfg
+                .audit_v2
+                .as_ref()
+                .map_or(crate::audit_v2::AuditSchema::V1, |v2| v2.schema),
             audit_ctx: cfg.audit_v2.as_ref().map(|v2| {
                 crate::audit_v2::AuditContext::new(
                     v2.host,
@@ -1890,15 +1906,21 @@ impl ProxySession {
                 crate::audit_v2::record(ctx, &fields, &facts)
             }
         };
-        let written = open_audit_append(path, "audit log").and_then(|mut file| {
-            writeln!(file, "{}", stamped.to_json_string())
-                .map_err(|e| format!("audit write failed on `{}`: {e}", path.display()))?;
-            if self.require_audit {
-                file.sync_data()
-                    .map_err(|e| format!("audit sync failed on `{}`: {e}", path.display()))?;
-            }
-            Ok(())
-        });
+        let written = if self.audit_schema == crate::audit_v2::AuditSchema::V3
+            && self.audit_ctx.is_some()
+        {
+            crate::audit_v3::append_v3_record(path, stamped, self.require_audit)
+        } else {
+            open_audit_append(path, "audit log").and_then(|mut file| {
+                writeln!(file, "{}", stamped.to_json_string())
+                    .map_err(|e| format!("audit write failed on `{}`: {e}", path.display()))?;
+                if self.require_audit {
+                    file.sync_data()
+                        .map_err(|e| format!("audit sync failed on `{}`: {e}", path.display()))?;
+                }
+                Ok(())
+            })
+        };
         if let Err(e) = written {
             self.audit_failed.set(true);
             let _ = writeln!(io::stderr().lock(), "redeye mcp-proxy: {e}");

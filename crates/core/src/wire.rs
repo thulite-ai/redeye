@@ -71,11 +71,17 @@ pub enum DigestTag {
     ModelIdentity = 0x63,
     /// The weight-bearing fields of the same description, and no other.
     ModelWeights = 0x64,
+    /// A tamper-evident `redeye-audit-v3` BLAKE3 hash-chain record.
+    AuditV3Chain = 0x6C,
+    /// A zero-text 0-ULP decision reproducibility receipt.
+    DecisionReceipt = 0x6D,
+    /// Raw input bytes (content or task) bound inside a decision receipt.
+    ReceiptInput = 0x6E,
 }
 
 impl DigestTag {
     /// Every tag, ascending by byte.
-    pub const ALL: [DigestTag; 11] = [
+    pub const ALL: [DigestTag; 14] = [
         DigestTag::PolicySource,
         DigestTag::PolicyIr,
         DigestTag::Facet,
@@ -87,6 +93,9 @@ impl DigestTag {
         DigestTag::PromptLayout,
         DigestTag::ModelIdentity,
         DigestTag::ModelWeights,
+        DigestTag::AuditV3Chain,
+        DigestTag::DecisionReceipt,
+        DigestTag::ReceiptInput,
     ];
 }
 

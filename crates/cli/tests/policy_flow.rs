@@ -245,6 +245,16 @@ fn audit_text_needs_the_v1_schema() {
         "--no-model",
         "--audit-schema",
         "v3",
+        "--audit-text",
+        "--",
+        "true",
+    ]);
+    assert_eq!(out.status.code(), Some(64));
+    let out = run(&[
+        "mcp-proxy",
+        "--no-model",
+        "--audit-schema",
+        "v9",
         "--",
         "true",
     ]);

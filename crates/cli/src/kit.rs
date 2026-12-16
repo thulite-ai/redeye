@@ -318,7 +318,13 @@ fn required_pinned_files(dir: &Path) -> [&'static str; 5] {
 
 /// Optional runtime files: when present in the kit directory, `SHA256SUMS`
 /// must pin them too.
-pub(crate) const OPTIONAL_PINNED_FILES: [&str; 2] = ["xray.safetensors", "xray.json"];
+pub(crate) const OPTIONAL_PINNED_FILES: [&str; 5] = [
+    "xray.safetensors",
+    "xray.json",
+    "decide.json",
+    "drift.json",
+    "intent.json",
+];
 
 /// Read `path` only after verifying it is a regular file, so a FIFO,
 /// directory, socket, or device is refused immediately without blocking.
@@ -1000,7 +1006,7 @@ const OPTION_CACHE_MAX: usize = 64;
 type OptionCache = Mutex<Vec<([u8; 32], Arc<PreparedQuestionSet>)>>;
 
 /// Canonical domain-separated BLAKE3 key for one `(card_digest, questions)` schema.
-fn question_set_cache_key(card_digest: &[u8; 32], questions: &[DynamicQuestionSpec<'_>]) -> [u8; 32] {
+pub(crate) fn question_set_cache_key(card_digest: &[u8; 32], questions: &[DynamicQuestionSpec<'_>]) -> [u8; 32] {
     let mut h = Blake3Hasher::new();
     h.update(b"REDEYE-DECIDE-OPT-CACHE-V1\0");
     h.update(card_digest);
@@ -1086,6 +1092,139 @@ pub(crate) fn read_decide_temperature(dir: &Path) -> Result<f32, String> {
         ));
     }
     Ok(temp)
+}
+
+/// Pinned observational null rates (`drift.json`, verified against `SHA256SUMS`)
+/// for the daemon's anytime-valid integer Ville e-process sentinel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DriftConfig {
+    /// Pinned null alarm rate in ppm (`1..=999_999`) for settled `SCORE` calls.
+    pub alarm_p0_ppm: Option<u32>,
+    /// Pinned null abstention rate in ppm (`1..=999_999`) for settled `DECIDE` calls.
+    pub abstain_p0_ppm: Option<u32>,
+}
+
+/// Read optional `SHA256SUMS`-pinned `drift.json` null rates for observational
+/// drift monitoring. Absent file yields unpinned streams; tampered or invalid
+/// files refuse cleanly.
+///
+/// # Errors
+///
+/// Refuses tampered, unreadable, non-JSON, or out-of-range (`0` or `>= 1_000_000`) rates.
+pub(crate) fn read_drift_config(dir: &Path) -> Result<DriftConfig, String> {
+    let path = dir.join("drift.json");
+    if !path.is_file() {
+        return Ok(DriftConfig::default());
+    }
+    let bytes = read_regular_file(&path).map_err(|e| format!("cannot read drift.json: {e}"))?;
+    verify_pinned_file_in_sha256sums(dir, "drift.json", &bytes)?;
+    let raw = core::str::from_utf8(&bytes)
+        .map_err(|_| "drift.json is not valid UTF-8".to_owned())?;
+    let val = crate::json::parse(raw).map_err(|e| format!("invalid drift.json: {e:?}"))?;
+    if val.get("schema").and_then(crate::json::Value::as_str) != Some("redeye-drift-v1") {
+        return Err("drift.json schema must be `redeye-drift-v1`".to_owned());
+    }
+    let parse_ppm = |field: &str| -> Result<Option<u32>, String> {
+        match val.get(field) {
+            None | Some(crate::json::Value::Null) => Ok(None),
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .and_then(|x| u32::try_from(x).ok())
+                    .ok_or_else(|| format!("drift.json `{field}` must be an integer in 1..=999999"))?;
+                if n == 0 || n >= 1_000_000 {
+                    return Err(format!("drift.json `{field}` out of range 1..=999999: {n}"));
+                }
+                Ok(Some(n))
+            }
+        }
+    };
+    Ok(DriftConfig {
+        alarm_p0_ppm: parse_ppm("alarm_p0_ppm")?,
+        abstain_p0_ppm: parse_ppm("abstain_p0_ppm")?,
+    })
+}
+
+/// Pinned calibration for the active intent-bound outgoing `tools/call` gate
+/// (`intent.json`, verified against `SHA256SUMS`).
+#[allow(dead_code, reason = "wired into mcp-proxy --verify-intent in next commit")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct IntentConfig {
+    /// Calibrated `off_task` (`A2[10]`) alarm threshold in ppm (`1..=999_999`).
+    pub off_task_cut_ppm: u32,
+    /// Never-sharpening temperature (`>= 1.0`).
+    pub temperature: f32,
+    /// Platt bias term applied as `(raw_logit / temperature) + bias`.
+    pub bias: f32,
+    /// Explicit polarity confirmation: must be `true` (high logit means off-task).
+    pub high_means_off_task: bool,
+}
+
+/// Read optional `SHA256SUMS`-pinned `intent.json` for `mcp-proxy --verify-intent`.
+///
+/// # Errors
+///
+/// Refuses tampered, invalid, or wrong-polarity `intent.json`.
+#[allow(dead_code, reason = "wired into mcp-proxy --verify-intent in next commit")]
+pub(crate) fn read_intent_config(dir: &Path) -> Result<Option<IntentConfig>, String> {
+    let path = dir.join("intent.json");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bytes = read_regular_file(&path).map_err(|e| format!("cannot read intent.json: {e}"))?;
+    verify_pinned_file_in_sha256sums(dir, "intent.json", &bytes)?;
+    let raw = core::str::from_utf8(&bytes)
+        .map_err(|_| "intent.json is not valid UTF-8".to_owned())?;
+    let val = crate::json::parse(raw).map_err(|e| format!("invalid intent.json: {e:?}"))?;
+    if val.get("schema").and_then(crate::json::Value::as_str) != Some("redeye-intent-v1") {
+        return Err("intent.json schema must be `redeye-intent-v1`".to_owned());
+    }
+    let high_means_off_task = matches!(
+        val.get("high_means_off_task"),
+        Some(crate::json::Value::Bool(true))
+    );
+    if !high_means_off_task {
+        return Err("intent.json must explicitly set `high_means_off_task: true`".to_owned());
+    }
+    let cut = val
+        .get("off_task_cut_ppm")
+        .and_then(crate::json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| "intent.json missing integer `off_task_cut_ppm`".to_owned())?;
+    if cut == 0 || cut >= 1_000_000 {
+        return Err(format!("intent.json `off_task_cut_ppm` out of range 1..=999999: {cut}"));
+    }
+    let parse_f32 = |field: &str, default: f32| -> Result<f32, String> {
+        match val.get(field) {
+            None | Some(crate::json::Value::Null) => Ok(default),
+            Some(crate::json::Value::Float(f)) => {
+                #[allow(clippy::cast_possible_truncation, reason = "binary32 calibration scalar")]
+                let out = *f as f32;
+                if !out.is_finite() {
+                    return Err(format!("intent.json `{field}` must be finite"));
+                }
+                Ok(out)
+            }
+            Some(crate::json::Value::Int(n)) => {
+                #[allow(clippy::cast_precision_loss, reason = "binary32 calibration scalar")]
+                Ok(*n as f32)
+            }
+            _ => Err(format!("intent.json `{field}` must be numeric")),
+        }
+    };
+    let temperature = parse_f32("temperature", 1.0)?;
+    if !temperature.is_finite() || temperature < 1.0 {
+        return Err(format!(
+            "intent.json `temperature` must be finite and >= 1.0, got {temperature}"
+        ));
+    }
+    let bias = parse_f32("bias", 0.0)?;
+    Ok(Some(IntentConfig {
+        off_task_cut_ppm: cut,
+        temperature,
+        bias,
+        high_means_off_task,
+    }))
 }
 
 pub(crate) struct LoadedKit {
@@ -1806,6 +1945,53 @@ impl LoadedKit {
     /// Refuses tampered, unreadable, non-JSON, or sharpening (`< 1.0`) `decide.json`.
     pub(crate) fn decide_temperature(&self) -> Result<f32, String> {
         read_decide_temperature(&self.dir)
+    }
+
+    /// Read optional `SHA256SUMS`-pinned observational drift null rates (`drift.json`).
+    ///
+    /// # Errors
+    ///
+    /// Refuses tampered or invalid `drift.json`.
+    pub(crate) fn drift_config(&self) -> Result<DriftConfig, String> {
+        read_drift_config(&self.dir)
+    }
+
+    /// Read optional `SHA256SUMS`-pinned `intent.json` calibration for `--verify-intent`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses tampered or invalid `intent.json`.
+    #[allow(dead_code, reason = "wired into mcp-proxy --verify-intent in next commit")]
+    pub(crate) fn intent_config(&self) -> Result<Option<IntentConfig>, String> {
+        read_intent_config(&self.dir)
+    }
+
+    /// Whether a settled `SCORE` logit vector alarmed on `instructions` or `secrets`
+    /// under the kit's card `Watch` cut (used solely by the daemon's observational
+    /// drift sentinel).
+    #[must_use]
+    pub(crate) fn is_watch_alarm_bits(&self, logit_bits: &[u32; ALL_LOGITS]) -> bool {
+        let v1 = [
+            f32::from_bits(logit_bits[0]),
+            f32::from_bits(logit_bits[1]),
+            f32::from_bits(logit_bits[2]),
+        ];
+        judge_v1(
+            &self.cuts(),
+            v1,
+            true,
+            0,
+            false,
+            self.prepass_kind.name(),
+            OperatingProfile::Watch,
+        )
+        .is_ok_and(|o| o.flagged)
+    }
+
+    /// Raw 32-byte model identity digest.
+    #[must_use]
+    pub(crate) fn identity_bytes(&self) -> [u8; 32] {
+        *self.card.identity().as_bytes()
     }
 
     /// Score `1..=DECIDE_QUESTIONS_MAX` typed dynamic policy questions (`YesNo`,

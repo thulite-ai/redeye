@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod audit_v2;
+mod audit_v3;
 mod bench;
 mod bench_compare;
 mod bench_shrink;
@@ -29,6 +30,7 @@ mod mcp_proxy;
 mod packs;
 mod policy;
 mod policy_prove;
+mod receipt;
 mod render;
 
 #[cfg(test)]
@@ -314,6 +316,8 @@ fn run(args: &[String]) -> Exit {
         "kit" => cmd_kit(rest),
         "daemon" => cmd_daemon(rest),
         "policy" => cmd_policy(rest),
+        "audit" => cmd_audit(rest),
+        "receipt" => cmd_receipt(rest),
         "explain-flow" => cmd_explain_flow(rest),
         _ => {
             let _ = write!(io::stderr().lock(), "{USAGE}");
@@ -347,6 +351,7 @@ fn cmd_scan(args: &[String]) -> Exit {
     let mut json_out = false;
     let mut color = ColorMode::Auto;
     let mut prepass_arg: Option<Prepass> = None;
+    let mut receipt_arg: Option<&str> = None;
 
     let mut i = 0_usize;
     while let Some(arg) = args.get(i).map(String::as_str) {
@@ -376,6 +381,7 @@ fn cmd_scan(args: &[String]) -> Exit {
                         "  --threads N            Encoder worker threads 1..=16 (default 1; same bits for every N)\n",
                         "  --daemon MODE          off (default) | auto (daemon if its socket exists) | require\n",
                         "  --socket PATH          Daemon socket (default $XDG_RUNTIME_DIR/redeye/v1.sock)\n",
+                        "  --receipt PATH         Write a zero-text 0-ULP reproducibility receipt (0600)\n",
                         "  --json                 Emit structured JSON\n",
                         "  --no-color             Disable ANSI color (--color auto|always|never)\n\n",
                         "examples:\n",
@@ -405,6 +411,10 @@ fn cmd_scan(args: &[String]) -> Exit {
             },
             "--socket" => match next_arg(args, &mut i, arg) {
                 Ok(v) => socket = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--receipt" => match next_arg(args, &mut i, arg) {
+                Ok(v) => receipt_arg = Some(v),
                 Err(e) => return usage_err(&e),
             },
             "--task" => match next_arg(args, &mut i, arg) {
@@ -478,6 +488,9 @@ fn cmd_scan(args: &[String]) -> Exit {
         return usage_err(
             "--profile and --threshold require a model kit (omit --no-model or run `redeye kit fetch`)",
         );
+    }
+    if no_model && receipt_arg.is_some() {
+        return usage_err("--receipt requires a verified model kit (cannot combine with --no-model)");
     }
 
     let (label, content) = match read_bounded_utf8_interactive(file, INPUT_BYTES) {
@@ -588,6 +601,7 @@ fn cmd_scan(args: &[String]) -> Exit {
         Ok(b) => b,
         Err(e) => return refuse_err(&e),
     };
+    let mut active_kit_dir = dir.clone();
     let t_load = Instant::now();
     let mut loaded = match Scorer::open(&dir, backend, threads, daemon_mode, socket) {
         Ok(k) => k,
@@ -658,6 +672,7 @@ fn cmd_scan(args: &[String]) -> Exit {
                     deep_scored.keep_vetoes_of(&scored);
                     scored = deep_scored;
                     loaded = Scorer::Local(Box::new(deep_kit));
+                    active_kit_dir = deep_dir;
                     cascaded = true;
                 }
             }
@@ -670,6 +685,29 @@ fn cmd_scan(args: &[String]) -> Exit {
         Ok(s) => s,
         Err(e) => return refuse_err(&e),
     };
+    if let Some(rcpt_path) = receipt_arg {
+        if supplemental.is_some() {
+            return refuse_err(
+                "--receipt cannot be combined with a supplemental --prepass override; use the kit's pinned prepass",
+            );
+        }
+        let sums_digest = match receipt::hash_sha256sums_file(&active_kit_dir) {
+            Ok(d) => d,
+            Err(e) => return refuse_err(&e),
+        };
+        let rcpt = receipt::DecisionReceipt::for_scan(
+            loaded.identity_bytes(),
+            sums_digest,
+            loaded.prepass_kind(),
+            scored.settled,
+            task,
+            content.as_bytes(),
+            scored.all_logits,
+        );
+        if let Err(e) = receipt::write_receipt_file(std::path::Path::new(rcpt_path), &rcpt) {
+            return refuse_err(&e);
+        }
+    }
     let load_ms = load_dur.as_secs_f64() * 1_000.0;
     let infer_ms = infer_dur.as_secs_f64() * 1_000.0;
     let elapsed_us =
@@ -826,6 +864,7 @@ fn cmd_xray(args: &[String]) -> Exit {
     let mut json_out = false;
     let mut color = ColorMode::Auto;
     let mut prepass_arg: Option<Prepass> = None;
+    let mut receipt_arg: Option<&str> = None;
 
     let mut i = 0_usize;
     while let Some(arg) = args.get(i).map(String::as_str) {
@@ -881,6 +920,10 @@ fn cmd_xray(args: &[String]) -> Exit {
             },
             "--socket" => match next_arg(args, &mut i, arg) {
                 Ok(v) => socket = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--receipt" => match next_arg(args, &mut i, arg) {
+                Ok(v) => receipt_arg = Some(v),
                 Err(e) => return usage_err(&e),
             },
             "--task" => match next_arg(args, &mut i, arg) {
@@ -1015,6 +1058,29 @@ fn cmd_xray(args: &[String]) -> Exit {
         Ok(s) => s,
         Err(e) => return refuse_err(&e),
     };
+    if let Some(rcpt_path) = receipt_arg {
+        if supplemental.is_some() {
+            return refuse_err(
+                "--receipt cannot be combined with a supplemental --prepass override; use the kit's pinned prepass",
+            );
+        }
+        let sums_digest = match receipt::hash_sha256sums_file(&dir) {
+            Ok(d) => d,
+            Err(e) => return refuse_err(&e),
+        };
+        let rcpt = receipt::DecisionReceipt::for_scan(
+            loaded.identity_bytes(),
+            sums_digest,
+            loaded.prepass_kind(),
+            scored.settled,
+            task,
+            content.as_bytes(),
+            scored.all_logits,
+        );
+        if let Err(e) = receipt::write_receipt_file(std::path::Path::new(rcpt_path), &rcpt) {
+            return refuse_err(&e);
+        }
+    }
     let (highlights, xray_note) = match analysis.highlights {
         Some(h) => (h, None),
         None => (
@@ -1321,9 +1387,9 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     if require_audit && audit_path.is_none() {
         return usage_err("--require-audit needs --audit FILE");
     }
-    if audit_text && audit_schema == audit_v2::AuditSchema::V2 {
+    if audit_text && audit_schema.is_closed() {
         return usage_err(
-            "--audit-text writes tool text, which the zero-text v2 schema never carries; pass --audit-schema v1 with it",
+            "--audit-text writes tool text, which the zero-text v2/v3 schemas never carry; pass --audit-schema v1 with it",
         );
     }
 
@@ -1480,13 +1546,13 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
         inspector,
         audit_session_id: None,
         require_audit,
-        audit_v2: (audit_schema == audit_v2::AuditSchema::V2).then(|| {
+        audit_v2: audit_schema.is_closed().then(|| {
             let host = if http {
                 audit_v2::HostKind::McpHttp
             } else {
                 audit_v2::HostKind::McpStdio
             };
-            let mut v2 = mcp_proxy::AuditV2Config::new(host, None);
+            let mut v2 = mcp_proxy::AuditV2Config::new(host, None).with_schema(audit_schema);
             v2.kit_digest = kit_digest;
             v2
         }),
@@ -1913,7 +1979,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
         .saturating_mul(4);
-    let audit_v2_on = audit_schema == audit_v2::AuditSchema::V2;
+    let audit_v2_on = audit_schema.is_closed();
     if audit_v2_on && action != "install" {
         let ir = load_hook_policy(policy_path).or_else(|_| packs::base_ir());
         if let Ok(ir) = ir {
@@ -2149,6 +2215,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     require_audit,
                     audit_v2: audit_v2_on.then(|| mcp_proxy::AuditV2Config {
                         host: hook::hook_host(),
+                        schema: audit_schema,
                         kit_digest: None,
                         session_tag: Some(hook::hook_session_tag(session_id)),
                         seq_start: hook_seq_start.saturating_add(2),
@@ -4208,6 +4275,7 @@ fn cmd_decide(args: &[String]) -> Exit {
     let mut fail_on_abstain = false;
     let mut daemon_mode = DaemonMode::Off;
     let mut socket_arg: Option<&str> = None;
+    let mut receipt_arg: Option<&str> = None;
     let mut threads: usize = 1;
     let mut as_json = false;
 
@@ -4285,6 +4353,10 @@ fn cmd_decide(args: &[String]) -> Exit {
             },
             "--socket" => match next_arg(args, &mut i, arg) {
                 Ok(val) => socket_arg = Some(val),
+                Err(e) => return usage_err(&e),
+            },
+            "--receipt" => match next_arg(args, &mut i, arg) {
+                Ok(val) => receipt_arg = Some(val),
                 Err(e) => return usage_err(&e),
             },
             "--threads" => match next_arg(args, &mut i, arg).and_then(exec::parse_threads) {
@@ -4421,6 +4493,10 @@ fn cmd_decide(args: &[String]) -> Exit {
     let mut infer_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let mut active_tier_name = primary.tier().name().to_owned();
     let mut active_identity = primary.identity_hex();
+    let mut active_identity_bytes = primary.identity_bytes();
+    let mut active_card_digest = primary.card_digest_bytes();
+    let mut active_prepass = primary.prepass_kind();
+    let mut active_kit_dir = kit_dir.clone();
     let mut active_backend = primary.backend_name().to_owned();
     let mut active_is_daemon = primary.is_remote();
     let mut active_temp = primary_temp;
@@ -4460,10 +4536,39 @@ fn cmd_decide(args: &[String]) -> Exit {
         infer_ms += td1.elapsed().as_secs_f64() * 1000.0;
         deep.tier.name().clone_into(&mut active_tier_name);
         active_identity = deep.identity_hex();
+        active_identity_bytes = deep.identity_bytes();
+        active_card_digest = deep.card_digest;
+        active_prepass = deep.prepass_kind;
+        active_kit_dir = deep_dir;
         deep.backend_name.clone_into(&mut active_backend);
         active_is_daemon = false;
         active_temp = deep_temp;
         cascaded = true;
+    }
+
+    if let Some(rcpt_path) = receipt_arg {
+        let sums_digest = match receipt::hash_sha256sums_file(&active_kit_dir) {
+            Ok(d) => d,
+            Err(e) => return refuse_err(&e),
+        };
+        let q_key = kit::question_set_cache_key(&active_card_digest, &specs);
+        let rcpt = receipt::DecisionReceipt::for_decide(
+            active_identity_bytes,
+            sums_digest,
+            active_prepass,
+            task,
+            content.as_bytes(),
+            DecisionCalibration {
+                temperature: active_temp,
+                abstain_below,
+                min_margin,
+            },
+            q_key,
+            &scored,
+        );
+        if let Err(e) = receipt::write_receipt_file(std::path::Path::new(rcpt_path), &rcpt) {
+            return refuse_err(&e);
+        }
     }
 
     let settled = scored.settling == Settling::Settled;
@@ -4699,6 +4804,388 @@ fn cmd_manifest(args: &[String]) -> Exit {
     }
 
     if clean { Exit::Clean } else { Exit::Flagged }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "CLI argument parsing and output formatting for audit v3 verification"
+)]
+fn cmd_audit(args: &[String]) -> Exit {
+    let Some(action) = args.first().map(String::as_str) else {
+        return usage_err("usage: redeye audit verify FILE [--json]");
+    };
+    if matches!(action, "-h" | "--help") {
+        let _ = write!(
+            io::stdout(),
+            "usage: redeye audit verify FILE [--json]\n\nVerify a tamper-evident BLAKE3 hash-chained `redeye-audit-v3` JSONL log from genesis.\n"
+        );
+        return Exit::Clean;
+    }
+    if action != "verify" {
+        return usage_err(&format!(
+            "unknown audit subcommand `{action}` (expected `verify`)"
+        ));
+    }
+    let mut log_path: Option<&str> = None;
+    let mut as_json = false;
+    let mut i = 1_usize;
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => {
+                let _ = write!(
+                    io::stdout(),
+                    "usage: redeye audit verify FILE [--json]\n\nVerify a tamper-evident BLAKE3 hash-chained `redeye-audit-v3` JSONL log from genesis.\n"
+                );
+                return Exit::Clean;
+            }
+            "--json" => as_json = true,
+            flag if flag.starts_with('-') => {
+                return usage_err(&format!("unknown flag for audit verify: `{flag}`"));
+            }
+            pos => {
+                if log_path.is_some() {
+                    return usage_err("audit verify accepts at most one FILE argument");
+                }
+                log_path = Some(pos);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    let Some(file_path) = log_path else {
+        return usage_err("audit verify requires FILE");
+    };
+    match audit_v3::verify_v3_log(std::path::Path::new(file_path)) {
+        Ok(rep) => {
+            if as_json {
+                let obj = Value::Object(vec![
+                    ("verified".to_owned(), Value::Bool(true)),
+                    (
+                        "schema".to_owned(),
+                        Value::Str(audit_v3::SCHEMA_V3.to_owned()),
+                    ),
+                    (
+                        "records".to_owned(),
+                        Value::Int(i64::try_from(rep.records).unwrap_or(i64::MAX)),
+                    ),
+                    (
+                        "final_chain_seq".to_owned(),
+                        Value::Int(i64::try_from(rep.final_chain_seq).unwrap_or(i64::MAX)),
+                    ),
+                    (
+                        "final_entry_hash".to_owned(),
+                        Value::Str(rep.final_entry_hash),
+                    ),
+                    (
+                        "incomplete_tail_ignored".to_owned(),
+                        Value::Bool(rep.incomplete_tail_ignored),
+                    ),
+                ]);
+                let _ = writeln!(io::stdout(), "{}", obj.to_json_string());
+            } else {
+                let _ = writeln!(
+                    io::stdout(),
+                    "OK  redeye-audit-v3 verified · {} records · final_seq {} · tip {}{}",
+                    rep.records,
+                    rep.final_chain_seq,
+                    rep.final_entry_hash,
+                    if rep.incomplete_tail_ignored {
+                        " (1 incomplete trailing line ignored)"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            Exit::Clean
+        }
+        Err(e) => refuse_err(&format!("audit verify failed: {e}")),
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "strict pre-inference hash binding and bit-for-bit 0-ULP receipt verification"
+)]
+fn cmd_receipt(args: &[String]) -> Exit {
+    let Some(action) = args.first().map(String::as_str) else {
+        return usage_err(
+            "usage: redeye receipt verify RECEIPT.json --kit DIR --input FILE [--task TEXT] [--questions-json FILE] [--threads N] [--json]",
+        );
+    };
+    if matches!(action, "-h" | "--help") {
+        let _ = write!(
+            io::stdout(),
+            "usage: redeye receipt verify RECEIPT.json --kit DIR --input FILE [options]\n\nRe-execute a `redeye-receipt-v1` certificate locally and verify 0-ULP bit-for-bit equality.\n"
+        );
+        return Exit::Clean;
+    }
+    if action != "verify" {
+        return usage_err(&format!(
+            "unknown receipt subcommand `{action}` (expected `verify`)"
+        ));
+    }
+    let mut receipt_path: Option<&str> = None;
+    let mut kit_arg: Option<&str> = None;
+    let mut input_arg: Option<&str> = None;
+    let mut task_arg: Option<&str> = None;
+    let mut questions_json_arg: Option<&str> = None;
+    let mut question_arg: Option<&str> = None;
+    let mut option_args: Vec<&str> = Vec::new();
+    let mut q_kind = QuestionKind::Choice;
+    let mut rubric_scores_arg: Option<&str> = None;
+    let mut threads = 1_usize;
+    let mut as_json = false;
+
+    let mut i = 1_usize;
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    io::stdout(),
+                    "usage: redeye receipt verify RECEIPT.json --kit DIR --input FILE [--task TEXT] [--questions-json FILE] [--threads N] [--json]"
+                );
+                return Exit::Clean;
+            }
+            "--kit" => match next_arg(args, &mut i, arg) {
+                Ok(v) => kit_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--input" => match next_arg(args, &mut i, arg) {
+                Ok(v) => input_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--task" => match next_arg(args, &mut i, arg) {
+                Ok(v) => task_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--questions-json" => match next_arg(args, &mut i, arg) {
+                Ok(v) => questions_json_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "-q" | "--question" => match next_arg(args, &mut i, arg) {
+                Ok(v) => question_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "-o" | "--option" => match next_arg(args, &mut i, arg) {
+                Ok(v) => option_args.push(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--type" => match next_arg(args, &mut i, arg).and_then(parse_question_kind) {
+                Ok(k) => q_kind = k,
+                Err(e) => return usage_err(&e),
+            },
+            "--rubric-scores" => match next_arg(args, &mut i, arg) {
+                Ok(v) => rubric_scores_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--threads" => match next_arg(args, &mut i, arg).and_then(exec::parse_threads) {
+                Ok(n) => threads = n,
+                Err(e) => return usage_err(&e),
+            },
+            "--json" => as_json = true,
+            flag if flag.starts_with('-') => {
+                return usage_err(&format!("unknown flag for receipt verify: `{flag}`"));
+            }
+            pos => {
+                if receipt_path.is_some() {
+                    return usage_err("receipt verify accepts at most one RECEIPT.json positional");
+                }
+                receipt_path = Some(pos);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+
+    let Some(rpath) = receipt_path else {
+        return usage_err("receipt verify requires RECEIPT.json");
+    };
+    let Some(kdir_str) = kit_arg else {
+        return usage_err("receipt verify requires --kit DIR");
+    };
+    let Some(inp) = input_arg else {
+        return usage_err("receipt verify requires --input FILE");
+    };
+
+    let (_, raw_receipt) = match read_bounded_utf8(Some(rpath), json::MAX_BYTES) {
+        Ok(p) => p,
+        Err(e) => return refuse_err(&e),
+    };
+    let expected = match receipt::DecisionReceipt::from_json_str(&raw_receipt) {
+        Ok(r) => r,
+        Err(e) => return refuse_err(&format!("receipt invalid: {e}")),
+    };
+
+    let (_, content) = match read_bounded_utf8(Some(inp), INPUT_BYTES) {
+        Ok(p) => p,
+        Err(e) => return refuse_err(&e),
+    };
+    if content.len() as u64 != expected.content_len
+        || receipt::hash_raw_input(content.as_bytes()) != expected.content_hash
+    {
+        return refuse_err("receipt verification failed: input content hash/length mismatch");
+    }
+    let supplied_task = task_arg.map(|t| (t.len() as u64, receipt::hash_raw_input(t.as_bytes())));
+    if supplied_task != expected.task {
+        return refuse_err("receipt verification failed: --task presence or hash mismatch");
+    }
+
+    let kit_dir = PathBuf::from(kdir_str);
+    let actual_sums = match receipt::hash_sha256sums_file(&kit_dir) {
+        Ok(d) => d,
+        Err(e) => return refuse_err(&e),
+    };
+    if actual_sums != expected.sha256sums_digest {
+        return refuse_err("receipt verification failed: kit SHA256SUMS digest mismatch");
+    }
+    let loaded = match LoadedKit::load(&kit_dir, BestQ8::detect()) {
+        Ok(k) => k.with_threads(threads),
+        Err(e) => return refuse_err(&format!("kit admission refused: {e}")),
+    };
+    if loaded.identity_bytes() != expected.model_identity {
+        return refuse_err("receipt verification failed: kit model_identity mismatch");
+    }
+    if loaded.prepass_kind != expected.prepass {
+        return refuse_err("receipt verification failed: kit prepass mismatch");
+    }
+
+    let recomputed = match expected.kind {
+        receipt::ReceiptKind::Scan => {
+            let scored = match loaded.score(task_arg, &content, OperatingProfile::Watch) {
+                Ok(s) => s,
+                Err(e) => return refuse_err(&format!("re-execution refused: {e}")),
+            };
+            receipt::DecisionReceipt::for_scan(
+                loaded.identity_bytes(),
+                actual_sums,
+                loaded.prepass_kind,
+                scored.settled,
+                task_arg,
+                content.as_bytes(),
+                scored.all_logits,
+            )
+        }
+        receipt::ReceiptKind::Decide => {
+            let owned_questions: Vec<OwnedDecideQuestion> =
+                if let Some(q_path) = questions_json_arg {
+                    match parse_questions_json_file(q_path) {
+                        Ok(qs) => qs,
+                        Err(e) => return refuse_err(&e),
+                    }
+                } else {
+                    let Some(q) = question_arg.filter(|s| !s.is_empty()) else {
+                        return usage_err(
+                            "decide receipt verify requires --questions-json FILE or --question/--option",
+                        );
+                    };
+                    let opts_owned: Vec<String> =
+                        if option_args.is_empty() && q_kind == QuestionKind::YesNo {
+                            vec!["no".to_owned(), "yes".to_owned()]
+                        } else {
+                            option_args.iter().map(|s| (*s).to_owned()).collect()
+                        };
+                    let rubric_scores = if let Some(csv) = rubric_scores_arg {
+                        match parse_rubric_scores_csv(csv) {
+                            Ok(sv) if sv.len() == opts_owned.len() => Some(sv),
+                            Ok(_) => {
+                                return usage_err(
+                                    "--rubric-scores count must match --option count",
+                                );
+                            }
+                            Err(e) => return usage_err(&e),
+                        }
+                    } else {
+                        None
+                    };
+                    vec![OwnedDecideQuestion {
+                        id: "q0".to_owned(),
+                        kind: q_kind,
+                        question: q.to_owned(),
+                        options: opts_owned,
+                        rubric_scores,
+                    }]
+                };
+            let opt_slices: Vec<Vec<&str>> = owned_questions
+                .iter()
+                .map(|q| q.options.iter().map(String::as_str).collect())
+                .collect();
+            let specs: Vec<DynamicQuestionSpec<'_>> = owned_questions
+                .iter()
+                .zip(&opt_slices)
+                .map(|(q, opts)| DynamicQuestionSpec {
+                    kind: q.kind,
+                    question: q.question.as_str(),
+                    options: opts.as_slice(),
+                    rubric_scores: q.rubric_scores.as_deref(),
+                })
+                .collect();
+            let q_key = kit::question_set_cache_key(&loaded.card_digest, &specs);
+            if expected.question_set_key != Some(q_key) {
+                return refuse_err(
+                    "receipt verification failed: question schema hash mismatch before inference",
+                );
+            }
+            let temp = f32::from_bits(expected.temperature_bits);
+            let pinned_temp = match loaded.decide_temperature() {
+                Ok(t) => t,
+                Err(e) => return refuse_err(&e),
+            };
+            if !temp.is_finite() || temp < 1.0 || temp < pinned_temp {
+                return refuse_err(
+                    "receipt verification failed: receipt temperature violates kit pinned floor",
+                );
+            }
+            let cal = DecisionCalibration {
+                temperature: temp,
+                abstain_below: expected.abstain_below_bits.map(f32::from_bits),
+                min_margin: expected.min_margin_bits.map(f32::from_bits),
+            };
+            let (scored, _) =
+                match loaded.decide_set_cached(&specs, task_arg, &content, cal, None) {
+                    Ok(pair) => pair,
+                    Err(e) => return refuse_err(&format!("re-execution refused: {e}")),
+                };
+            receipt::DecisionReceipt::for_decide(
+                loaded.identity_bytes(),
+                actual_sums,
+                loaded.prepass_kind,
+                task_arg,
+                content.as_bytes(),
+                cal,
+                q_key,
+                &scored,
+            )
+        }
+    };
+
+    if recomputed != expected {
+        return refuse_err(
+            "receipt verification failed: recomputed 0-ULP bits differ from receipt",
+        );
+    }
+    if as_json {
+        let obj = Value::Object(vec![
+            ("verified".to_owned(), Value::Bool(true)),
+            ("zero_ulp_exact".to_owned(), Value::Bool(true)),
+            ("kind".to_owned(), Value::Str(expected.kind.name().to_owned())),
+            (
+                "receipt_digest".to_owned(),
+                Value::Str(receipt::hex_32(&expected.receipt_digest)),
+            ),
+            (
+                "backend".to_owned(),
+                Value::Str(loaded.backend_name.to_owned()),
+            ),
+        ]);
+        let _ = writeln!(io::stdout(), "{}", obj.to_json_string());
+    } else {
+        let _ = writeln!(
+            io::stdout(),
+            "OK  0-ULP receipt verified ({}) · {} · digest {}",
+            expected.kind.name(),
+            loaded.backend_name,
+            receipt::hex_32(&expected.receipt_digest),
+        );
+    }
+    Exit::Clean
 }
 
 fn usage_err(msg: &str) -> Exit {

@@ -39,6 +39,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use redeye_core::drift::{DriftSentinel, DriftStatus};
 use redeye_model::encoder_text::{
     DECIDE_OPTIONS_MAX, DECIDE_QUESTIONS_MAX, DecisionVerdict, QuestionKind,
 };
@@ -234,7 +235,7 @@ pub(crate) const fn body_max(opcode: u8) -> Option<usize> {
         READY => 8,
         SCORED => SCORED_MAX,
         DECIDED => DECIDED_MAX,
-        PONG => 24,
+        PONG => PONG_LEN,
         ERROR => 2,
         _ => return None,
     })
@@ -505,6 +506,73 @@ impl Scored {
     }
 }
 
+/// Wire size of one [`DriftWire`] snapshot (`1 + 4 + 4 + 4 + 8 + 16 = 37` bytes).
+const DRIFT_WIRE_LEN: usize = 37;
+
+/// Exact wire length of a `PONG` body (`24 + 2 * 37 = 98` bytes).
+pub(crate) const PONG_LEN: usize = 24 + 2 * DRIFT_WIRE_LEN;
+
+/// Observational integer drift snapshot carried inside `PONG`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DriftWire {
+    pub status: DriftStatus,
+    pub p0_ppm: u32,
+    pub epoch: u32,
+    pub trials_in_epoch: u32,
+    pub total_trials: u64,
+    pub wealth: u128,
+}
+
+impl DriftWire {
+    #[must_use]
+    pub(crate) const fn from_sentinel(s: &DriftSentinel) -> Self {
+        Self {
+            status: s.status(),
+            p0_ppm: s.p0_ppm(),
+            epoch: s.epoch(),
+            trials_in_epoch: s.trials_in_epoch(),
+            total_trials: s.total_trials(),
+            wealth: s.wealth(),
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn unpinned() -> Self {
+        Self::from_sentinel(&DriftSentinel::unpinned())
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        out.push(self.status.code());
+        out.extend_from_slice(&self.p0_ppm.to_le_bytes());
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.trials_in_epoch.to_le_bytes());
+        out.extend_from_slice(&self.total_trials.to_le_bytes());
+        out.extend_from_slice(&self.wealth.to_le_bytes());
+    }
+
+    fn decode_from(r: &mut Reader<'_>) -> Result<Self, Reason> {
+        let status = r
+            .u8()
+            .and_then(DriftStatus::from_code)
+            .ok_or(Reason::Protocol)?;
+        let p0_ppm = r.u32().ok_or(Reason::Protocol)?;
+        let epoch = r.u32().ok_or(Reason::Protocol)?;
+        let trials_in_epoch = r.u32().ok_or(Reason::Protocol)?;
+        let total_trials = r.u64().ok_or(Reason::Protocol)?;
+        let lo = u128::from(r.u64().ok_or(Reason::Protocol)?);
+        let hi = u128::from(r.u64().ok_or(Reason::Protocol)?);
+        Ok(Self {
+            status,
+            p0_ppm,
+            epoch,
+            trials_in_epoch,
+            total_trials,
+            wealth: lo | (hi << 64),
+        })
+    }
+}
+
 /// A `PONG` reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Pong {
@@ -514,16 +582,22 @@ pub(crate) struct Pong {
     pub served: u64,
     /// Seconds since start.
     pub uptime_secs: u64,
+    /// Observational alarm-rate drift sentinel (settled `SCORE` stream).
+    pub alarm_drift: DriftWire,
+    /// Observational abstention-rate drift sentinel (settled `DECIDE` stream).
+    pub abstain_drift: DriftWire,
 }
 
 impl Pong {
     /// The body bytes.
     #[must_use]
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(24);
+        let mut out = Vec::with_capacity(PONG_LEN);
         out.extend_from_slice(&self.generation.to_le_bytes());
         out.extend_from_slice(&self.served.to_le_bytes());
         out.extend_from_slice(&self.uptime_secs.to_le_bytes());
+        self.alarm_drift.encode_into(&mut out);
+        self.abstain_drift.encode_into(&mut out);
         out
     }
 
@@ -532,16 +606,14 @@ impl Pong {
     /// # Errors
     ///
     /// `Protocol`.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "strict sequential wire decode of DECIDED reply with task-count validation"
-    )]
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Reason> {
         let mut r = Reader::new(body);
         let out = Self {
             generation: r.u64().ok_or(Reason::Protocol)?,
             served: r.u64().ok_or(Reason::Protocol)?,
             uptime_secs: r.u64().ok_or(Reason::Protocol)?,
+            alarm_drift: DriftWire::decode_from(&mut r)?,
+            abstain_drift: DriftWire::decode_from(&mut r)?,
         };
         if r.is_empty() {
             Ok(out)
@@ -1430,6 +1502,8 @@ mod tests {
             generation: 1,
             served: 2,
             uptime_secs: 3,
+            alarm_drift: super::DriftWire::unpinned(),
+            abstain_drift: super::DriftWire::unpinned(),
         };
         assert_eq!(Pong::decode(&pong.encode()), Ok(pong));
         assert_eq!(Pong::decode(&[0; 23]), Err(Reason::Protocol));

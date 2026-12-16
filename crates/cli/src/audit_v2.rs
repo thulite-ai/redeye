@@ -43,10 +43,12 @@ pub(crate) enum AuditSchema {
     V1,
     /// The closed zero-text record (the default).
     V2,
+    /// Opt-in tamper-evident BLAKE3 hash-chained zero-text record (`redeye-audit-v3`).
+    V3,
 }
 
 impl AuditSchema {
-    /// Parse `--audit-schema v1|v2`.
+    /// Parse `--audit-schema v1|v2|v3`.
     ///
     /// # Errors
     ///
@@ -55,8 +57,14 @@ impl AuditSchema {
         match s {
             "v1" => Ok(AuditSchema::V1),
             "v2" => Ok(AuditSchema::V2),
-            other => Err(format!("invalid --audit-schema `{other}` (expected v1|v2)")),
+            "v3" => Ok(AuditSchema::V3),
+            other => Err(format!("invalid --audit-schema `{other}` (expected v1|v2|v3)")),
         }
+    }
+
+    /// Whether this schema emits closed zero-text records (`v2` or `v3`).
+    pub(crate) const fn is_closed(self) -> bool {
+        matches!(self, Self::V2 | Self::V3)
     }
 }
 
@@ -202,11 +210,16 @@ pub(crate) enum FrontReason {
     UpstreamRefused = 0x051F,
     ManifestRugPull = 0x0520,
     ManifestCollision = 0x0521,
+    IntentOffTask = 0x0522,
+    IntentTaskMissing = 0x0523,
+    IntentUnpinned = 0x0524,
+    MemoryShieldBlocked = 0x0525,
+    MemoryShieldAsk = 0x0526,
 }
 
 impl FrontReason {
     /// Every front-end reason, in code order.
-    pub(crate) const ALL: [FrontReason; 33] = [
+    pub(crate) const ALL: [FrontReason; 38] = [
         FrontReason::FrameMalformed,
         FrontReason::FrameBatch,
         FrontReason::FrameAmbiguous,
@@ -240,6 +253,11 @@ impl FrontReason {
         FrontReason::UpstreamRefused,
         FrontReason::ManifestRugPull,
         FrontReason::ManifestCollision,
+        FrontReason::IntentOffTask,
+        FrontReason::IntentTaskMissing,
+        FrontReason::IntentUnpinned,
+        FrontReason::MemoryShieldBlocked,
+        FrontReason::MemoryShieldAsk,
     ];
 
     pub(crate) const fn code(self) -> u16 {
@@ -281,6 +299,11 @@ impl FrontReason {
             FrontReason::UpstreamRefused => "upstream-refused",
             FrontReason::ManifestRugPull => "manifest-rug-pull",
             FrontReason::ManifestCollision => "manifest-collision",
+            FrontReason::IntentOffTask => "intent-off-task",
+            FrontReason::IntentTaskMissing => "intent-task-missing",
+            FrontReason::IntentUnpinned => "intent-unpinned",
+            FrontReason::MemoryShieldBlocked => "memory-shield-blocked",
+            FrontReason::MemoryShieldAsk => "memory-shield-ask",
         }
     }
 }
@@ -320,6 +343,16 @@ pub(crate) fn classify_reason(text: &str, verdict: &str) -> ReasonCode {
     let has = |needle: &str| text.contains(needle);
     let class = if has("--require-audit") || has("audit record") {
         FrontReason::AuditRequired
+    } else if has("intent-off-task") {
+        FrontReason::IntentOffTask
+    } else if has("intent-task-missing") {
+        FrontReason::IntentTaskMissing
+    } else if has("intent-unpinned") {
+        FrontReason::IntentUnpinned
+    } else if has("memory-shield-blocked") {
+        FrontReason::MemoryShieldBlocked
+    } else if has("memory-shield-ask") {
+        FrontReason::MemoryShieldAsk
     } else if has("4 MiB") || has("exceeded") && has("wire limit") {
         FrontReason::FrameOversize
     } else if has("non-UTF-8") {
@@ -927,7 +960,6 @@ pub(crate) fn record(ctx: &AuditContext, v1: &[(String, Value)], facts: &EventFa
 }
 
 /// The keys a v2 record carries, in order: the closed schema.
-#[cfg(test)]
 pub(crate) const V2_KEYS: [&str; 33] = [
     "schema",
     "event_seq",
@@ -973,11 +1005,19 @@ pub(crate) fn set_hook_context(schema: AuditSchema, ctx: AuditContext) {
     let _ = HOOK_CONTEXT.set((schema, ctx));
 }
 
-/// The hook process's v2 context, when the schema is v2.
+/// The hook process's closed audit context, when the schema is v2 or v3.
 pub(crate) fn hook_context() -> Option<&'static AuditContext> {
     match HOOK_CONTEXT.get() {
-        Some((AuditSchema::V2, ctx)) => Some(ctx),
+        Some((AuditSchema::V2 | AuditSchema::V3, ctx)) => Some(ctx),
         _ => None,
+    }
+}
+
+/// The hook process's configured audit schema (defaults to `V2` when unset).
+pub(crate) fn hook_schema() -> AuditSchema {
+    match HOOK_CONTEXT.get() {
+        Some((schema, _)) => *schema,
+        None => AuditSchema::V2,
     }
 }
 

@@ -45,6 +45,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use redeye_core::drift::{DriftSentinel, WEALTH_SCALE};
 use redeye_core::prepass::{Settling, SpanSource, prepass};
 use redeye_model::encoder_text::{
     DecisionCalibration, DynamicQuestionSpec, QuestionDecision, ScoredQuestionSet,
@@ -53,14 +54,14 @@ use redeye_model::framing::TaskRead;
 use redeye_simd::BestQ8;
 
 use crate::ipc::{
-    self, DECIDE, DECIDED, DecideQuestionWire, DecideRequest, Decided, DecidedQuestionWire, ERROR,
-    FRAME_DEADLINE, FrameError, HELLO, Header, OK, PING, PONG, Pong, READY, RELOAD, Reason, SCORE,
-    SCORED, SPANS_MAX, STOP, ScoreRequest, Scored, WireSpan, abstain_reason_to_u8,
-    u8_to_abstain_reason,
+    self, DECIDE, DECIDED, DecideQuestionWire, DecideRequest, Decided, DecidedQuestionWire,
+    DriftWire, ERROR, FRAME_DEADLINE, FrameError, HELLO, Header, OK, PING, PONG, Pong, READY,
+    RELOAD, Reason, SCORE, SCORED, SPANS_MAX, STOP, ScoreRequest, Scored, WireSpan,
+    abstain_reason_to_u8, u8_to_abstain_reason,
 };
 use crate::kit::{
-    ALL_LOGITS, Analysis, Attribution, KitFacts, LoadedKit, OperatingProfile, PreSpan, ScoreOutput,
-    SpanRequest, TaskReadCode, judge_v1, map_pre_span,
+    ALL_LOGITS, Analysis, Attribution, DriftConfig, KitFacts, LoadedKit, OperatingProfile, PreSpan,
+    ScoreOutput, SpanRequest, TaskReadCode, judge_v1, map_pre_span,
 };
 
 /// The socket's file name.
@@ -522,6 +523,17 @@ pub(crate) trait Engine: Send + Sync {
     fn decide(&self, _request: DecideRequest<'_>, _deadline: Instant) -> Result<Decided, Reason> {
         Err(Reason::Refused)
     }
+
+    /// Optional pinned observational drift null rates from `drift.json`.
+    fn drift_config(&self) -> DriftConfig {
+        DriftConfig::default()
+    }
+
+    /// Whether settled `SCORE` logit bits triggered an `instructions` or `secrets`
+    /// alarm at the kit's card `Watch` cut (purely observational).
+    fn is_watch_alarm(&self, _logits: &[u32; ALL_LOGITS]) -> bool {
+        false
+    }
 }
 
 /// Admits an engine (at start and on every `RELOAD`).
@@ -539,6 +551,14 @@ const fn source_code(source: SpanSource) -> u8 {
 impl Engine for LoadedKit {
     fn pin(&self) -> [u8; 32] {
         self.pin
+    }
+
+    fn drift_config(&self) -> DriftConfig {
+        self.drift_config().unwrap_or_default()
+    }
+
+    fn is_watch_alarm(&self, logits: &[u32; ALL_LOGITS]) -> bool {
+        self.is_watch_alarm_bits(logits)
     }
 
     fn score(
@@ -747,6 +767,21 @@ struct Shared {
     stopping: AtomicBool,
     budget: Duration,
     socket: PathBuf,
+    /// Purely observational in-memory Ville e-process counters (`alarm`, `abstain`).
+    /// Never gates or denies any call; reset on process start or `RELOAD`.
+    drift: Mutex<(DriftSentinel, DriftSentinel)>,
+}
+
+fn sentinels_from_config(cfg: DriftConfig) -> (DriftSentinel, DriftSentinel) {
+    let alarm = cfg
+        .alarm_p0_ppm
+        .and_then(|p| DriftSentinel::new(p).ok())
+        .unwrap_or_else(DriftSentinel::unpinned);
+    let abstain = cfg
+        .abstain_p0_ppm
+        .and_then(|p| DriftSentinel::new(p).ok())
+        .unwrap_or_else(DriftSentinel::unpinned);
+    (alarm, abstain)
 }
 
 impl Shared {
@@ -790,6 +825,7 @@ pub(crate) fn serve(
     opts: ServeOptions,
 ) -> Result<(), String> {
     let engine: Arc<dyn Engine> = Arc::from(first);
+    let init_drift = sentinels_from_config(engine.drift_config());
     let shared = Arc::new(Shared {
         slot: Mutex::new((1, engine)),
         gate: Gate::new(),
@@ -802,6 +838,7 @@ pub(crate) fn serve(
         stopping: AtomicBool::new(false),
         budget: opts.budget,
         socket: bound.path.clone(),
+        drift: Mutex::new(init_drift),
     });
     let watchdog = {
         let shared = Arc::clone(&shared);
@@ -956,6 +993,10 @@ fn answer(
             if Instant::now() >= deadline {
                 return Err(Reason::Budget);
             }
+            if scored.settled {
+                let alarmed = engine.is_watch_alarm(&scored.logits);
+                lock(&shared.drift).0.observe(alarmed);
+            }
             scored.generation = generation;
             shared.served.fetch_add(1, Ordering::SeqCst);
             Ok((SCORED, scored.encode()?))
@@ -975,15 +1016,21 @@ fn answer(
             if Instant::now() >= deadline {
                 return Err(Reason::Budget);
             }
+            if decided.settled {
+                lock(&shared.drift).1.observe(decided.any_abstained);
+            }
             decided.generation = generation;
             shared.served.fetch_add(1, Ordering::SeqCst);
             Ok((DECIDED, decided.encode()?))
         }
         PING => {
+            let (alarm_s, abstain_s) = *lock(&shared.drift);
             let pong = Pong {
                 generation: shared.current().0,
                 served: shared.served.load(Ordering::SeqCst),
                 uptime_secs: shared.started.elapsed().as_secs(),
+                alarm_drift: DriftWire::from_sentinel(&alarm_s),
+                abstain_drift: DriftWire::from_sentinel(&abstain_s),
             };
             Ok((PONG, pong.encode()))
         }
@@ -997,9 +1044,11 @@ fn answer(
                 .gate
                 .enter(ipc::deadline_in(RELOAD_WAIT))
                 .map_err(|_| Reason::Busy)?;
+            let next_drift = sentinels_from_config(engine.drift_config());
             let mut slot = lock(&shared.slot);
             slot.0 = slot.0.saturating_add(1);
             slot.1 = engine;
+            *lock(&shared.drift) = next_drift;
             Ok((OK, Vec::new()))
         }
         STOP => Ok((OK, Vec::new())),
@@ -1478,10 +1527,37 @@ impl Scorer {
         }
     }
 
+    /// Raw 32-byte model identity digest.
+    #[must_use]
+    pub(crate) fn identity_bytes(&self) -> [u8; 32] {
+        match self {
+            Self::Local(k) => k.identity_bytes(),
+            Self::Remote(r) => *r.facts.card.identity().as_bytes(),
+        }
+    }
+
+    /// Pinned pre-pass kind of the active kit.
+    #[must_use]
+    pub(crate) fn prepass_kind(&self) -> redeye_core::prepass::Prepass {
+        match self {
+            Self::Local(k) => k.prepass_kind,
+            Self::Remote(r) => r.facts.prepass_kind,
+        }
+    }
+
     /// Model identity, 12 hex.
     #[must_use]
     pub(crate) fn identity_short(&self) -> String {
         self.identity_hex().chars().take(12).collect()
+    }
+
+    /// Card digest, raw 32 bytes.
+    #[must_use]
+    pub(crate) fn card_digest_bytes(&self) -> [u8; 32] {
+        match self {
+            Self::Local(k) => k.card_digest,
+            Self::Remote(r) => r.facts.card_digest,
+        }
     }
 
     /// Card digest, 64 hex.
@@ -1648,11 +1724,23 @@ pub(crate) fn status(socket: Option<&str>) -> Result<String, String> {
     let (pin, body) = manage(socket, PING)?;
     let pong = Pong::decode(&body).map_err(|r| format!("daemon reply refused: {}", r.name()))?;
     Ok(format!(
-        "redeye daemon: running, generation {}, served {}, up {} s, pin {}",
+        "redeye daemon: running, generation {}, served {}, up {} s, pin {}, alarm_drift={} (epoch={}, trials={}, p0_ppm={}, wealth={}/{}), abstain_drift={} (epoch={}, trials={}, p0_ppm={}, wealth={}/{})",
         pong.generation,
         pong.served,
         pong.uptime_secs,
-        crate::kit::hex32(&pin)
+        crate::kit::hex32(&pin),
+        pong.alarm_drift.status.name(),
+        pong.alarm_drift.epoch,
+        pong.alarm_drift.total_trials,
+        pong.alarm_drift.p0_ppm,
+        pong.alarm_drift.wealth,
+        WEALTH_SCALE,
+        pong.abstain_drift.status.name(),
+        pong.abstain_drift.epoch,
+        pong.abstain_drift.total_trials,
+        pong.abstain_drift.p0_ppm,
+        pong.abstain_drift.wealth,
+        WEALTH_SCALE,
     ))
 }
 

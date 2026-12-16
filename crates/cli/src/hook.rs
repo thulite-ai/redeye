@@ -566,6 +566,11 @@ pub(crate) fn append_hook_audit_facts(
     {
         ensure_private_dir(parent)?;
     }
+    if crate::audit_v2::hook_schema() == crate::audit_v2::AuditSchema::V3
+        && crate::audit_v2::hook_context().is_some()
+    {
+        return crate::audit_v3::append_v3_record(path, entry.clone(), durable);
+    }
     let mut f = crate::mcp_proxy::open_audit_append(path, "hook audit log")?;
     writeln!(f, "{}", entry.to_json_string())
         .map_err(|e| format!("cannot write hook audit log `{}`: {e}", path.display()))?;
