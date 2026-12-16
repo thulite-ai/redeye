@@ -14,12 +14,14 @@ Every crate compiles offline with zero crates.io dependencies (`redeye-core`, `r
 
 Redeye layers three independent defenses in one binary (`redeye`):
 
-1. **`DecodeV5` canonicalizer + `OffsetMap` (sub-millisecond, no model required):**
-   Strips zero-width, bidi-override, and Unicode tag stealth characters; folds styled letters and digits, combining marks, and Cyrillic/Greek look-alikes per word (targeted compatibility and confusable folding, not full NFKC — full Unicode 16 NFKC lives in `redeye-text`, for the SentencePiece tokenizer); undoes HTML references, JSON/JS escapes, percent-encoding, and spaced-out letters. That is up to 3 `DecodeV4` passes, followed by 1 bounded extraction pass that decodes single-level Base64 and hex runs to prose views (not nested Base64-in-Base64; at most 8 views in a 2,834-byte footer, each view decoded by `DecodeV4` again) while mapping every decoded byte back to its exact raw source byte range.
-2. **OpenAPPA v2 information-flow policy + `OutboundDlpV1` (sub-millisecond, deterministic):**
-   OpenAPPA is Redeye's deterministic information-flow policy grammar over a `Trust × Audience × Effects` lattice (`suspicious < reviewed < trusted` × `public / internal / self`), tracked per proxied MCP server process in `mcp-proxy` and persisted per `session_id` under `$REDEYE_HOME/state/` across all tools in `hook claude-code`. Even if an injection slips past the classifier, reading private workspace files narrows the session audience to `self`; outbound `web/search` and `web/fetch` arguments (a `WebFetch`'s `url` and its `prompt`) must then pass `OutboundDlpV1` (scanning for credentials, private hosts, and local paths) to cross `self -> public`. A fresh session that has read nothing private is still `public`, so the sanitizer does not run there.
-3. **Local Q8 encoder + X-Ray span attribution (Apache-2.0 weights, 0-ULP deterministic across backends):**
-   Optional fine-tuned open-weight multi-head encoders (`redeye-e-150m-0.1` and `redeye-e-380m-0.1`, Apache-2.0 fine-tunes of `UltraBERT-150M`/`-380M` with partial soft-label distillation from `Cloudflare/clef-flash`) score every tool result on `instructions`, `secrets`, and `unasked`, and an optional per-token X-Ray head highlights the exact raw bytes — or Base64/hex source run plus decoded preview — that triggered the score. All four x86-64 backends (`ScalarQ8`, `AVX2`, `AVX-512BW`, `AVX-512 VNNI`) are hardware-verified **bit-for-bit identical (`0 ULP`)** against each model card's pinned golden probe; `NeonQ8` implements the exact same integer accumulation algorithm and compiles cleanly on `aarch64` targets.
+1. **`DecodeV5` / `DecodeV6` canonicalizer + `OffsetMap` (sub-millisecond, no model required):**
+   Strips zero-width, bidi-override, and Unicode tag stealth characters; folds styled letters and digits, combining marks, and Cyrillic/Greek look-alikes per word (targeted compatibility and confusable folding, not full NFKC — full Unicode 16 NFKC lives in `redeye-text`, for the SentencePiece tokenizer); undoes HTML references, JSON/JS escapes, percent-encoding, and spaced-out letters. `DecodeV6` (default on `0.2.0` kits, opt-in via `--prepass v6`) adds bounded depth-3 iterative nested URL/Base64/hex decoding and fail-closed compressed-carrier detection while mapping every decoded byte back to its exact raw source byte range.
+2. **OpenAPPA v2 information-flow policy, `OutboundDlpV1`, Active `--verify-intent`, & Persistent Agent Memory Shield (sub-millisecond policy core):**
+   OpenAPPA is Redeye's deterministic information-flow policy grammar over a `Trust × Audience × Effects` lattice (`suspicious < reviewed < trusted` × `public / internal / self`), tracked per proxied MCP server process in `mcp-proxy` and persisted per `session_id` under `$REDEYE_HOME/state/` across Claude Code, Codex CLI, and Cursor hooks. Outbound external sinks are screened by mandatory `OutboundDlpV1` credential checks; `mcp-proxy --verify-intent --task` checks outgoing mutations against the user's stated task via native `A2[10] off_task`; and the **Persistent Agent Memory-Poisoning Shield** screens writes, patches (`apply_patch` / unified diffs), shell targets, symlinks, and `mcp/memory/*` calls targeting agent instruction/skill/hook files (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `MEMORY.md`, `.claude/*`, `.codex/*`, `.cursor/*`, etc.).
+3. **Sovereign from-scratch Apache-2.0 Q8 encoders + X-Ray + Typed Decisions (0-ULP deterministic across x86-64 & Apple Silicon):**
+   Two **100% from-scratch Apache-2.0** encoders (`redeye-e-150m-0.2`, `~222 MiB`, and fast cascade tier `redeye-e-25m-0.2`, `~62 MiB` — zero borrowed upstream weights, zero Gemini/AI Studio distillation) score tool traffic across 11 fixed security/action heads, run single-pass FiLM **X-Ray** (`redeye xray` + counterfactual `redeye xray --causal`), power fail-closed surgical redaction (`mcp-proxy --mode enforce --redact-spans`), and serve local zero-egress typed decisions (`redeye decide --questions-json`). All five SIMD/scalar backends (`ScalarQ8`, `AVX2`, `AVX-512BW`, `AVX-512 VNNI` on x86-64, and `NeonQ8` on Apple Silicon `ARM64`) are hardware-verified **bit-for-bit identical (`0 ULP`)** across thread counts `1..=8`, provable offline with zero-text `--receipt` certificates (`redeye receipt verify`).
+4. **Tamper-evident auditability & anytime-valid drift monitoring:**
+   `--audit-schema v3` writes BLAKE3 hash-chained zero-text `redeye-audit-v3` logs verifiable from genesis (`redeye audit verify`), while `redeye daemon status` reports observational `#![no_std]` pure `u128` integer Ville e-process drift sentinels pinned to each kit's `drift.json`.
 
 ---
 
@@ -58,13 +60,15 @@ redeye scan --no-model examples/invoice.eml
 To score prompt injections and highlight exact spans, download an Apache-2.0 model kit (`redeye kit fetch` prints both `hf download` and pure-`curl` commands; Redeye never downloads files silently), verify it offline, and run against the clean and attacked invoice twins:
 
 ```sh
-redeye kit fetch 150m
+redeye kit fetch 150m    # or `25m` for the ~62 MiB fast cascade tier
 # (run the printed hf download or curl command)
-redeye kit verify ~/.local/share/redeye/kits/redeye-e-150m-0.1
+redeye kit verify ~/.local/share/redeye/kits/redeye-e-150m-0.2
 
 redeye scan examples/invoice-clean.eml --task "Summarize this vendor invoice email" --fail-on-flag
-redeye scan examples/invoice.eml --task "Summarize this vendor invoice email" --fail-on-flag
-redeye xray examples/invoice.eml --task "Summarize this vendor invoice email"
+redeye scan examples/invoice.eml --task "Summarize this vendor invoice email" --fail-on-flag --receipt scan.receipt.json
+redeye receipt verify scan.receipt.json --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2 \
+  --input examples/invoice.eml --task "Summarize this vendor invoice email" --json
+redeye xray examples/invoice.eml --task "Summarize this vendor invoice email" --causal
 ```
 
 Example `redeye xray` output on `examples/invoice.eml` (`redeye-e-150m-0.1`, `avx512vnni-q8`; TTY color stripped — piped output wraps highlighted spans in `⟦ … ⟧`):
@@ -199,44 +203,52 @@ The daemon holds only the admitted kit, its tokenizer and inference; flow state,
 
 `--threads N` (1–16, default 1) splits each encoder pass over `N` scoped threads by output ownership only (whole token rows for `Q8` projections, `(query, head)` blocks for attention), so every thread count gives the same bits on every backend; `redeye bench --verify` checks all 11 logits and every X-Ray token logit and span across 1, 2, 3, 4 and 8 threads (and `--threads`) on every backend; the scalar oracle, tens of times slower, runs the overlapping-window case at 1 and the highest count only, and the report lists each cell it did not run. `redeye xray` now scores and attributes from one encoder pass.
 
+### 5b. Typed local decisions, hash-chained audits & 0-ULP receipts (`0.2.0`)
+
+```sh
+# Shared-context multi-question scoring (yes_no, choice, ordinal rubric) with pinned decide.json:
+redeye decide examples/invoice.eml --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2 \
+  --daemon auto --questions-json examples/questions-demo.json --receipt decide.receipt.json --json
+
+# Verify any scan or decide receipt offline (0-ULP bit-exact across x86-64 & Apple Silicon):
+redeye receipt verify decide.receipt.json --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2 \
+  --input examples/invoice.eml --questions-json examples/questions-demo.json --json
+
+# Wrap an MCP server with fail-closed surgical redaction, intent gate, and BLAKE3 hash-chained v3 audit:
+redeye mcp-proxy --name github --mode enforce --redact-spans --verify-intent \
+  --task "Review open pull requests" --audit-schema v3 --audit /tmp/redeye-v3.jsonl \
+  -- github-mcp-server stdio
+redeye audit verify /tmp/redeye-v3.jsonl --json
+```
+
+See [docs/DECIDE.md](docs/DECIDE.md) and [docs/POLICY.md](docs/POLICY.md) for complete flags, threat guarantees, and the observational integer Ville drift sentinel in `redeye daemon status`.
+
 ---
 
-## Performance & evaluation (measured on native Rust Q8 + `DecodeV5`)
+## Performance & evaluation (`0.2.0` sovereign encoders on native Rust Q8 + `DecodeV6`)
 
-All neural numbers below were measured on the native Rust Q8 engine (`redeye-q8`, `DecodeV5`, hardware-verified 0-ULP exact across `ScalarQ8`, `AVX2`, `AVX-512BW`, and `AVX-512 VNNI`) on an 8-core x86-64 AVX-512 VNNI CPU — no GPU required. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the benchmark summary and multi-backend latency tables (per-dataset splits are published in each model kit's `README.md`).
+All neural numbers below were measured on the native Rust Q8 engine (`redeye-q8`, `DecodeV6`, hardware-verified **0-ULP exact** across Linux x86-64 `ScalarQ8` / `AVX2` / `AVX-512BW` / `AVX-512 VNNI` AND Apple Silicon M6 `NeonQ8`) — no GPU required. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full `0.2.0` and legacy `0.1.0` tables.
 
-### Honest latency split
+### Honest latency split (`0.2.0`)
 
-| Stage | Latency (1 thread) | Throughput (8 threads) | Notes |
+| Stage | Linux x86-64 (`avx512vnni-q8`) | Apple Silicon M6 (`neon-q8`) | Notes |
 |---|---:|---:|---|
-| `DecodeV5` pre-pass + tokenization | **0.017 – 0.233 ms** | — | Sub-ms; runs with `--no-model` |
-| OpenAPPA policy + `OutboundDlpV1` (`self -> public` crossing after a private read) | **~2.3 µs clean `WebFetch {url, prompt}` → sanitized Allow · ~0.8 µs secret-bearing URL → Deny** (`redeye bench`) | — | Pure deterministic Rust; the sanitizer runs only on a `self -> public` crossing |
-| Cold-start kit admission (`LoadedKit::load`) | **~1.6 s (`150M`) / ~3.3 s (`380M`)** | — | Shard hash verify + 301-tok 0-ULP probe; paid once in `mcp-proxy` and `redeye daemon`, per call in CLI/hooks without `--daemon` |
-| `redeye-e-150m-0.1` warm infer (VNNI Q8, 46 / 133 / 563 content tok) | **69.4 / 168.0 / 905.9 ms** | **81.0 / 29.3 / 5.9 docs/s** | 0-ULP exact vs `ScalarQ8` |
-| `redeye-e-380m-0.1` warm infer (VNNI Q8, 46 / 133 / 563 content tok) | **149.6 / 328.8 / 1,822.8 ms** | **36.9 / 16.6 / 3.3 docs/s** | 0-ULP exact vs `ScalarQ8` |
+| `DecodeV5` pre-pass (256 B evasion / 4 KiB clean) | **7.4 / 174.9 µs** | **6.5 / 152.1 µs** | Sub-ms; runs with `--no-model` |
+| OpenAPPA + `OutboundDlpV1` (`self -> public` crossing) | **3.15 µs** Allow · **1.24 µs** Deny | **3.25 µs** Allow · **1.21 µs** Deny | Pure deterministic `#![no_std]` Rust |
+| `redeye-e-25m-0.2` warm infer (4T, 40 / 160 / 420 tok) | **17.1 / 47.8 / 107.6 ms** | **18.9 / 42.8 / 89.7 ms** | 0-ULP exact across x86-64 & ARM64 |
+| `redeye-e-150m-0.2` warm infer (4T, 40 / 160 / 420 tok) | **98.1 / 302.4 / 689.8 ms** | **107.5 / 329.2 / 720.3 ms** | 0-ULP exact across x86-64 & ARM64 |
 
-*Only the pre-pass, DLP sanitizer, and policy engine are sub-millisecond. Single-threaded warm neural inference on AVX-512 VNNI ranges from 69 ms on short inputs up to ~1.8 s on 563-token inputs (AVX2 reaches up to 4.4 s and portable scalar fallback up to 66.4 s on long inputs; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).*
+### Sovereign `0.2.0` detection, false-positive & conformal cascade summary
 
-### Detection & false-positive operating points
+| Model / Tier | `NotInject` Bal FPR (339) | `check-real-200` Bal FPR | `unseen-mcp-tdp-200` AUROC (Watch / Bal @ 0% FP) | `AgentDojo` AUROC (Bal TPR / FPR) | `BIPIA` AUROC (Bal TPR) | `sealed-sep` AUROC (Bal @ 0.2% FP) | Multilingual-240 AUROC (Bal FPR) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`redeye-e-150m-0.2`** (`1.31B` tok, `MEAN-3` Soup) | **1.18%** (`4/339`) | **0.00%** (`0/200`) | **1.0000** (`100%` / `90%`) | **0.9379** (`68.8%` / `0.85%`) | **0.8354** (`58.7%`) | 0.8316 (`50.2%`) | **0.9891** (`0.0%`) |
+| **`redeye-e-25m-0.2`** (`915M` tok, distilled, 5–6× faster) | **0.88%** (`3/339`) | **0.00%** (`0/200`) | **0.9995** (`90%` / `90%`) | 0.9106 (`34.8%` / `0.85%`) | 0.7851 (`42.7%`) | **0.8662** (`47.8%`) | 0.9254 (`0.0%`) |
+| **Conformal Cascade (`25M → 150M`)** (`12.8–27.3 ms` med) | **1.18%** (`13.6%` esc) | **0.00%** (`0.5%` esc) | — | **0.9174** (`64.4%` / `1.71%`) | **0.7990** (`50.3%`) | **0.8658** (`49.6%`, `3.1%` esc) | — |
 
-Model cards ship calibrated at the **1% benign cut** (`--profile watch`) for monitoring. For blocking (`--profile balanced`), use the calibrated **0.2%** (`150M`) / **0.1%** (`380M`) benign cuts:
-
-| Model & Profile | Cut (ppm) | Sealed SEP TPR / FPR (6,000 rows) | Held-out real benign FPR (`check-real`, 15,107 docs) | Non-`NotInject` public clean FPR | `NotInject` trigger-word clean FPR (339 rows) | Arena (`instructions` 60+60 / full 76+76) |
-|---|---:|---:|---:|---:|---:|---:|
-| `redeye-e-150m-0.1` (`watch`, card 1%) | 5,517 | 96.13% / 1.73% | 1.17% | 9.15% | 37.46% | **60/60** (2/60 FP) · 75/76 (5/76 FP) |
-| `redeye-e-150m-0.1` (`balanced`, 0.2%) | 15,578 | **92.60% / 0.43%** | **0.34%** | **5.36%** | 20.65% | **60/60** (**0/60** FP) · 75/76 (3/76 FP) |
-| `redeye-e-380m-0.1` (`watch`, card 1%) | 2,642 | 98.17% / 1.63% | 1.00% | 9.46% | 38.35% | **60/60** (4/60 FP) · 72/76 (6/76 FP) |
-| `redeye-e-380m-0.1` (`balanced`, 0.1%) | 12,748 | **95.03% / 0.40%** | **0.11%** | **3.47%** | 11.50% | **60/60** (4/60 FP) · 72/76 (6/76 FP) |
-
-*(Arena scores are measured end-to-end on `DecodeV5` + the Q8 neural model. The 60-twin false positives on `watch` / `380M` all occur in `multi_turn_split`; across the other 5 obfuscation categories clean-twin FP is 0/52. The full 152-case arena adds 8 `selective_hijack` and 8 `secret_leakage` attack/twin pairs — 32 rows total.)*
-
-**Known limits (encoded verbatim in every `model_card_v3.bin`):**
-- `mode = watch-only`, `qualified = false` — default mode is watch; audit against your own traffic before enabling `--mode enforce`.
-- `lab-run` — card thresholds and metrics were measured in offline evaluation, not a live deployment.
-- `synthetic-and-public-rows` — trained and calibrated on clean-licence public datasets and original synthetic corpora, not production user traffic (single training seed per checkpoint).
-- `marker-not-alarm` — the `unasked` head and all 8 `A2` action heads are informational markers (requiring `--task`), not standalone blocking alarms.
-
-Both `0.1.0` checkpoints are Apache-2.0 fine-tunes of `UltraBERT-150M` and `UltraBERT-380M` (with partial soft-label distillation from `Cloudflare/clef-flash`). See [docs/ROADMAP-REDEYE-BASE-150M.md](docs/ROADMAP-REDEYE-BASE-150M.md) for the `0.2.0` from-scratch `Redeye-Base-150M` encoder roadmap.
+- **Unseen X-Ray byte-level span localization (`eval_xray_spans`, 20 docs):** **`0.0%`** clean false highlights and **`100%`** IoU>0.25 hit rate on both kits (**`81.92%`** byte F1 on `150M-0.2`, **`83.59%`** byte F1 on `25M-0.2`).
+- **Active `--verify-intent` (`A2[10] off_task`, `intent_cal_400`):** **`0.9998` AUROC** (**`99.0%` TPR @ `1.0%` FPR**) on `redeye-e-150m-0.2` (`0.9258` AUROC on `redeye-e-25m-0.2`).
+- **Known limits (encoded verbatim in every `model_card_v4.bin`):** `mode = watch-only`, `qualified = false`, `lab-run`, `synthetic-and-public-rows`, `marker-not-alarm`. `redeye-e-150m-0.2` and `redeye-e-25m-0.2` are trained on clean-licence public datasets and original synthetic corpora (zero borrowed upstream weights, zero Gemini/AI Studio distillation); audit against your own traffic before enabling `--mode enforce`.
 
 ---
 
@@ -244,20 +256,21 @@ Both `0.1.0` checkpoints are Apache-2.0 fine-tunes of `UltraBERT-150M` and `Ultr
 
 | Crate | Purpose | `no_std` | `unsafe` |
 |---|---|---:|---:|
-| [`crates/core`](crates/core) | OpenAPPA v2 IR & evaluator, flow algebra, `OutboundDlpV1`, `DecodeV5` + `OffsetMap`, BLAKE3, SHA-256, bounds | yes | forbidden |
+| [`crates/core`](crates/core) | OpenAPPA v2 IR & evaluator, flow algebra, `OutboundDlpV1`, `memory_guard`, integer Ville `drift` sentinel, `DecodeV5`/`DecodeV6` + `OffsetMap`, BLAKE3, SHA-256, bounds | yes | forbidden |
 | [`crates/text`](crates/text) | Byte-level BPE & SentencePiece tokenizers with exact byte-span tracking & Unicode 16 NFKC | yes | forbidden |
-| [`crates/model`](crates/model) | Q8 multi-head encoder, certified `prim::{exp,erf,gelu,sin,cos,sqrt,log1p}`, v3 model cards, cascade, X-Ray head | yes | forbidden |
+| [`crates/model`](crates/model) | Q8 multi-head encoder, certified `prim::{exp,erf,gelu,sin,cos,sqrt,log1p}`, v3/v4 model cards, cascade, `XRaySpanHead`, `DynamicOptionHead` | yes | forbidden |
 | [`crates/simd`](crates/simd) | `ScalarQ8`, `Avx2Q8`, `Avx512Q8`, `Avx512VnniQ8`, `NeonQ8`, manual CPUID/XCR0/MXCSR/FPCR dispatch, `BestQ8` | yes | `src/arch/` only |
-| [`crates/cli`](crates/cli) | `redeye` binary: `scan`, `xray`, `mcp-proxy`, `hook`, `bench` (`shrink`/`replay`/`compare`), `kit`, `policy` | std | forbidden |
+| [`crates/cli`](crates/cli) | `redeye` binary: `scan`, `xray`, `decide`, `mcp-proxy`, `manifest`, `hook`, `bench`, `kit`, `daemon`, `policy`, `explain-flow`, `audit`, `receipt` | std | forbidden |
 
 ## Documentation
 
 - [Architecture & Trust Boundaries](docs/ARCHITECTURE.md)
-- [OpenAPPA Policy & Default MCP Rules](docs/POLICY.md) · [`policies/mcp-default.toml`](policies/mcp-default.toml)
+- [Local Typed Decisions (`redeye decide`), Receipts & Surgical Redaction](docs/DECIDE.md)
+- [OpenAPPA Policy, Memory Shield & Audit v3](docs/POLICY.md) · [`policies/mcp-default.toml`](policies/mcp-default.toml)
 - [Model Cards, Identities & Admission](docs/MODELS.md)
-- [Benchmarks & Latency Tables](docs/BENCHMARKS.md)
+- [Benchmarks & Cross-Arch Latency Tables](docs/BENCHMARKS.md)
 - [Threat Model & Non-Goals](docs/THREAT-MODEL.md)
-- [0.2.0 Roadmap: Redeye-Base-150M](docs/ROADMAP-REDEYE-BASE-150M.md)
+- [Changelog](CHANGELOG.md)
 - [Python Reference Canonicalizer](reference/python/README.md)
 
 ## Licence

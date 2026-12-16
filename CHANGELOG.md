@@ -2,6 +2,21 @@
 
 All notable changes to Redeye are documented in this file.
 
+## [0.2.0] - 2026-12-16
+
+### Added
+- **Sovereign from-scratch Apache-2.0 foundation encoders (`redeye-e-150m-0.2` & `redeye-e-25m-0.2`, `model_card_v4.bin`):** Trained from random initialization (zero borrowed upstream weights, zero Gemini/AI Studio distillation) using `ModernELECTRA` (RTD + BWR), `Muon` + `WSD`, `Platonic JEPA / SIGReg` at full `seq_len = 2048`, exact Rust `Q8` STE (`q8-i32-sequential-v1`), Shared-Basin `MEAN-3` Model Soup (`150M`, `~222 MiB`), and sovereign teacher-student distillation (`25M`, `~62 MiB`). Hardware-verified **0-ULP bit-for-bit identical** across Linux x86-64 (`ScalarQ8`, `AVX2`, `AVX-512BW`, `AVX-512 VNNI`) and Apple Silicon M6 (`NeonQ8`).
+- **Two-tier split-conformal cascade (`redeye-e-25m-0.2` → `redeye-e-150m-0.2`):** Calibrated finite-sample escalation band cuts median latency `4.4×–5.5×` (`12.8 ms` on `NotInject`, `24.4 ms` on `check-real-200`, `27.3 ms` on `sealed-sep`) while matching `150M` precision (`1.18%` `NotInject` FPR — `17.5×` lower than `0.1.1` — and `0.00%` `check-real-200` FPR).
+- **Local typed decision engine (`redeye decide`, `DynamicOptionHead`, `DECIDE` `0x06` daemon IPC):** Shared-context multi-question scoring (`--questions-json` supporting `yes_no`, `choice` `2..=64`, and ordinal `rubric`), 64-entry BLAKE3 option-vector cache in `redeye daemon`, `SHA256SUMS`-pinned never-sharpening `decide.json` temperature floor, calibrated abstention (`--abstain-below`, `--min-margin`), and local `--deep-kit` cascade escalation.
+- **Fail-closed surgical X-Ray span redaction (`mcp-proxy --mode enforce --redact-spans`):** Surgically replaces highlighted `instructions`-only spans with the fixed non-oracle marker `[REDEYE_REDACTED_SPAN]` under a closed 16-MIME/structural-key allowlist, mandatory fresh clean re-scan, and full secret exclusion, falling back fail-closed to full-frame blocking whenever any invariant does not hold.
+- **Tamper-evident BLAKE3 hash-chained audit logs (`--audit-schema v3`, `redeye-audit-v3`, `redeye audit verify`):** Domain-separated BLAKE3 chaining (`DigestTag::AuditV3Chain = 0x6C`) under exclusive `.chain.lock` + crash-safe `.chain.tip` cross-checking, refusing wiped, truncated, or mutated logs.
+- **Zero-text, zero-float 0-ULP decision reproducibility certificates (`--receipt PATH`, `redeye receipt verify`):** Atomic `0600` certificates (`DigestTag::DecisionReceipt = 0x6D`, `ReceiptInput = 0x6E`, refusing symlinks and hardlinks) binding kit identity, `SHA256SUMS`, input/task hashes, calibration bits, and exact IEEE-754 `u32` output bit hexes for offline cross-architecture verification.
+- **Causal X-Ray attribution (`redeye xray --causal`):** Bounded leave-one-out (`K <= 6`) and joint counterfactual span masking emitting exact hex `u32` logit-drop bits and integer `ppm` deltas while marking decoded views `causal_ineligible = "decoded_view"`.
+- **Active intent-bound outgoing `tools/call` gate (`mcp-proxy --verify-intent --task / --task-file`):** Evaluates non-read-only outgoing calls against the user's stated task via native `A2[10] off_task` + `SHA256SUMS`-pinned `intent.json` (`AUROC = 0.9998`, `99.0%` TPR @ `1.0%` FPR on `150M-0.2`).
+- **Persistent agent memory-poisoning shield (`crates/core/src/memory_guard.rs`):** Protects `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `MEMORY.md`, `SOUL.md`, `USER.md`, `.cursorrules`, `.claude/*`, `.codex/*`, `.cursor/*`, `.github/instructions/*`, and `mcp/memory/*` mutations across `mcp-proxy` and `hook` (`claude-code`, `codex`, `cursor`), including unified/`apply_patch` headers, shell targets, `DecodeBoundary` unsettle checks, and on-disk symlink refusal.
+- **Observational `#![no_std]` pure `u128` integer Ville e-process drift sentinel (`crates/core/src/drift.rs`):** Tracks scan alarm and `decide` abstention drift in `redeye daemon status` against `SHA256SUMS`-pinned `drift.json` without ever mutating thresholds or verdicts.
+- **MCP discovery manifest pinning (`redeye manifest snapshot|diff|verify`)** and `redeye kit seal` / `redeye kit fetch` support for `150m` (`redeye-e-150m-0.2`) and `25m` (`redeye-e-25m-0.2`).
+
 ## [0.1.1] - 2026-12-14
 
 ### Added

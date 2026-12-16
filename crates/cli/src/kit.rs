@@ -2603,8 +2603,8 @@ pub(crate) fn format_kit_fetch(name: Option<&str>) -> Result<String, String> {
             "Verify SHA-256 manifest, model card, and 0-ULP golden probe offline:\n",
             "  redeye kit verify \"{dest_s}\"\n\n",
             "Available 0.2.0 sovereign from-scratch kits (Apache-2.0):\n",
-            "  - redeye-e-150m-0.2  (alias: 150m · Redeye-Base-150M Q8 + X-Ray + DynamicOption, ~160 MiB)\n",
-            "  - redeye-e-25m-0.2   (alias: 25m, tiny · Redeye-Tiny-25M Q8 fast cascade tier, ~32 MiB)\n\n",
+            "  - redeye-e-150m-0.2  (alias: 150m · Redeye-Base-150M Q8 + X-Ray + DynamicOption, ~222 MiB)\n",
+            "  - redeye-e-25m-0.2   (alias: 25m, tiny · Redeye-Tiny-25M Q8 fast cascade tier, ~62 MiB)\n\n",
             "Legacy 0.1.0 kits:\n",
             "  - redeye-e-150m-0.1  (UltraBERT-150M Q8 + X-Ray head, ~185 MiB)\n",
             "  - redeye-e-380m-0.1  (alias: 380m · UltraBERT-380M Q8 + X-Ray head, ~415 MiB)\n"

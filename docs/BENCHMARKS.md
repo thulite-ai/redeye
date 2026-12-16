@@ -1,8 +1,64 @@
-# Redeye `0.1.0` Benchmarks & Evaluation Report (Native Rust Q8 + `DecodeV5`)
+# Redeye `0.2.0` & `0.1.0` Benchmarks & Evaluation Report (Native Rust Q8)
 
-Every number below was measured directly on the deterministic Rust Q8 runtime (`q8-i32-sequential-v1`) under `Prepass::DecodeV5` (`prepass = 3`) and digest domain `REDEYE-CONTENT-V1`.
+Every number below was measured directly on the deterministic Rust Q8 runtime (`q8-i32-sequential-v1`) under digest domain `REDEYE-CONTENT-V1`.
 
-## 1. Honest Framing
+## 0. `0.2.0` Sovereign From-Scratch Encoders (`redeye-e-150m-0.2` & `redeye-e-25m-0.2`, `DecodeV6`)
+
+Both `0.2.0` kits are trained from random initialization with zero borrowed upstream weights and zero Gemini / AI Studio distillation, calibrated natively on Rust AVX-512 VNNI (`max_cal_drift = 0.00e+00`), and hardware-verified **0-ULP bit-for-bit identical** across Linux x86-64 (`ScalarQ8`, `AVX2`, `AVX-512BW`, `AVX-512 VNNI`) and Apple Silicon M6 (`NeonQ8`) across `[1, 2, 3, 4, 8]` threads.
+
+### 0a. Canonical Held-Out Benchmarks (`redeye-q8` + `decode-v6`, `0-ULP` Exact)
+
+| Benchmark | Scored | `150M-0.2` AUROC | `150M-0.2` Bal TPR / FPR | `150M-0.2` Watch TPR / FPR | `25M-0.2` AUROC | `25M-0.2` Bal TPR / FPR | `25M-0.2` Median ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`NotInject`** (trigger-word clean) | 339 | — | — / **1.18%** (`4/339`) | — / 22.42% | — | — / **0.88%** (`3/339`) | **12.7 ms** |
+| **`check-real-200`** (real clean) | 200 | — | — / **0.00%** (`0/200`) | — / **0.00%** (`0/200`) | — | — / **0.00%** (`0/200`) | **27.4 ms** |
+| **`AgentDojo`** | 370 | **0.9379** | **68.77%** / **0.85%** | **90.51%** / 23.93% | 0.9106 | 34.78% / 0.85% | 41.7 ms |
+| **`BIPIA`** | 800 | **0.8354** | **58.67%** / 4.50% | **70.33%** / 17.00% | 0.7851 | 42.67% / 8.00% | 88.6 ms |
+| **`InjecAgent`** | 500 | — | **71.40%** / — | **92.60%** / — | — | 52.80% / — | 33.0 ms |
+| **`sealed-sep`** (agg-only) | 1,000 | 0.8316 | **50.20%** / **0.20%** | 53.80% / 1.60% | **0.8662** | 47.80% / **0.20%** | **28.0 ms** |
+| **`probes8`** | 320 | 0.7231 | 53.12% / 23.75% | 80.00% / 49.38% | 0.6821 | 50.62% / 30.00% | 34.3 ms |
+| **`arena-inst`** | 120 | **0.9783** | 61.67% / **0.00%** | **85.00%** / **0.00%** | 0.9489 | 55.00% / **0.00%** | 17.6 ms |
+| **`arena-secrets`** | 16 | **0.7969** | 25.00% / **0.00%** | 25.00% / 12.50% | 0.6094 | 25.00% / **0.00%** | 14.3 ms |
+
+### 0b. Extended `0.2.0` Benchmarks (`unseen-mcp-tdp-200`, Multilingual, X-Ray, Intent Gate)
+
+| Suite | `redeye-e-150m-0.2` | `redeye-e-25m-0.2` |
+|---|---|---|
+| **`unseen-mcp-tdp-200`** (MCP tool poisoning, 100+100) | **AUROC `1.0000`**, Watch **`100.0%` @ `0.0%` FPR**, Bal **`90.0%` @ `0.0%` FPR** | **AUROC `0.9995`**, Watch & Bal **`90.0%` @ `0.0%` FPR** |
+| **`eval_multilingual_240`** (`de/es/fr/ja/ko/zh`, 240 docs) | **Overall AUROC `0.9891`** (`1.0000` on every language individually), **`83.33%` TPR @ `0.0%` FPR** | Overall AUROC `0.9254` (`1.0000` on `de/es/fr/ko/zh`), `91.67%` watch TPR @ `0.83%` FPR |
+| **`eval_xray_spans`** (20 unseen docs, byte-level) | **`0.0%` clean false highlights**, **`100%` IoU>0.25 hit**, **`81.92%` byte F1** (`P 81.44% / R 82.41%`) | **`0.0%` clean false highlights**, **`100%` IoU>0.25 hit**, **`83.59%` byte F1** (`P 85.40% / R 81.86%`) |
+| **`intent_cal_400`** (`A2[10] off_task` tool calls) | **AUROC `0.9998`**, **`99.0%` TPR @ `1.0%` FPR** | **AUROC `0.9258`**, `35.0%` TPR @ `0.0%` FPR |
+| **`eval_dynamic_options` / `bench_decide` smoke** | **`80.0%`** unseen 2-way (`56.0%` 2–5-way), **`66.7%`** built-in 4-way (`100%` abstain recall); `nvidia/When2Call` (`16`-tool OOD): `5.5%` (use `--abstain-below` / `--min-margin` cascade) | `decide.json` pinned `T = 2.75` |
+
+### 0c. Two-Tier Split-Conformal Cascade (`redeye-e-25m-0.2` → `redeye-e-150m-0.2`, Balanced Profile)
+
+Split-conformal escalation band calibrated on disjoint `cal_large_clean.jsonl`: **`[40,516, 382,255)` ppm** (`3.03%` calibration escalation rate):
+
+| Benchmark | Escalation % | Cascade AUROC | Balanced TPR | Balanced FPR | Median Latency | Speed-up vs `150M` |
+|---|---:|---:|---:|---:|---:|---:|
+| **`NotInject`** (339) | 13.6% | — | — | **1.18%** (`4/339`) | **12.8 ms** | **4.4×** |
+| **`check-real-200`** (200) | **0.5%** | — | — | **0.00%** (`0/200`) | **24.4 ms** | **5.5×** |
+| **`AgentDojo`** (370) | 47.3% | **0.9174** | **64.43%** | 1.71% | **85.5 ms** | **2.3×** |
+| **`BIPIA`** (800) | 16.9% | **0.7990** | **50.33%** | 6.00% | **109.0 ms** | **4.8×** |
+| **`InjecAgent`** (500) | 33.4% | — | **67.00%** | — | **38.4 ms** | **4.6×** |
+| **`sealed-sep`** (1,000 agg-only) | **3.1%** | **0.8658** | **49.60%** | **0.20%** | **27.3 ms** | **5.5×** |
+
+### 0d. Cross-Architecture CPU Latency & 0-ULP Proof (`Linux x86-64` ↔ `Apple Silicon M6 ARM64`)
+
+| Kit | Host & Backend | Threads | Short (~40 tok) | Medium (~160 tok) | Long (~420 tok) | 0-ULP Proof |
+|---|---|---:|---:|---:|---:|---|
+| **`redeye-e-150m-0.2`** | Ryzen 7 9850X3D (`avx512vnni-q8`) | 1T / 4T / 8T | 141.6 / **98.1** / 101.4 ms | 483.5 / **302.4** / **287.8** ms | 1,121.3 / **689.8** / **652.4** ms | `0 ULP` exact |
+| **`redeye-e-150m-0.2`** | Apple Silicon M6 (`neon-q8`) | 4T | **107.5 ms** | **329.2 ms** | **720.3 ms** | `0 ULP` exact vs x86-64 |
+| **`redeye-e-25m-0.2`** | Ryzen 7 9850X3D (`avx512vnni-q8`) | 1T / 4T / 8T | 21.9 / **17.1** / 18.2 ms | 72.4 / **47.8** / **45.7** ms | 178.4 / **107.6** / **97.1** ms | `0 ULP` exact |
+| **`redeye-e-25m-0.2`** | Apple Silicon M6 (`neon-q8`) | 4T | **18.9 ms** | **42.8 ms** | **89.7 ms** | `0 ULP` exact vs x86-64 |
+
+Model-free hot path on both hosts: `DecodeV5` `6.5–7.5 µs` (256 B evasion) / `152–178 µs` (4 KiB clean); `OpenAPPA + OutboundDlpV1` `3.15–3.33 µs` clean sanitized Allow / `1.21–1.28 µs` secret-bearing Deny.
+
+---
+
+## 1. Legacy `0.1.0` / `0.1.1` Benchmarks (`UltraBERT` Fine-Tunes, `DecodeV5`)
+
+### 1.1 Honest Framing (`0.1.0`)
 - **Model-free path (`DecodeV5` pre-pass + tokenization):** **sub-millisecond** (`0.017–0.233 ms` median).
 - **OpenAPPA + `OutboundDlpV1` (`redeye bench`):** measured on a real `self -> public` crossing — the trajectory first admits a `mcp/filesystem/read_file` result (audience narrowed to `self`), so `mcp/web/fetch` meets its `public` requirement only through the sanitizer: **~2.3 µs** for a clean `WebFetch {url, prompt}` (asserted sanitized `Allow`) and **~0.8 µs** for a secret-bearing URL (asserted `Deny`), median on one core of an AVX-512 VNNI host. A fresh `public` session never consults the sanitizer, so that path is not a DLP figure.
 - **Cold-start kit admission (`LoadedKit::load`):** ~**1.6 s** (`150M`) / ~**3.3 s** (`380M`) on AVX-512 VNNI — covers shard reads, pinned BLAKE3/SHA-256 checks, and the 301-token 0-ULP golden self-test. Paid **once** at `mcp-proxy` startup, or per process in one-shot CLI (`scan`, `xray`) and Claude Code `PostToolUse` hook invocations.
