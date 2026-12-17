@@ -878,26 +878,14 @@ fn cmd_scan(args: &[String]) -> Exit {
         );
         let _ = write!(io::stdout(), "{report}");
         if cascade {
-            let reason = cascade_reason.unwrap_or("unknown");
-            let band_str = cascade_band
-                .map_or_else(String::new, |[lo, hi]| format!(" · band [{lo}, {hi}) ppm"));
-            if cascaded {
-                let _ = writeln!(
-                    io::stdout(),
-                    "cascade    escalated -> {} ({reason}{band_str})",
-                    loaded.card_name()
-                );
-            } else if let Some(note) = cascade_note {
-                let _ = writeln!(
-                    io::stdout(),
-                    "cascade    fast-tier fallback ({reason}{band_str} · {note})"
-                );
-            } else {
-                let _ = writeln!(
-                    io::stdout(),
-                    "cascade    fast-tier accepted ({reason}{band_str} · deep tier skipped)"
-                );
-            }
+            let line = format_cascade_status_line(
+                cascaded,
+                loaded.card_name(),
+                cascade_reason,
+                cascade_band,
+                cascade_note,
+            );
+            let _ = writeln!(io::stdout(), "{line}");
         }
     }
 
@@ -905,6 +893,26 @@ fn cmd_scan(args: &[String]) -> Exit {
         Exit::Flagged
     } else {
         Exit::Clean
+    }
+}
+
+/// Format the human-readable `cascade` status line emitted by `redeye scan --cascade`.
+fn format_cascade_status_line(
+    cascaded: bool,
+    deep_card_name: &str,
+    cascade_reason: Option<&str>,
+    cascade_band: Option<[u32; 2]>,
+    cascade_note: Option<&str>,
+) -> String {
+    let reason = cascade_reason.unwrap_or("unknown");
+    let band_str =
+        cascade_band.map_or_else(String::new, |[lo, hi]| format!(" · band [{lo}, {hi}) ppm"));
+    if cascaded {
+        format!("cascade    escalated -> {deep_card_name} ({reason}{band_str})")
+    } else if let Some(note) = cascade_note {
+        format!("cascade    fast-tier fallback ({reason}{band_str} · {note})")
+    } else {
+        format!("cascade    fast-tier accepted ({reason}{band_str} · deep tier skipped)")
     }
 }
 
@@ -6312,5 +6320,39 @@ mod tests {
         );
         std::fs::remove_dir_all(&v4_dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn cascade_status_line_covers_accepted_escalated_and_fallback() {
+        assert_eq!(
+            super::format_cascade_status_line(
+                false,
+                "redeye-e-25m-0.2r1",
+                Some("fast_certain"),
+                Some([36_108, 511_843]),
+                None,
+            ),
+            "cascade    fast-tier accepted (fast_certain · band [36108, 511843) ppm · deep tier skipped)"
+        );
+        assert_eq!(
+            super::format_cascade_status_line(
+                true,
+                "redeye-e-150m-0.2r1",
+                Some("conformal_band"),
+                Some([36_108, 511_843]),
+                None,
+            ),
+            "cascade    escalated -> redeye-e-150m-0.2r1 (conformal_band · band [36108, 511843) ppm)"
+        );
+        assert_eq!(
+            super::format_cascade_status_line(
+                false,
+                "redeye-e-25m-0.2r1",
+                Some("conformal_band"),
+                Some([36_108, 511_843]),
+                Some("escalation due but the deeper kit is unavailable"),
+            ),
+            "cascade    fast-tier fallback (conformal_band · band [36108, 511843) ppm · escalation due but the deeper kit is unavailable)"
+        );
     }
 }

@@ -2729,20 +2729,25 @@ fn write_kit_sidecars(out: &mut String, kit: &LoadedKit) {
         }
     }
     let mut sidecar_lines: Vec<String> = Vec::new();
-    if kit.dir.join("decide.json").is_file()
-        && let Ok(temp) = read_decide_temperature(&kit.dir)
-    {
-        sidecar_lines.push(format!(
-            "  decide.json            temperature_floor {temp:.4}"
-        ));
+    if kit.dir.join("decide.json").is_file() {
+        match read_decide_temperature(&kit.dir) {
+            Ok(temp) => {
+                sidecar_lines.push(format!("  decide.json            temperature {temp:.4}"));
+            }
+            Err(e) => sidecar_lines.push(format!("  decide.json            invalid ({e})")),
+        }
     }
-    if let Ok(Some(intent)) = read_intent_config(&kit.dir) {
-        sidecar_lines.push(format!(
-            "  intent.json            off_task_cut_ppm {} (temp {:.4}, bias {:+.4})",
-            intent.off_task_cut_ppm,
-            intent.calibration.temperature(),
-            intent.calibration.bias()
-        ));
+    if kit.dir.join("intent.json").is_file() {
+        match read_intent_config(&kit.dir) {
+            Ok(Some(intent)) => sidecar_lines.push(format!(
+                "  intent.json            off_task_cut_ppm {} (temp {:.4}, bias {:+.4})",
+                intent.off_task_cut_ppm,
+                intent.calibration.temperature(),
+                intent.calibration.bias()
+            )),
+            Ok(None) => {}
+            Err(e) => sidecar_lines.push(format!("  intent.json            invalid ({e})")),
+        }
     }
     if kit.drift.alarm_p0_ppm.is_some() || kit.drift.abstain_p0_ppm.is_some() {
         let alarm_s = kit
@@ -3772,6 +3777,65 @@ mod tests {
             b"{\"schema\":\"redeye-cascade-v1\",\"fast_near_ppm\":1,\"fast_certain_ppm\":2}",
         )?;
         assert!(read_cascade_config(&v4_dir).is_err());
+
+        fs::remove_dir_all(&v4_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn kit_info_renders_pinned_sidecars_and_surfaces_invalid_intent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::fmt::Write as _;
+
+        let (v4_dir, _) = crate::kit_fixture::write_v4_kit("kit-info-sidecars", false);
+        let sums_path = v4_dir.join("SHA256SUMS");
+        let pin = |name: &str, body: &[u8]| -> Result<(), Box<dyn std::error::Error>> {
+            fs::write(v4_dir.join(name), body)?;
+            let digest = sha256(body);
+            let mut hex = String::with_capacity(64);
+            for b in digest {
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            let mut sums = fs::read_to_string(&sums_path)?;
+            let _ = writeln!(&mut sums, "{hex}  {name}");
+            fs::write(&sums_path, &sums)?;
+            Ok(())
+        };
+
+        pin(
+            "decide.json",
+            br#"{"schema":"redeye-decide-v1","temperature":1.45,"never_sharpening":true}"#,
+        )?;
+        pin(
+            "drift.json",
+            br#"{"schema":"redeye-drift-v1","alarm_p0_ppm":10000,"abstain_p0_ppm":100000}"#,
+        )?;
+        pin("intent.json", br#"{"schema":"redeye-intent-v1","high_means_off_task":true,"off_task_cut_ppm":465188,"temperature":1.0,"bias":-0.1}"#)?;
+
+        let loaded =
+            super::LoadedKit::load(&v4_dir, redeye_simd::BestQ8::Scalar(redeye_simd::Scalar))?;
+        let info = super::format_kit_info(&loaded);
+        assert!(info.contains("pinned sidecars:"), "{info}");
+        assert!(
+            info.contains("decide.json            temperature 1.4500"),
+            "{info}"
+        );
+        assert!(
+            info.contains("intent.json            off_task_cut_ppm 465188"),
+            "{info}"
+        );
+        assert!(
+            info.contains("drift.json             alarm_p0_ppm 10000 · abstain_p0_ppm 100000"),
+            "{info}"
+        );
+
+        // Replace intent.json with malformed bytes after admission -> surfaced as invalid, never silently dropped.
+        fs::write(v4_dir.join("intent.json"), b"{bad")?;
+        let bad_info = super::format_kit_info(&loaded);
+        assert!(
+            bad_info.contains("intent.json            invalid ("),
+            "{bad_info}"
+        );
 
         fs::remove_dir_all(&v4_dir)?;
         Ok(())
