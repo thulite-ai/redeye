@@ -1081,10 +1081,12 @@ pub(crate) fn question_set_cache_key(
 /// Refuses tampered, unreadable, non-JSON, or sharpening (`< 1.0`) `decide.json`.
 pub(crate) fn read_decide_temperature(dir: &Path) -> Result<f32, String> {
     let path = dir.join("decide.json");
-    if !path.is_file() {
+    if let Err(e) = fs::symlink_metadata(&path)
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
         return Ok(1.0);
     }
-    let bytes = read_regular_file(&path).map_err(|e| format!("cannot read decide.json: {e}"))?;
+    let bytes = read_single_link_regular_bounded(&path, "decide.json", 65_536)?;
     verify_pinned_file_in_sha256sums(dir, "decide.json", &bytes)?;
     let raw =
         core::str::from_utf8(&bytes).map_err(|_| "decide.json is not valid UTF-8".to_owned())?;
@@ -1131,10 +1133,12 @@ pub(crate) struct DriftConfig {
 /// Refuses tampered, unreadable, non-JSON, or out-of-range (`0` or `>= 1_000_000`) rates.
 pub(crate) fn read_drift_config(dir: &Path) -> Result<DriftConfig, String> {
     let path = dir.join("drift.json");
-    if !path.is_file() {
+    if let Err(e) = fs::symlink_metadata(&path)
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
         return Ok(DriftConfig::default());
     }
-    let bytes = read_regular_file(&path).map_err(|e| format!("cannot read drift.json: {e}"))?;
+    let bytes = read_single_link_regular_bounded(&path, "drift.json", 65_536)?;
     verify_pinned_file_in_sha256sums(dir, "drift.json", &bytes)?;
     let raw =
         core::str::from_utf8(&bytes).map_err(|_| "drift.json is not valid UTF-8".to_owned())?;
@@ -1200,10 +1204,12 @@ impl IntentConfig {
 /// Refuses tampered, invalid, or wrong-polarity `intent.json`.
 pub(crate) fn read_intent_config(dir: &Path) -> Result<Option<IntentConfig>, String> {
     let path = dir.join("intent.json");
-    if !path.is_file() {
+    if let Err(e) = fs::symlink_metadata(&path)
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
         return Ok(None);
     }
-    let bytes = read_regular_file(&path).map_err(|e| format!("cannot read intent.json: {e}"))?;
+    let bytes = read_single_link_regular_bounded(&path, "intent.json", 65_536)?;
     verify_pinned_file_in_sha256sums(dir, "intent.json", &bytes)?;
     let raw =
         core::str::from_utf8(&bytes).map_err(|_| "intent.json is not valid UTF-8".to_owned())?;
@@ -3836,6 +3842,41 @@ mod tests {
             bad_info.contains("intent.json            invalid ("),
             "{bad_info}"
         );
+
+        fs::remove_dir_all(&v4_dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_readers_refuse_symlinks_and_hardlinks() -> Result<(), Box<dyn std::error::Error>> {
+        let (v4_dir, _) = crate::kit_fixture::write_v4_kit("kit-sidecars-links", false);
+        let outside = v4_dir.join("outside.json");
+        fs::write(
+            &outside,
+            br#"{"schema":"redeye-decide-v1","temperature":1.2}"#,
+        )?;
+
+        for name in ["decide.json", "drift.json", "intent.json"] {
+            let target = v4_dir.join(name);
+            std::os::unix::fs::symlink(&outside, &target)?;
+            match name {
+                "decide.json" => assert!(super::read_decide_temperature(&v4_dir).is_err()),
+                "drift.json" => assert!(super::read_drift_config(&v4_dir).is_err()),
+                "intent.json" => assert!(super::read_intent_config(&v4_dir).is_err()),
+                _ => unreachable!(),
+            }
+            fs::remove_file(&target)?;
+
+            fs::hard_link(&outside, &target)?;
+            match name {
+                "decide.json" => assert!(super::read_decide_temperature(&v4_dir).is_err()),
+                "drift.json" => assert!(super::read_drift_config(&v4_dir).is_err()),
+                "intent.json" => assert!(super::read_intent_config(&v4_dir).is_err()),
+                _ => unreachable!(),
+            }
+            fs::remove_file(&target)?;
+        }
 
         fs::remove_dir_all(&v4_dir)?;
         Ok(())
