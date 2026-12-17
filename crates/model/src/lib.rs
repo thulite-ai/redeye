@@ -15,6 +15,7 @@ pub mod bf16;
 pub mod card;
 pub mod cascade;
 pub mod dd;
+pub mod decide_lora;
 pub mod encoder;
 pub mod encoder_annotate;
 pub mod encoder_bundle;

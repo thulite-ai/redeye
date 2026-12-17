@@ -54,9 +54,12 @@
 //! Its head logits are [`score_text_cutting_task`]'s, bit for bit, for the
 //! same text, with X-Ray on or off and for every thread count.
 
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::ops::Range;
 
+use crate::decide_lora::pack_decision_tokens;
 use crate::encoder::EncoderError;
 use crate::exec::Executor;
 use crate::ops;
@@ -986,10 +989,14 @@ type WindowChoice = (Vec<f32>, Vec<f32>, Vec<f32>);
 pub struct PreparedQuestion {
     /// Question type (`YesNo`, `Choice`, or `Rubric`).
     pub kind: QuestionKind,
-    /// Mean-pooled backbone vector for the question prompt (`hidden_size`).
+    /// Mean-pooled backbone vector for the question prompt (`hidden_size`), empty when using `decide_lora`.
     pub question: Vec<f32>,
-    /// Row-major mean-pooled backbone vectors for the options (`option_count * hidden_size`).
+    /// Row-major mean-pooled backbone vectors for the options (`option_count * hidden_size`), empty when using `decide_lora`.
     pub options: Vec<f32>,
+    /// Original question text (used for packed `decide_lora` header framing).
+    pub question_text: String,
+    /// Tokenized option IDs (used for packed `decide_lora` spans and symbolic copy-pointer features).
+    pub option_ids: Vec<Vec<u32>>,
     /// Candidate option count (`2..=DECIDE_OPTIONS_MAX`).
     pub option_count: usize,
     /// Optional ordinal numeric scores for [`QuestionKind::Rubric`].
@@ -1031,7 +1038,10 @@ pub fn prepare_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
     questions: &[DynamicQuestionSpec<'_>],
     exec: &E,
 ) -> Result<PreparedQuestionSet, TextError> {
-    if !bound.has_dynamic() || questions.is_empty() || questions.len() > DECIDE_QUESTIONS_MAX {
+    if (!bound.has_dynamic() && !bound.has_decide_lora())
+        || questions.is_empty()
+        || questions.len() > DECIDE_QUESTIONS_MAX
+    {
         return Err(TextError::Shape);
     }
     for spec in questions {
@@ -1101,6 +1111,7 @@ pub fn prepare_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
             })
     };
 
+    let use_lora = bound.has_decide_lora();
     let mut prepared = Vec::new();
     prepared
         .try_reserve_exact(questions.len())
@@ -1111,10 +1122,20 @@ pub fn prepare_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
         if q_set == Settling::Unsettled {
             settling = Settling::Unsettled;
         }
-        let q_vec = encode_short(&q_ids)?;
+        let q_vec = if use_lora {
+            Vec::new()
+        } else {
+            encode_short(&q_ids)?
+        };
         let mut o_vecs = Vec::new();
-        o_vecs
-            .try_reserve_exact(spec.options.len().saturating_mul(hidden))
+        if !use_lora {
+            o_vecs
+                .try_reserve_exact(spec.options.len().saturating_mul(hidden))
+                .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+        }
+        let mut option_ids = Vec::new();
+        option_ids
+            .try_reserve_exact(spec.options.len())
             .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
         for opt in spec.options {
             let (o_ids, o_set) = tok.encode(opt)?;
@@ -1122,9 +1143,17 @@ pub fn prepare_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
             if o_set == Settling::Unsettled {
                 settling = Settling::Unsettled;
             }
-            let ov = encode_short(&o_ids)?;
-            o_vecs.extend_from_slice(&ov);
+            if !use_lora {
+                let ov = encode_short(&o_ids)?;
+                o_vecs.extend_from_slice(&ov);
+            }
+            option_ids.push(o_ids);
         }
+        let mut question_text = String::new();
+        question_text
+            .try_reserve(spec.question.len())
+            .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+        question_text.push_str(spec.question);
         let rubric_scores = match spec.rubric_scores {
             Some(scores) => {
                 let mut v = Vec::new();
@@ -1139,6 +1168,8 @@ pub fn prepare_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
             kind: spec.kind,
             question: q_vec,
             options: o_vecs,
+            question_text,
+            option_ids,
             option_count: spec.options.len(),
             rubric_scores,
         });
@@ -1176,7 +1207,8 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
     cal: DecisionCalibration,
     exec: &E,
 ) -> Result<ScoredQuestionSet, TextError> {
-    if !bound.has_dynamic()
+    let use_lora = bound.has_decide_lora();
+    if (!bound.has_dynamic() && !use_lora)
         || prepared.questions.is_empty()
         || prepared.questions.len() > DECIDE_QUESTIONS_MAX
     {
@@ -1195,11 +1227,13 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
         return Err(TextError::Shape);
     }
     for pq in &prepared.questions {
-        if pq.option_count < 2
-            || pq.option_count > DECIDE_OPTIONS_MAX
-            || pq.question.len() != hidden
-            || pq.options.len() != pq.option_count.saturating_mul(hidden)
-        {
+        let vecs_ok = if use_lora {
+            pq.option_ids.len() == pq.option_count && !pq.question_text.is_empty()
+        } else {
+            pq.question.len() == hidden
+                && pq.options.len() == pq.option_count.saturating_mul(hidden)
+        };
+        if pq.option_count < 2 || pq.option_count > DECIDE_OPTIONS_MAX || !vecs_ok {
             return Err(TextError::Shape);
         }
         match pq.kind {
@@ -1277,46 +1311,127 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
         .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
     best_per_q.resize_with(prepared.questions.len(), || None);
 
-    for index in 0..framed.ranges().len() {
-        let window = framed
-            .window(&body, tok.lines.sep, index)
-            .ok_or(TextError::Encoder(EncoderError::Resource))?;
-        let batch_logits = bound
-            .score_question_batch_window(&window, &encoded_refs, exec)
-            .map_err(|e| match e {
-                EncoderError::TokenOutOfRange { .. } => TextError::OutOfVocabulary,
-                other => TextError::Encoder(other),
-            })?;
-        if batch_logits.len() != prepared.questions.len() {
-            return Err(TextError::Shape);
+    if use_lora {
+        let (opt_prefix_ids, _) = tok.encode("Option: ")?;
+        let (doc_prefix_ids, _) = tok.encode("Content:\n")?;
+        check_ids(
+            &[&opt_prefix_ids, &doc_prefix_ids],
+            |id| tok.table.is_special(id),
+            outside,
+        )?;
+        let special_ids = [tok.lines.cls, tok.lines.sep];
+        let task_str = task.unwrap_or("Evaluate this payload.");
+        let mut header_buf = String::new();
+
+        for range in framed.ranges() {
+            let body_win = body.get(range.clone()).unwrap_or(&[]);
+            for (slot, pq) in best_per_q.iter_mut().zip(&prepared.questions) {
+                header_buf.clear();
+                let _ = write!(&mut header_buf, "Task: ");
+                for ch in task_str.chars().take(180) {
+                    header_buf.push(ch);
+                }
+                header_buf.push_str("\nQuestion: ");
+                for ch in pq.question_text.chars().take(180) {
+                    header_buf.push(ch);
+                }
+                let (header_ids, hdr_set) = tok.encode(&header_buf)?;
+                check_ids(&[&header_ids], |id| tok.table.is_special(id), outside)?;
+                if hdr_set == Settling::Unsettled {
+                    settling = Settling::Unsettled;
+                }
+                let opt_slices: Vec<&[u32]> = pq.option_ids.iter().map(Vec::as_slice).collect();
+                let seq_cap = if pq.option_count > 16 { 1024 } else { 896 };
+                let max_len = bound.config().max_seq_len.min(seq_cap);
+                let packed = pack_decision_tokens(
+                    tok.lines.cls,
+                    tok.lines.sep,
+                    &header_ids,
+                    &opt_prefix_ids,
+                    &opt_slices,
+                    &doc_prefix_ids,
+                    body_win,
+                    max_len,
+                    64,
+                )
+                .map_err(TextError::Encoder)?;
+                let raw_logits = bound
+                    .score_packed_lora_question(&packed, &special_ids, exec)
+                    .map_err(|e| match e {
+                        EncoderError::TokenOutOfRange { .. } => TextError::OutOfVocabulary,
+                        other => TextError::Encoder(other),
+                    })?;
+                if raw_logits.len() != pq.option_count || raw_logits.iter().any(|v| !v.is_finite())
+                {
+                    return Err(TextError::Shape);
+                }
+                let mut cal_logits = Vec::new();
+                cal_logits
+                    .try_reserve_exact(raw_logits.len())
+                    .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+                for &v in &raw_logits {
+                    let scaled = v / cal.temperature;
+                    if !scaled.is_finite() {
+                        return Err(TextError::Encoder(EncoderError::Nonfinite));
+                    }
+                    cal_logits.push(scaled);
+                }
+                let mut probs = cal_logits.clone();
+                ops::softmax(&mut probs)
+                    .map_err(|_| TextError::Encoder(EncoderError::Nonfinite))?;
+                let take = match slot {
+                    None => true,
+                    Some((_, _, prev_probs)) => probs.first() < prev_probs.first(),
+                };
+                if take {
+                    *slot = Some((raw_logits, cal_logits, probs));
+                }
+            }
         }
-        for ((slot, raw_logits), pq) in best_per_q
-            .iter_mut()
-            .zip(batch_logits)
-            .zip(&prepared.questions)
-        {
-            if raw_logits.len() != pq.option_count || raw_logits.iter().any(|v| !v.is_finite()) {
+    } else {
+        for index in 0..framed.ranges().len() {
+            let window = framed
+                .window(&body, tok.lines.sep, index)
+                .ok_or(TextError::Encoder(EncoderError::Resource))?;
+            let batch_logits = bound
+                .score_question_batch_window(&window, &encoded_refs, exec)
+                .map_err(|e| match e {
+                    EncoderError::TokenOutOfRange { .. } => TextError::OutOfVocabulary,
+                    other => TextError::Encoder(other),
+                })?;
+            if batch_logits.len() != prepared.questions.len() {
                 return Err(TextError::Shape);
             }
-            let mut cal_logits = Vec::new();
-            cal_logits
-                .try_reserve_exact(raw_logits.len())
-                .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
-            for &v in &raw_logits {
-                let scaled = v / cal.temperature;
-                if !scaled.is_finite() {
-                    return Err(TextError::Encoder(EncoderError::Nonfinite));
+            for ((slot, raw_logits), pq) in best_per_q
+                .iter_mut()
+                .zip(batch_logits)
+                .zip(&prepared.questions)
+            {
+                if raw_logits.len() != pq.option_count || raw_logits.iter().any(|v| !v.is_finite())
+                {
+                    return Err(TextError::Shape);
                 }
-                cal_logits.push(scaled);
-            }
-            let mut probs = cal_logits.clone();
-            ops::softmax(&mut probs).map_err(|_| TextError::Encoder(EncoderError::Nonfinite))?;
-            let take = match slot {
-                None => true,
-                Some((_, _, prev_probs)) => probs.first() < prev_probs.first(),
-            };
-            if take {
-                *slot = Some((raw_logits, cal_logits, probs));
+                let mut cal_logits = Vec::new();
+                cal_logits
+                    .try_reserve_exact(raw_logits.len())
+                    .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+                for &v in &raw_logits {
+                    let scaled = v / cal.temperature;
+                    if !scaled.is_finite() {
+                        return Err(TextError::Encoder(EncoderError::Nonfinite));
+                    }
+                    cal_logits.push(scaled);
+                }
+                let mut probs = cal_logits.clone();
+                ops::softmax(&mut probs)
+                    .map_err(|_| TextError::Encoder(EncoderError::Nonfinite))?;
+                let take = match slot {
+                    None => true,
+                    Some((_, _, prev_probs)) => probs.first() < prev_probs.first(),
+                };
+                if take {
+                    *slot = Some((raw_logits, cal_logits, probs));
+                }
             }
         }
     }

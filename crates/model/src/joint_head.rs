@@ -200,6 +200,14 @@ pub(crate) fn check_linear(layer: &LinearLayer, rows: usize, cols: usize) -> Res
     layer.check(rows, cols)
 }
 
+/// A linear layer `rows` by `cols` with no bias (e.g. `LoRA` low-rank matrices).
+pub(crate) fn check_linear_no_bias(layer: &LinearLayer, rows: usize, cols: usize) -> Result<()> {
+    if layer.bias().is_some() {
+        return Err(EncoderError::Shape);
+    }
+    layer.check(rows, cols)
+}
+
 /// `norm` of `x` into `out`, both one row.
 pub(crate) fn norm_into(norm: &AffineNorm, x: &[f32], out: &mut [f32]) -> Result<()> {
     layer_norm(x, Some(&norm.weight), Some(&norm.bias), norm.eps, out)
@@ -380,6 +388,55 @@ pub struct CrossFieldLayer {
     pub attn: AttentionProjections,
     /// The feed-forward (`norm2`, `ff1`, `ff2`).
     pub ffn: FeedForward,
+}
+
+impl CrossFieldLayer {
+    pub(crate) fn check(&self, width: usize, ff: usize) -> Result<()> {
+        check_norm(&self.norm1, width)?;
+        self.attn.check(width)?;
+        self.ffn.check(width, ff)
+    }
+
+    pub(crate) fn apply<K: Q8Kernels + ?Sized>(
+        &self,
+        k: &K,
+        meter: &ScratchMeter,
+        width: usize,
+        heads: usize,
+        fields: &mut [f32],
+        n: usize,
+    ) -> Result<()> {
+        let hd = width.checked_div(heads).ok_or(EncoderError::Shape)?;
+        let scale = 1.0 / prim::sqrt(ops::count(hd));
+        let normed = norm_rows(meter, &self.norm1, fields)?;
+        let q_all = linear(k, meter, &self.attn.q_proj, &normed, n)?;
+        let k_all = linear(k, meter, &self.attn.k_proj, &normed, n)?;
+        let v_all = linear(k, meter, &self.attn.v_proj, &normed, n)?;
+        drop(normed);
+        let mut ctx = meter.take(mul(n, width)?, 0.0_f32)?;
+        let mut probs = meter.take(n, 0.0_f32)?;
+        for q in 0..n {
+            for head in 0..heads {
+                let query = row(row(&q_all, q, width)?, head, hd)?;
+                for (j, prob) in probs.iter_mut().enumerate() {
+                    *prob = ops::dot(query, row(row(&k_all, j, width)?, head, hd)?) * scale;
+                }
+                k.softmax_slice(&mut probs)?;
+                let values = v_all.get(mul(head, hd)?..).ok_or(EncoderError::Shape)?;
+                let out = row_mut(row_mut(&mut ctx, q, width)?, head, hd)?;
+                k.attn_weighted_sum_head(&probs, values, width, 0, out)?;
+            }
+        }
+        drop((q_all, k_all, v_all, probs));
+        let out = linear(k, meter, &self.attn.o_proj, &ctx, n)?;
+        drop(ctx);
+        for (v, a) in fields.iter_mut().zip(out.iter()) {
+            *v += a;
+        }
+        drop(out);
+        finite(fields)?;
+        self.ffn.apply(k, meter, fields, n)
+    }
 }
 
 /// The joint field head's parameters, as [`JointFieldHead::new`] takes
@@ -1048,37 +1105,7 @@ impl JointFieldHead {
         fields: &mut [f32],
         n: usize,
     ) -> Result<()> {
-        let (d, heads) = (self.width, self.heads);
-        let hd = d.checked_div(heads).ok_or(EncoderError::Shape)?;
-        let scale = 1.0 / prim::sqrt(ops::count(hd));
-        let normed = norm_rows(meter, &layer.norm1, fields)?;
-        let q_all = linear(k, meter, &layer.attn.q_proj, &normed, n)?;
-        let k_all = linear(k, meter, &layer.attn.k_proj, &normed, n)?;
-        let v_all = linear(k, meter, &layer.attn.v_proj, &normed, n)?;
-        drop(normed);
-        let mut ctx = meter.take(mul(n, d)?, 0.0_f32)?;
-        let mut probs = meter.take(n, 0.0_f32)?;
-        for q in 0..n {
-            for head in 0..heads {
-                let query = row(row(&q_all, q, d)?, head, hd)?;
-                for (j, prob) in probs.iter_mut().enumerate() {
-                    *prob = ops::dot(query, row(row(&k_all, j, d)?, head, hd)?) * scale;
-                }
-                k.softmax_slice(&mut probs)?;
-                let values = v_all.get(mul(head, hd)?..).ok_or(EncoderError::Shape)?;
-                let out = row_mut(row_mut(&mut ctx, q, d)?, head, hd)?;
-                k.attn_weighted_sum_head(&probs, values, d, 0, out)?;
-            }
-        }
-        drop((q_all, k_all, v_all, probs));
-        let out = linear(k, meter, &layer.attn.o_proj, &ctx, n)?;
-        drop(ctx);
-        for (v, a) in fields.iter_mut().zip(out.iter()) {
-            *v += a;
-        }
-        drop(out);
-        finite(fields)?;
-        layer.ffn.apply(k, meter, fields, n)
+        layer.apply(k, meter, self.width, self.heads, fields, n)
     }
 }
 
@@ -1458,6 +1485,28 @@ impl<'s, 'a> HeadReader<'s, 'a> {
         self.note(weight)?;
         self.note(bias)?;
         Ok(layer)
+    }
+
+    /// `base.weight` (`I8` with its scale, or binary32) with no bias, its shape from the weight's.
+    pub(crate) fn linear_no_bias(&mut self, base: &str) -> Result<LinearLayer> {
+        let weight = name(&[base, ".weight"])?;
+        let [rows, cols] = *self.shape(&weight, &[Dtype::I8, Dtype::F32])? else {
+            return Err(EncoderError::Shape);
+        };
+        let layer = load_linear_as(self.set, self.mode, &weight, None, rows, cols)?;
+        if layer.is_q8() {
+            self.note(name(&[&weight, crate::encoder::Q8_SCALE_SUFFIX])?)?;
+        }
+        self.note(weight)?;
+        Ok(layer)
+    }
+
+    pub(crate) fn cross_field(&mut self, base: &str, width: usize) -> Result<CrossFieldLayer> {
+        Ok(CrossFieldLayer {
+            norm1: self.norm(&name(&[base, ".norm1"])?, width)?,
+            attn: self.attention(base)?,
+            ffn: self.ffn(base, ".norm2", width)?,
+        })
     }
 
     fn attention(&mut self, base: &str) -> Result<AttentionProjections> {

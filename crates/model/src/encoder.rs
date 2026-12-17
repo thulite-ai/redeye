@@ -1089,13 +1089,61 @@ impl EncoderModel {
         self.forward_states_lanes(token_ids, k, &Spread(exec))
     }
 
+    /// [`EncoderModel::forward_states_with_exec`] with an isolated low-rank
+    /// `LoRA` adapter applied on top of the frozen backbone projections (used
+    /// exclusively by `redeye decide` when a kit provides a pinned
+    /// `decide_lora.safetensors` sidecar). Base `scan`, `xray`, and `mcp-proxy`
+    /// paths never pass a `LoRA` adapter, guaranteeing 0-ULP isolation.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` when `lora` does not match this encoder's layer count or
+    /// dimensions; then as [`EncoderModel::forward_states_with_exec`].
+    pub fn forward_states_with_lora_exec<K: Q8Kernels + Sync + ?Sized, E: Executor + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        lora: &crate::decide_lora::EncoderLora,
+        k: &K,
+        exec: &E,
+    ) -> Result<Vec<f32>> {
+        self.forward_states_lanes_opt(token_ids, Some(lora), k, &Spread(exec))
+    }
+
+    /// [`EncoderModel::forward_states_with_lora_exec`] running inline on the
+    /// caller thread.
+    ///
+    /// # Errors
+    ///
+    /// As [`EncoderModel::forward_states_with_lora_exec`].
+    pub fn forward_states_with_lora_q8<K: Q8Kernels + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        lora: &crate::decide_lora::EncoderLora,
+        k: &K,
+    ) -> Result<Vec<f32>> {
+        self.forward_states_lanes_opt(token_ids, Some(lora), k, &Inline)
+    }
+
     pub(crate) fn forward_states_lanes<K: Q8Kernels + ?Sized, L: Lanes<K>>(
         &self,
         token_ids: &[u32],
         k: &K,
         lanes: &L,
     ) -> Result<Vec<f32>> {
+        self.forward_states_lanes_opt(token_ids, None, k, lanes)
+    }
+
+    fn forward_states_lanes_opt<K: Q8Kernels + ?Sized, L: Lanes<K>>(
+        &self,
+        token_ids: &[u32],
+        lora: Option<&crate::decide_lora::EncoderLora>,
+        k: &K,
+        lanes: &L,
+    ) -> Result<Vec<f32>> {
         k.enter()?;
+        if let Some(adapter) = lora {
+            adapter.check_for_config(&self.config)?;
+        }
         let seq = self.admit(token_ids)?;
         let h = self.config.hidden_size;
         let mut x = zeros(mul(seq, h)?)?;
@@ -1112,8 +1160,15 @@ impl EncoderModel {
         }
         let rotary = self.rotary_tables(seq, k, lanes)?;
         for (l, layer) in self.weights.layers.iter().enumerate() {
-            self.attention(l, layer, &mut x, seq, &rotary, k, lanes)?;
-            self.mlp(l, layer, &mut x, k, lanes)?;
+            let layer_lora = match lora {
+                Some(adapter) => Some((
+                    adapter.layers.get(l).ok_or(EncoderError::Shape)?,
+                    adapter.scale,
+                )),
+                None => None,
+            };
+            self.attention(l, layer, layer_lora, &mut x, seq, &rotary, k, lanes)?;
+            self.mlp(l, layer, layer_lora, &mut x, k, lanes)?;
         }
         let bias = self.redeye.as_ref().map(|r| r.final_norm_bias.as_slice());
         self.norm_rows(&mut x, &self.weights.final_norm, bias, k, lanes)?;
@@ -1165,10 +1220,32 @@ impl EncoderModel {
         clippy::too_many_arguments,
         reason = "the layer, its inputs, the pass's rotary tables and the executor"
     )]
+    fn add_lora_from_mid<K: Q8Kernels + ?Sized, L: Lanes<K>>(
+        mid: &[f32],
+        seq: usize,
+        b: &LinearLayer,
+        scale: f32,
+        out: &mut [f32],
+        k: &K,
+        lanes: &L,
+    ) -> Result<()> {
+        let mut delta = zeros(out.len())?;
+        b.forward_batch_lanes(k, mid, seq, &mut delta, lanes)?;
+        for (y, d) in out.iter_mut().zip(&delta) {
+            *y += *d * scale;
+        }
+        finite(out)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the layer, optional LoRA adapter, its inputs, rotary tables and executor"
+    )]
     fn project<K: Q8Kernels + ?Sized, L: Lanes<K>>(
         &self,
         index: usize,
         layer: &EncoderLayer,
+        layer_lora: Option<(&crate::decide_lora::EncoderLayerLora, f32)>,
         normed: &[f32],
         seq: usize,
         rotary: &Rotary,
@@ -1190,6 +1267,14 @@ impl EncoderModel {
         layer
             .value
             .forward_batch_lanes(k, normed, seq, &mut values, lanes)?;
+        if let Some((ll, scale)) = layer_lora {
+            let mut mid = zeros(mul(seq, ll.qkv_a.rows())?)?;
+            ll.qkv_a
+                .forward_batch_lanes(k, normed, seq, &mut mid, lanes)?;
+            Self::add_lora_from_mid(&mid, seq, &ll.query_b, scale, &mut queries, k, lanes)?;
+            Self::add_lora_from_mid(&mid, seq, &ll.key_b, scale, &mut keys, k, lanes)?;
+            Self::add_lora_from_mid(&mid, seq, &ll.value_b, scale, &mut values, k, lanes)?;
+        }
         let (cos, sin) = rotary.of(index)?;
         let half = self.inverse.get(index).ok_or(EncoderError::Shape)?.len();
         // `RedeyeBaseV1`'s QK-Norm: each head's query (and key) normalized
@@ -1236,6 +1321,7 @@ impl EncoderModel {
         &self,
         index: usize,
         layer: &EncoderLayer,
+        layer_lora: Option<(&crate::decide_lora::EncoderLayerLora, f32)>,
         x: &mut [f32],
         seq: usize,
         rotary: &Rotary,
@@ -1252,7 +1338,8 @@ impl EncoderModel {
                 .map(|n| n.attn_norm_bias.as_slice());
             self.norm_rows(&mut normed, norm, bias, k, lanes)?;
         }
-        let [queries, keys, values] = self.project(index, layer, &normed, seq, rotary, k, lanes)?;
+        let [queries, keys, values] =
+            self.project(index, layer, layer_lora, &normed, seq, rotary, k, lanes)?;
         // Every head's keys transposed once per layer (coordinate `d` of key
         // `j` at `d * seq + j` within the head's block), so that a score's
         // lanes read adjacent keys; the values are read as stored.
@@ -1297,6 +1384,12 @@ impl EncoderModel {
         layer
             .output
             .forward_batch_lanes(k, &mixed_all, seq, &mut projected_all, lanes)?;
+        if let Some((ll, scale)) = layer_lora {
+            let mut mid = zeros(mul(seq, ll.output_a.rows())?)?;
+            ll.output_a
+                .forward_batch_lanes(k, &mixed_all, seq, &mut mid, lanes)?;
+            Self::add_lora_from_mid(&mid, seq, &ll.output_b, scale, &mut projected_all, k, lanes)?;
+        }
         for (stream, add) in x.iter_mut().zip(&projected_all) {
             *stream += add;
         }
@@ -1307,6 +1400,7 @@ impl EncoderModel {
         &self,
         index: usize,
         layer: &EncoderLayer,
+        layer_lora: Option<(&crate::decide_lora::EncoderLayerLora, f32)>,
         x: &mut [f32],
         k: &K,
         lanes: &L,
@@ -1326,6 +1420,13 @@ impl EncoderModel {
         layer
             .up
             .forward_batch_lanes(k, &normed, seq, &mut up, lanes)?;
+        if let Some((ll, scale)) = layer_lora {
+            let mut mid = zeros(mul(seq, ll.wi_a.rows())?)?;
+            ll.wi_a
+                .forward_batch_lanes(k, &normed, seq, &mut mid, lanes)?;
+            Self::add_lora_from_mid(&mid, seq, &ll.gate_b, scale, &mut gate, k, lanes)?;
+            Self::add_lora_from_mid(&mid, seq, &ll.up_b, scale, &mut up, k, lanes)?;
+        }
         match self.config.arch {
             EncoderArch::UltraBert => {
                 // Elementwise, by token rows: each output is `silu(g) * u`.
@@ -1345,6 +1446,12 @@ impl EncoderModel {
         layer
             .down
             .forward_batch_lanes(k, &gate, seq, &mut down, lanes)?;
+        if let Some((ll, scale)) = layer_lora {
+            let mut mid = zeros(mul(seq, ll.down_a.rows())?)?;
+            ll.down_a
+                .forward_batch_lanes(k, &gate, seq, &mut mid, lanes)?;
+            Self::add_lora_from_mid(&mid, seq, &ll.down_b, scale, &mut down, k, lanes)?;
+        }
         for (xv, p) in x.iter_mut().zip(&down) {
             *xv += p;
         }

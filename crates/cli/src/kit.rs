@@ -17,6 +17,8 @@ use redeye_core::prepass::{FOOTER_BYTES_MAX, Prepass, Prepassed, Settling, SpanS
 use redeye_model::card::{
     Calibration, EncoderPin, EncoderSets, MeasuredOn, ModelCard, calibrated_ppm, log_odds_to_ppm,
 };
+use redeye_model::decide_lora::DecideLoraSidecar;
+use redeye_model::encoder::{EncoderConfig, WeightLoadMode};
 use redeye_model::encoder_annotate::{BundleFiles, CardBoundEncoder, admit_card};
 use redeye_model::encoder_joint::{JointBoundEncoder, admit_joint_card};
 use redeye_model::encoder_text::{
@@ -26,6 +28,7 @@ use redeye_model::encoder_text::{
 };
 use redeye_model::framing::{TaskMode, TaskRead};
 use redeye_model::identity::Description;
+use redeye_model::joint_head::JOINT_HEADS;
 use redeye_model::quant_i8::Q8Kernels;
 use redeye_model::question::{Caution, Question, QuestionSet, Shape};
 use redeye_model::tier::{EncoderTier, ModelTier, XRayHeadKind};
@@ -332,13 +335,14 @@ fn required_pinned_files(dir: &Path) -> [&'static str; 5] {
 
 /// Optional runtime files: when present in the kit directory, `SHA256SUMS`
 /// must pin them too.
-pub(crate) const OPTIONAL_PINNED_FILES: [&str; 6] = [
+pub(crate) const OPTIONAL_PINNED_FILES: [&str; 7] = [
     "xray.safetensors",
     "xray.json",
     "decide.json",
     "drift.json",
     "intent.json",
     "cascade.json",
+    "decide_lora.safetensors",
 ];
 
 /// Read `path` only after verifying it is a regular file, so a FIFO,
@@ -1399,6 +1403,39 @@ pub(crate) fn read_single_link_regular_bounded(
     Ok(bytes)
 }
 
+/// Maximum admitted size (64 MiB) of an optional `decide_lora.safetensors` sidecar.
+pub(crate) const DECIDE_LORA_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Read optional `SHA256SUMS`-pinned `decide_lora.safetensors` sidecar for
+/// `redeye decide` (never loaded on `scan`, `xray`, or `mcp-proxy` security paths).
+///
+/// # Errors
+///
+/// Refuses symlinks, hardlinks, special files, oversized files, unpinned/tampered
+/// digests, non-Q8 linear weights, or invalid shapes fail-closed.
+pub(crate) fn read_decide_lora_sidecar(
+    dir: &Path,
+    cfg: &EncoderConfig,
+) -> Result<Option<DecideLoraSidecar>, String> {
+    let path = dir.join("decide_lora.safetensors");
+    if let Err(e) = fs::symlink_metadata(&path)
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        return Ok(None);
+    }
+    let bytes =
+        read_single_link_regular_bounded(&path, "decide_lora.safetensors", DECIDE_LORA_MAX_BYTES)?;
+    verify_pinned_file_in_sha256sums(dir, "decide_lora.safetensors", &bytes)?;
+    let sidecar = DecideLoraSidecar::from_safetensors_with_mode(
+        &bytes,
+        cfg,
+        JOINT_HEADS,
+        WeightLoadMode::Q8Only,
+    )
+    .map_err(|e| format!("invalid decide_lora.safetensors: {e:?}"))?;
+    Ok(Some(sidecar))
+}
+
 /// Read optional `SHA256SUMS`-pinned `cascade.json` split-conformal escalation
 /// band for fast -> deep cascades. Refuses symlinks, hardlinks, special files,
 /// oversized files, unpinned or tampered files, and invalid bands fail-closed.
@@ -1949,7 +1986,7 @@ impl LoadedKit {
                     .map_err(|e| format!("cannot read xray.safetensors: {e}"))?;
                 shards.push(xray);
             }
-            let bound = admit_joint_card(
+            let mut bound = admit_joint_card(
                 &card_bytes,
                 &pin,
                 EncoderSets {
@@ -1963,6 +2000,11 @@ impl LoadedKit {
                 backend,
             )
             .map_err(|e| format!("kit admission refused: {}", e.name()))?;
+            if let Some(sidecar) = read_decide_lora_sidecar(dir, bound.config())? {
+                bound
+                    .attach_decide_lora(sidecar)
+                    .map_err(|e| format!("decide_lora attachment refused: {e:?}"))?;
+            }
             let tokenizer =
                 AdmittedTokenizer::admit_joint(&bound, tokenizer_bytes).map_err(|e| match e {
                     TextError::TokenizerDigest => {
@@ -2273,7 +2315,7 @@ impl LoadedKit {
         let KitEngine::V4(bound) = &self.engine else {
             return Err("kit does not include a v4 DynamicOptionHead".to_owned());
         };
-        if !bound.has_dynamic() {
+        if !bound.has_dynamic() && !bound.has_decide_lora() {
             return Err("kit does not include a DynamicOptionHead".to_owned());
         }
         // Validate calibration and question specs strictly BEFORE cache lookup
@@ -2735,6 +2777,15 @@ fn write_kit_sidecars(out: &mut String, kit: &LoadedKit) {
         }
     }
     let mut sidecar_lines: Vec<String> = Vec::new();
+    if let KitEngine::V4(bound) = &kit.engine
+        && let Some(sidecar) = bound.decide_lora()
+    {
+        sidecar_lines.push(format!(
+            "  decide_lora.safetensors rank {} · width {} (0-ULP isolated)",
+            sidecar.lora.rank,
+            sidecar.readout.width()
+        ));
+    }
     if kit.dir.join("decide.json").is_file() {
         match read_decide_temperature(&kit.dir) {
             Ok(temp) => {
@@ -3877,6 +3928,330 @@ mod tests {
             }
             fs::remove_file(&target)?;
         }
+
+        fs::remove_dir_all(&v4_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        clippy::indexing_slicing,
+        reason = "end-to-end fixture builder and 0-ULP isolation/tamper assertions"
+    )]
+    fn decide_lora_sidecar_loads_preserves_zero_ulp_scan_isolation_and_refuses_tampering()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use redeye_model::encoder_text::{DecisionCalibration, DynamicQuestionSpec, QuestionKind};
+        use redeye_model::safetensors::{Dtype, TensorSpec, encode_safetensors};
+        use std::fmt::Write as _;
+
+        // Build a valid Q8 `decide_lora.safetensors` matching kit_fixture's v4 micro backbone
+        // (hidden=64, intermediate=128, layers=2, rank=2, width=16, ff=32, heads=4).
+        let build_lora_bytes = |extra_tensor: bool| -> Vec<u8> {
+            let (h, inter, layers, r, width, ff) =
+                (64_usize, 128_usize, 2_usize, 2_usize, 16_usize, 32_usize);
+            let mut bufs: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+            let push_f32 = |bufs: &mut Vec<(String, Dtype, Vec<usize>, Vec<u8>)>,
+                            name: String,
+                            shape: Vec<usize>,
+                            vals: &[f32]| {
+                let mut raw = Vec::with_capacity(vals.len() * 4);
+                for &v in vals {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+                bufs.push((name, Dtype::F32, shape, raw));
+            };
+            let push_q8 = |bufs: &mut Vec<(String, Dtype, Vec<usize>, Vec<u8>)>,
+                           base: String,
+                           rows: usize,
+                           cols: usize,
+                           seed: usize,
+                           with_bias: bool| {
+                let mut q = Vec::with_capacity(rows * cols);
+                for i in 0..(rows * cols) {
+                    let v = (((i.wrapping_mul(31).wrapping_add(seed * 17)) % 25) as i8) - 12;
+                    q.push(v.to_le_bytes()[0]);
+                }
+                bufs.push((format!("{base}.weight"), Dtype::I8, vec![rows, cols], q));
+                let scales = vec![0.005_f32; rows];
+                push_f32(bufs, format!("{base}.weight.q8_scale"), vec![rows], &scales);
+                if with_bias {
+                    let bias = vec![0.01_f32; rows];
+                    push_f32(bufs, format!("{base}.bias"), vec![rows], &bias);
+                }
+            };
+            let push_norm =
+                |bufs: &mut Vec<(String, Dtype, Vec<usize>, Vec<u8>)>, base: &str, len: usize| {
+                    push_f32(
+                        bufs,
+                        format!("{base}.weight"),
+                        vec![len],
+                        &vec![1.0_f32; len],
+                    );
+                    push_f32(bufs, format!("{base}.bias"), vec![len], &vec![0.0_f32; len]);
+                };
+
+            push_f32(&mut bufs, "meta.lora_scale".to_owned(), vec![1], &[2.0_f32]);
+            for l in 0..layers {
+                let p = format!("lora.layers.{l}");
+                push_q8(&mut bufs, format!("{p}.qkv_a"), r, h, l * 20 + 1, false);
+                push_q8(&mut bufs, format!("{p}.query_b"), h, r, l * 20 + 2, false);
+                push_q8(&mut bufs, format!("{p}.key_b"), h, r, l * 20 + 3, false);
+                push_q8(&mut bufs, format!("{p}.value_b"), h, r, l * 20 + 4, false);
+                push_q8(&mut bufs, format!("{p}.output_a"), r, h, l * 20 + 5, false);
+                push_q8(&mut bufs, format!("{p}.output_b"), h, r, l * 20 + 6, false);
+                push_q8(&mut bufs, format!("{p}.wi_a"), r, h, l * 20 + 7, false);
+                push_q8(
+                    &mut bufs,
+                    format!("{p}.gate_b"),
+                    inter,
+                    r,
+                    l * 20 + 8,
+                    false,
+                );
+                push_q8(&mut bufs, format!("{p}.up_b"), inter, r, l * 20 + 9, false);
+                push_q8(
+                    &mut bufs,
+                    format!("{p}.down_a"),
+                    r,
+                    inter,
+                    l * 20 + 10,
+                    false,
+                );
+                push_q8(&mut bufs, format!("{p}.down_b"), h, r, l * 20 + 11, false);
+            }
+            push_norm(&mut bufs, "readout.span_norm", h);
+            push_q8(&mut bufs, "readout.attn_w".to_owned(), 1, h, 101, true);
+            push_q8(
+                &mut bufs,
+                "readout.proj".to_owned(),
+                width,
+                h * 3,
+                102,
+                true,
+            );
+            push_q8(
+                &mut bufs,
+                "readout.sym_proj.0".to_owned(),
+                width,
+                10,
+                103,
+                true,
+            );
+            push_q8(
+                &mut bufs,
+                "readout.sym_proj.2".to_owned(),
+                width,
+                width,
+                104,
+                true,
+            );
+            push_norm(&mut bufs, "readout.cf.norm1", width);
+            push_q8(
+                &mut bufs,
+                "readout.cf.q_proj".to_owned(),
+                width,
+                width,
+                105,
+                true,
+            );
+            push_q8(
+                &mut bufs,
+                "readout.cf.k_proj".to_owned(),
+                width,
+                width,
+                106,
+                true,
+            );
+            push_q8(
+                &mut bufs,
+                "readout.cf.v_proj".to_owned(),
+                width,
+                width,
+                107,
+                true,
+            );
+            push_q8(
+                &mut bufs,
+                "readout.cf.o_proj".to_owned(),
+                width,
+                width,
+                108,
+                true,
+            );
+            push_norm(&mut bufs, "readout.cf.norm2", width);
+            push_q8(&mut bufs, "readout.cf.ff1".to_owned(), ff, width, 109, true);
+            push_q8(&mut bufs, "readout.cf.ff2".to_owned(), width, ff, 110, true);
+            push_norm(&mut bufs, "readout.out_norm", width);
+            push_q8(
+                &mut bufs,
+                "readout.scorer_0".to_owned(),
+                width,
+                width,
+                111,
+                true,
+            );
+            push_q8(
+                &mut bufs,
+                "readout.scorer_2".to_owned(),
+                1,
+                width,
+                112,
+                true,
+            );
+            if extra_tensor {
+                push_f32(
+                    &mut bufs,
+                    "extra.unexpected".to_owned(),
+                    vec![1],
+                    &[1.0_f32],
+                );
+            }
+
+            let specs: Vec<TensorSpec<'_>> = bufs
+                .iter()
+                .map(|(n, dt, sh, data)| TensorSpec {
+                    name: n.as_str(),
+                    dtype: *dt,
+                    shape: sh.as_slice(),
+                    bytes: data.as_slice(),
+                })
+                .collect();
+            encode_safetensors(&specs).unwrap()
+        };
+
+        let (v4_dir, _) = crate::kit_fixture::write_v4_kit("kit-decide-lora", true);
+        let base_kit =
+            super::LoadedKit::load(&v4_dir, redeye_simd::BestQ8::Scalar(redeye_simd::Scalar))?;
+        let base_scan =
+            base_kit.score(Some("t"), "hello world", super::OperatingProfile::Balanced)?;
+
+        // Write valid `decide_lora.safetensors` WITHOUT pinning -> MUST fail closed!
+        let lora_bytes = build_lora_bytes(false);
+        fs::write(v4_dir.join("decide_lora.safetensors"), &lora_bytes)?;
+        assert!(
+            super::LoadedKit::load(&v4_dir, redeye_simd::BestQ8::Scalar(redeye_simd::Scalar))
+                .is_err()
+        );
+
+        // Pin in SHA256SUMS -> loads cleanly, appears in `kit info`, and passes `verify_sha256sums`!
+        let sums_path = v4_dir.join("SHA256SUMS");
+        let orig_sums = fs::read_to_string(&sums_path)?;
+        let digest = sha256(&lora_bytes);
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        fs::write(
+            &sums_path,
+            format!("{orig_sums}{hex}  decide_lora.safetensors\n"),
+        )?;
+        assert!(verify_sha256sums(&v4_dir).is_ok());
+
+        let scalar_kit =
+            super::LoadedKit::load(&v4_dir, redeye_simd::BestQ8::Scalar(redeye_simd::Scalar))?;
+        let info = super::format_kit_info(&scalar_kit);
+        assert!(
+            info.contains("decide_lora.safetensors rank 2 · width 16 (0-ULP isolated)"),
+            "{info}"
+        );
+
+        // Literal 0-ULP isolation on V1 / A2 / X-Ray!
+        let lora_scan =
+            scalar_kit.score(Some("t"), "hello world", super::OperatingProfile::Balanced)?;
+        assert_eq!(
+            base_scan
+                .all_logits
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            lora_scan
+                .all_logits
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+
+        // Literal 0-ULP cross-backend (Scalar 1T vs host BestQ8 4T) through the admitted sidecar!
+        let packed = redeye_model::decide_lora::PackedDecisionSequence {
+            token_ids: vec![61, 1, 2, 62, 10, 11, 62, 12, 13, 62, 10, 11, 20, 21, 62],
+            spans: vec![(4, 6), (7, 9)],
+            doc_ids: vec![10, 11, 20, 21],
+            opt_ids: vec![vec![10, 11], vec![12, 13]],
+        };
+        let super::KitEngine::V4(scalar_bound) = &scalar_kit.engine else {
+            panic!("expected v4 kit");
+        };
+        let logits_scalar = scalar_bound
+            .score_packed_lora_question(&packed, &[61, 62, 63], &redeye_model::exec::Serial)
+            .map_err(|e| format!("{e:?}"))?;
+        let best_kit =
+            super::LoadedKit::load(&v4_dir, redeye_simd::BestQ8::detect())?.with_threads(4);
+        let super::KitEngine::V4(best_bound) = &best_kit.engine else {
+            panic!("expected v4 kit");
+        };
+        let exec4 = crate::exec::ScopedExecutor::new(4);
+        let logits_best = best_bound
+            .score_packed_lora_question(&packed, &[61, 62, 63], &exec4)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(logits_scalar.len(), 2);
+        assert!(logits_scalar.iter().all(|v| v.is_finite()));
+        assert_eq!(
+            logits_scalar
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            logits_best.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        // Micro fixture has window=32 (< 64 min packed length), so `decide_set_cached` fails closed cleanly.
+        let opts = ["allow", "block"];
+        let specs = [DynamicQuestionSpec {
+            kind: QuestionKind::YesNo,
+            question: "safe",
+            options: &opts,
+            rubric_scores: None,
+        }];
+        assert!(
+            scalar_kit
+                .decide_set_cached(
+                    &specs,
+                    Some("t"),
+                    "hello world",
+                    DecisionCalibration::default(),
+                    None,
+                )
+                .is_err()
+        );
+
+        // Tampered 1 byte in `decide_lora.safetensors` -> refused fail-closed!
+        let mut bad_bytes = lora_bytes.clone();
+        if let Some(last) = bad_bytes.last_mut() {
+            *last ^= 0x01;
+        }
+        fs::write(v4_dir.join("decide_lora.safetensors"), &bad_bytes)?;
+        assert!(
+            super::LoadedKit::load(&v4_dir, redeye_simd::BestQ8::Scalar(redeye_simd::Scalar))
+                .is_err()
+        );
+
+        // Extra unexpected tensor even when SHA256SUMS matches -> refused fail-closed!
+        let extra_bytes = build_lora_bytes(true);
+        let extra_dig = sha256(&extra_bytes);
+        let mut extra_hex = String::with_capacity(64);
+        for b in extra_dig {
+            let _ = write!(&mut extra_hex, "{b:02x}");
+        }
+        fs::write(v4_dir.join("decide_lora.safetensors"), &extra_bytes)?;
+        fs::write(
+            &sums_path,
+            format!("{orig_sums}{extra_hex}  decide_lora.safetensors\n"),
+        )?;
+        assert!(
+            super::LoadedKit::load(&v4_dir, redeye_simd::BestQ8::Scalar(redeye_simd::Scalar))
+                .is_err()
+        );
 
         fs::remove_dir_all(&v4_dir)?;
         Ok(())

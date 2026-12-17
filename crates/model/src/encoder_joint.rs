@@ -50,6 +50,7 @@ use redeye_core::wire::ModelIdentity;
 use crate::card::{
     CardError, EncoderPin, EncoderSets, MeasuredOn, ModelCard, QuestionPoint, XRAY_PROBE_QUESTIONS,
 };
+use crate::decide_lora::{DecideLoraSidecar, PackedDecisionSequence, compute_symbolic_copy_vec_10};
 use crate::encoder::{EncoderError, EncoderModel, WeightLoadMode};
 use crate::encoder_annotate::{BundleFiles, Trained};
 use crate::encoder_bundle::{BundleError, EncoderLayout, load_redeye_base, shard_digest};
@@ -240,6 +241,7 @@ pub struct JointBoundEncoder<K: Q8Kernels> {
     joint: JointFieldHead,
     dynamic: Option<DynamicOptionHead>,
     film: Option<FiLMHybridStage3XRayHead>,
+    decide_lora: Option<DecideLoraSidecar>,
     k: K,
     points: JointPoints,
     identity: ModelIdentity,
@@ -283,6 +285,34 @@ impl<K: Q8Kernels> JointBoundEncoder<K> {
     #[must_use]
     pub const fn has_dynamic(&self) -> bool {
         self.dynamic.is_some()
+    }
+
+    /// Whether an isolated `decide_lora.safetensors` sidecar is attached.
+    #[must_use]
+    pub const fn has_decide_lora(&self) -> bool {
+        self.decide_lora.is_some()
+    }
+
+    /// The attached isolated `decide_lora.safetensors` sidecar, if any.
+    #[must_use]
+    pub const fn decide_lora(&self) -> Option<&DecideLoraSidecar> {
+        self.decide_lora.as_ref()
+    }
+
+    /// Attach a validated `decide_lora.safetensors` sidecar used strictly by
+    /// `redeye decide` (never touched by `score_window` / `scan` / `xray`).
+    ///
+    /// # Errors
+    ///
+    /// `Shape`, `Bound`, or `NonfiniteWeight` if the sidecar does not match
+    /// this encoder's configuration.
+    pub fn attach_decide_lora(&mut self, sidecar: DecideLoraSidecar) -> Result<(), EncoderError> {
+        sidecar.lora.check_for_config(self.encoder.config())?;
+        if sidecar.readout.hidden() != self.encoder.config().hidden_size {
+            return Err(EncoderError::Shape);
+        }
+        self.decide_lora = Some(sidecar);
+        Ok(())
     }
 
     /// `A2`'s questions' names, in order.
@@ -445,6 +475,41 @@ impl<K: Q8Kernels> JointBoundEncoder<K> {
             out.push(scores);
         }
         Ok(out)
+    }
+
+    /// Score ONE packed listwise decision sequence through the isolated
+    /// `decide_lora.safetensors` sidecar (never touches `V1`/`A2`/`X-Ray`).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` when no `decide_lora` sidecar is attached; then any encoder or
+    /// readout refusal.
+    pub fn score_packed_lora_question<E: Executor + ?Sized>(
+        &self,
+        packed: &PackedDecisionSequence,
+        special_ids: &[u32],
+        exec: &E,
+    ) -> Result<Vec<f32>, EncoderError>
+    where
+        K: Sync,
+    {
+        let sidecar = self.decide_lora.as_ref().ok_or(EncoderError::Shape)?;
+        let states = self.encoder.forward_states_with_lora_exec(
+            &packed.token_ids,
+            &sidecar.lora,
+            &self.k,
+            exec,
+        )?;
+        let sym_vecs = compute_symbolic_copy_vec_10(&packed.doc_ids, &packed.opt_ids, special_ids)?;
+        let meter = ScratchMeter::with_budget(DecideLoraSidecar::scratch_budget());
+        sidecar.readout.score_spans_metered(
+            &states,
+            packed.token_ids.len(),
+            &packed.spans,
+            &sym_vecs,
+            &self.k,
+            &meter,
+        )
     }
 
     /// Mean-pooled backbone representation (`hidden` floats) of one token
@@ -700,6 +765,7 @@ pub fn admit_joint_card<K: Q8Kernels + Sync>(
         joint,
         dynamic,
         film,
+        decide_lora: None,
         k,
         points: JointPoints { v1, a2, points },
         identity: card.identity(),

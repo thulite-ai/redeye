@@ -747,6 +747,20 @@ pub(crate) fn seal_v4_kit(
         let bytes = crate::kit::read_single_link_regular_bounded(&opt_path, opt_name, 65_536)?;
         push_sum(opt_name, &bytes);
     }
+    {
+        let lora_path = dir.join("decide_lora.safetensors");
+        match fs::symlink_metadata(&lora_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                let bytes = crate::kit::read_single_link_regular_bounded(
+                    &lora_path,
+                    "decide_lora.safetensors",
+                    crate::kit::DECIDE_LORA_MAX_BYTES,
+                )?;
+                push_sum("decide_lora.safetensors", &bytes);
+            }
+        }
+    }
 
     // Atomically write model_card_v4.bin and SHA256SUMS (refusing symlinks).
     write_bytes_atomic_no_backup(&dir.join(CARD_V4), &card_bytes)?;
