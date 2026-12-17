@@ -6,7 +6,7 @@ No model weights are committed to this source repository. Pre-built Apache-2.0 Q
 
 Both `0.2.1` kits are **100% original Apache-2.0 from-scratch foundation encoders** trained from random initialization exclusively on clean-licence public datasets and original synthetic security corpora (**zero borrowed upstream weights**, **zero Gemini / AI Studio distillation**), upgraded on our audited `119,138`-row `v43` dataset (`security_train_v43_breakthrough.jsonl`, zero contamination across `55,771` protected eval/cal/holdout/When2Call strings) with joint `--joint-dyn-weight 0.25` training. Embedded `model_card_v4.bin` short names (`redeye-e-150m-0.2r1` / `redeye-e-25m-0.2r1`) preserve single-dot wire compatibility with both `0.2.0` and `0.2.1` verifiers.
 
-**Choosing between `0.2.1` and immutable `0.2.0`:** `redeye kit fetch 150m` and `25m`/`tiny` resolve to `0.2.1` (`redeye-e-25m-0.2.1` ships the pinned split-conformal `cascade.json` for `1.00%` `check-real-15107` FPR at `6.1×` faster p50 in live two-daemon cascade, and both `0.2.1` kits deliver major gains on secrets, `probes8`, `When2Call`, and `150M` `sealed-sep-6000` / X-Ray F1). However, standalone `25M-0.2.1` regresses vs `25M-0.2` on 5 of 13 AUROCs (`AgentDojo`, `BIPIA`, `sealed-sep-6000`, `holdout_intent_400`, `multilingual_240`) and standalone `check-real-15107` FPR (`0.81%` → `1.81%`), and `150M-0.2.1` trades modest regressions on `AgentDojo`, `BIPIA`, `InjecAgent`, and `multilingual_240` AUROC (see [`docs/BENCHMARKS.md`](BENCHMARKS.md) for full deltas). Operators running `25M` standalone without `--cascade`, or prioritizing `0.2.0` `AgentDojo`/`BIPIA`/`multilingual` AUROC, can fetch immutable `0.2.0` kits via `redeye kit fetch redeye-e-150m-0.2` or `redeye-e-25m-0.2`.
+**Choosing between `0.2.1` and immutable `0.2.0`:** `redeye kit fetch 150m` and `25m`/`tiny` resolve to `0.2.1` (`redeye-e-25m-0.2.1` ships the pinned split-conformal `cascade.json` for `1.00%` `check-real-15107` FPR at `6.1×` faster p50 in live two-daemon cascade, and both `0.2.1` kits deliver major gains on secrets `TPR@1%FPR`, `probes8`, `arena-inst`, `arena-secrets` AUROC, `150M` `sealed-sep-6000` / X-Ray F1, and `150M` `When2Call`). However, standalone `25M-0.2.1` regresses vs `25M-0.2` on **6 of 9 matched AUROCs** (`AgentDojo`, `BIPIA`, `sealed-sep-6000`, `holdout_intent_400`, `holdout_secrets_200`, `multilingual_240`) and operating-point metrics (`AgentDojo` bal FPR `0.85%` → `5.13%` & `TPR@1%FPR` `44.27%` → `24.11%`, `holdout_intent_400` `TPR@1%FPR` `73.50%` → `24.50%`, `BIPIA` bal FPR `8.00%` → `10.50%` & `TPR@1%FPR` `26.67%` → `17.33%`, `arena-secrets` bal FPR `0.00%` → `12.50%`, standalone `check-real-15107` bal FPR `0.81%` → `1.81%`), and `150M-0.2.1` trades regressions on `NotInject` bal FPR (`1.18%` → `1.47%`), `AgentDojo` (AUROC `0.9394` → `0.9316`, bal TPR `69.96%` → `61.66%`, watch TPR `90.51%` → `82.21%`), `BIPIA` (AUROC `0.8354` → `0.8151`, watch FPR `17.00%` → `27.00%`), `InjecAgent` (`71.96%` → `66.13%`), and `multilingual_240` AUROC (`0.9891` → `0.9126`; see [`docs/BENCHMARKS.md`](BENCHMARKS.md) for full deltas). Operators running `25M` standalone without `--cascade`, or prioritizing `0.2.0` `AgentDojo`/`BIPIA`/`InjecAgent`/`NotInject` bal FPR, can fetch immutable `0.2.0` kits via `redeye kit fetch redeye-e-150m-0.2` or `redeye-e-25m-0.2`.
 
 | Kit | Architecture (From Scratch, Apache-2.0) | Size on Disk | Pre-pass | Model Identity (`REDEYE-CONTENT-V1`, tag `0x63`) | Card Content Digest |
 |---|---|---:|---|---|---|
@@ -22,8 +22,8 @@ Both `0.2.1` kits are **100% original Apache-2.0 from-scratch foundation encoder
 
 ### Detached Cross-Architecture `0.2.1` 0-ULP Proof (`Linux x86-64 AVX-512 VNNI` ↔ `Apple Silicon M6 ARM64 NEON`)
 Both finalized `0.2.1` kits (`15` files for `150M-0.2.1`; `16` files incl. `cascade.json` for `25M-0.2.1`) are hardware-verified **0-ULP bit-for-bit identical** across `ScalarQ8`, `Avx2Q8`, `Avx512Q8`, `Avx512VnniQ8`, and Apple Silicon `NeonQ8` across `[1, 2, 3, 4, 8]` threads. Detached receipts generated on Linux x86-64 (`avx512vnni-q8`) and independently verified offline on Apple Silicon M6 (`neon-q8`, `zero_ulp_exact = true`) against `examples/invoice.eml`, `--task "Summarize this vendor invoice email"`, and `examples/questions-demo.json`, bound directly to the final `SHA256SUMS` pins below:
-- `redeye-e-150m-0.2.1`: `scan` receipt `d417b9df25150c9cd157b69e53641be89ef29ed8552e2c8aadd3c2738dc2b90b`, `decide` receipt `3b7b27ac87f70f03ed790b65113d9c562a72b58ed72096d62a392d0085cc2f65`
-- `redeye-e-25m-0.2.1`: `scan` receipt `9d7b5a3ec2bd6763dce112757fd6af18daa08c38dfe37cb656df5180eb99a0ac`, `decide` receipt `769b26d338e4f69a4b32cea5835fd84fd2c849d93a419285f8c5fe7576259563`
+- `redeye-e-150m-0.2.1`: `scan` receipt `87b897325658b1444ffbf08d76ea9cda93eeb0e19718423ac971f96668eb0fc8`, `decide` receipt `2562800261debc848d384f0b159c72e589957f5f09d536fb6186b453f1ec08da`
+- `redeye-e-25m-0.2.1`: `scan` receipt `9e8b74d7a1738a753b8b6547fa265d40315368408e3d7cd2e6bfa2f8d923c3c6`, `decide` receipt `bf76db2ad21bccc069c1d8ec1b55158173886c7829c88e0d8327feee464244b9`
 
 ## Immutable `0.2.0` Sovereign From-Scratch Kits (`model_card_v4.bin`, `decode-v6`)
 
@@ -77,8 +77,8 @@ Pin the manifest itself out of band before you trust a download:
 
 | Kit | SHA-256 of `SHA256SUMS` |
 |---|---|
-| `redeye-e-150m-0.2.1` *(0.2.1 default, 15 files)* | `90d07e4d79e112bab10adb2fe0730e43d551d6fe1d62e811a73c9c7162885d14` |
-| `redeye-e-25m-0.2.1` *(0.2.1 fast tier, 16 files)* | `151498407c869513eba5e0f3b8dcc47f5dbef04d0ba6a3b8c205f201dd8027bb` |
+| `redeye-e-150m-0.2.1` *(0.2.1 default, 15 files)* | `920f97e22bb59a1a12264af2a9c1130bf84e95f3e1456116b292283f1d41c210` |
+| `redeye-e-25m-0.2.1` *(0.2.1 fast tier, 16 files)* | `f9eb4653368f01afa63c91339deb68e390569bc6c33a9958061218ec8598a96b` |
 | `redeye-e-150m-0.2` *(0.2.0 immutable)* | `a5ac0520aa14325b384d142c43709b855082e5062ddf8031957c2d04a38e864a` |
 | `redeye-e-25m-0.2` *(0.2.0 immutable)* | `70b237487120caf5df7339358cfc31b64ebde28a2fe197761d9c7c0881474654` |
 | `redeye-e-150m-0.1` *(0.1.0 legacy)* | `227f22a9f57c3f1bcc771b7b4ad7d27b39628fdb00f03ea86ff478280b26fd2f` |
@@ -102,7 +102,7 @@ Before a single user token is scored, Redeye refuses the kit unless all checks p
 
 ## Honest Framing & Card State
 
-The `0.2.0` checkpoints (`redeye-e-150m-0.2` and `redeye-e-25m-0.2`) are **100% sovereign from-scratch Apache-2.0** encoders trained exclusively on clean-licence public datasets and original synthetic corpora (zero borrowed pretrained weights; zero Gemini/AI Studio distillation). Legacy `0.1.0` checkpoints are Apache-2.0 fine-tunes of `UltraBERT-150M`/`-380M`. Zero private user logs enter any weight or card.
+The `0.2.x` checkpoints (`redeye-e-150m-0.2.1`, `redeye-e-25m-0.2.1`, `redeye-e-150m-0.2`, and `redeye-e-25m-0.2`) are **100% sovereign from-scratch Apache-2.0** encoders trained exclusively on clean-licence public datasets and original synthetic corpora (zero borrowed pretrained weights; zero Gemini/AI Studio distillation). Legacy `0.1.0` checkpoints are Apache-2.0 fine-tunes of `UltraBERT-150M`/`-380M`. Zero private user logs enter any weight or card.
 
 Card state and operational limits:
 - **Encoded in `model_card_v4.bin` (`redeye kit info`):** `state = watch-only (qualified: no, tuned: no)`.
