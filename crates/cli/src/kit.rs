@@ -374,6 +374,12 @@ fn read_regular_file_to_string(path: &Path) -> std::io::Result<String> {
     String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+/// Maximum size (1 MiB) accepted for a kit `SHA256SUMS` manifest.
+pub(crate) const SHA256SUMS_MAX_BYTES: usize = 1024 * 1024;
+
+/// Maximum size (1 GiB) accepted for any individual file verified by `SHA256SUMS`.
+const PINNED_FILE_MAX_BYTES: usize = 1024 * 1024 * 1024;
+
 /// Verify every entry in `SHA256SUMS` inside `dir` (fail closed if missing,
 /// unreadable, empty, or omitting any runtime artifact the kit loads).
 ///
@@ -385,14 +391,8 @@ fn read_regular_file_to_string(path: &Path) -> std::io::Result<String> {
 ///
 /// Refuses missing/unreadable/empty `SHA256SUMS`, malformed lines, path
 /// traversal (`..` or absolute path), duplicate entries, non-regular entries
-/// (such as directories or named pipes), missing required artifacts, or any
-/// SHA-256 mismatch.
-/// Maximum size (1 MiB) accepted for a kit `SHA256SUMS` manifest.
-pub(crate) const SHA256SUMS_MAX_BYTES: usize = 1024 * 1024;
-
-/// Maximum size (1 GiB) accepted for any individual file verified by `SHA256SUMS`.
-const PINNED_FILE_MAX_BYTES: usize = 1024 * 1024 * 1024;
-
+/// (such as directories, symlinks, hardlinks, or named pipes), missing
+/// required artifacts, or any SHA-256 mismatch.
 pub(crate) fn verify_sha256sums(dir: &Path) -> Result<usize, String> {
     let sums_path = dir.join("SHA256SUMS");
     let sums_bytes =
