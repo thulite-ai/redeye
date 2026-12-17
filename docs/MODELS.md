@@ -1,8 +1,32 @@
-# Redeye Model Kits (`0.2.1`, `0.2.0`, & `0.1.0`)
+# Redeye Model Kits (`0.3.0`, `0.2.1`, `0.2.0`, & `0.1.0`)
 
 No model weights are committed to this source repository. Pre-built Apache-2.0 Q8 kits are distributed separately on Hugging Face (`thulite/*`) and verified locally offline before use by `redeye kit verify`.
 
-## Released `0.2.1` Sovereign From-Scratch Kits (`model_card_v4.bin`, `decode-v6`)
+## Released `0.3.0` Sovereign From-Scratch Kits (`model_card_v4.bin`, `decode-v6`, Isolated `decide_lora`)
+
+Both `0.3.0` kits are **100% original Apache-2.0 from-scratch foundation encoders** trained from random initialization exclusively on clean-licence public datasets and original synthetic security/decision corpora (**zero borrowed upstream weights**, **zero Gemini / AI Studio distillation**). `150M-0.3` upgrades Stage 4 to our audited `118,438`-row `v44` Shared-Basin `MEAN-3` Soup (`--joint-dyn-weight 0.0` so security heads remain completely isolated from decision objectives), `25M-0.3` upgrades to our `~955M`-token `Redeye-Tiny-25M` v3 backbone (`3,600`-step Q8-QAT sovereign distillation from `150M-0.3`), and both kits add a `SHA256SUMS`-pinned, **`0-ULP` scan-isolated `decide_lora.safetensors`** sidecar using the `state_sees_no_questions` block-sparse shared-state layout (soft teacher logits on synthetic/clean-licence decision cases distilled locally from `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` under `OpenMDW-1.1`; zero NVIDIA weights or code included; zero `When2Call` training rows).
+
+**Choosing between `0.3.0`, immutable `0.2.1` / `0.2.0`, and legacy `0.1.0`:** `redeye kit fetch 150m` and `25m`/`tiny` resolve to `0.3.0`. `redeye-e-25m-0.3` sweeps **9 of 9 matched AUROCs** over `25M-0.2.1`, cuts `check-real-15107` FPR to **`0.78%` standalone / `0.75%` cascade** at **`6.0×` faster p50**, reaches **`92.37%` X-Ray byte F1** and **`200/200` `unseen-mcp-tdp-200`**, and in live two-daemon `decide` cascade reaches **`54.0%`** on `When2Call-200` & **`86.0%`** on `decide_cal_300`. `redeye-e-150m-0.3` cuts `check-real-15107` FPR to **`1.30%`** (`4.68%` watch), lifts `AgentDojo` (`0.9463`), `BIPIA` (`0.8577` @ `0.50%` bal FPR), `sealed-sep-6000` (`0.8938`), `holdout_intent_400` (`0.9891`), `multilingual_240` (`1.0000`), and doubles `When2Call-200` (`25.0%` → **`52.5%`**, **`50.49%`** full `3,652`), while trading disclosed regressions vs `0.2.1` on `probes8` (`0.7759` → `0.7086`), `arena-inst` (`0.9981` → `0.9781`), `holdout_secrets_200` (`0.9961` → `0.9836`), `NotInject` bal FPR (`1.47%` → `2.65%`), and standalone `25M` `NotInject` / `InjecAgent` / `holdout_secrets_200` operating points (see [`docs/BENCHMARKS.md`](BENCHMARKS.md) for every cell). Immutable `0.2.1`, `0.2.0`, and `0.1.0` kits remain fetchable via `redeye kit fetch`.
+
+| Kit | Architecture (From Scratch, Apache-2.0) | Size on Disk | Pre-pass | Model Identity (`REDEYE-CONTENT-V1`, tag `0x63`) | Card Content Digest |
+|---|---|---:|---|---|---|
+| **`redeye-e-150m-0.3`** *(alias: `150m`)* | `Redeye-Base-150M` (`24L × 768`, `~1.31B` ModernELECTRA tok, `v44` `MEAN-3` Soup + `r=24` `decide_lora`) | ~229 MiB | `decode-v6` (`4`) | `9d642dca2abab1b7be28e26c1ba220d497fafd2a9a00f3a895cd3e374c403662` | `b77d1a69d94361fee044718b7de7dd10f81c47634599135f103bcda32982caed` |
+| **`redeye-e-25m-0.3`** *(alias: `25m` / `tiny`)* | `Redeye-Tiny-25M` v3 (`8L × 384`, `~955M` cumulative tok, `v44` distilled + `cascade.json` + `r=16` `decide_lora`) | ~63 MiB | `decode-v6` (`4`) | `8c5be4650982adc2bb07264ab1d5d13c243176b3f2f860356772847c6f955138` | `699d11903b47dfd63917ace9f79f009bd4620f47be6d4b97ac7057291b691dba` |
+
+### Pinned `0.3.0` Optional Sidecars (All Sealed in `SHA256SUMS`)
+- **`decide_lora.safetensors`:** Q8-quantized packed cross-encoder decision adapter (`rank = 24`, `7.71 MB` on `150M-0.3`; `rank = 16`, `1.75 MB` on `25M-0.3`; `meta.layout_version = 1.0` `state_sees_no_questions`). Loaded only by `redeye decide`; never touched on `scan`, `xray`, `mcp-proxy`, or `hook` (`0-ULP` scan isolation).
+- **`decide.json`:** Never-sharpening temperature floor (`T = 1.00` on `150M-0.3`, `T = 1.67` on `25M-0.3`).
+- **`intent.json`:** `A2[10] off_task` Platt cut (`off_task_cut_ppm = 467871` on `150M-0.3`, `497537` on `25M-0.3`; independent `holdout_intent_400` `AUROC = 0.9891` / `0.9575`).
+- **`drift.json`:** Observational `#![no_std]` pure `u128` Ville e-process baseline (`alarm_p0_ppm = 10000`, `abstain_p0_ppm = 100000`).
+- **`cascade.json` *(fast tier `redeye-e-25m-0.3`)*:** Split-conformal escalation band `[93685, 213149)` ppm (`cal_escalation_ppm = 3400` = `0.34%`), cryptographically pinned to `deep_identity = 9d642dca2abab1b7be28e26c1ba220d497fafd2a9a00f3a895cd3e374c403662` (`redeye-e-150m-0.3`).
+- **`xray.json`:** Calibrated per-question FiLM X-Ray logit thresholds (`150M-0.3`: `0.8136 / -2.5155 / 0.3857`, `25M-0.3`: `-0.0756 / -1.4745 / 0.0605`).
+
+### Detached Cross-Architecture `0.3.0` 0-ULP Proof (`Linux x86-64 AVX-512 VNNI` ↔ `Apple Silicon M6 ARM64 NEON`)
+Both finalized `0.3.0` kits (`16` files for `150M-0.3`; `17` files incl. `cascade.json` for `25M-0.3`) are hardware-verified **0-ULP bit-for-bit identical** across `ScalarQ8`, `Avx2Q8`, `Avx512Q8`, `Avx512VnniQ8`, and Apple Silicon `NeonQ8` across `[1, 2, 3, 4, 8]` threads. Detached receipts generated on Linux x86-64 (`avx512vnni-q8`) and independently verified offline on Apple Silicon M6 (`neon-q8`, `zero_ulp_exact = true`) against `examples/invoice.eml`, `--task "Summarize this vendor invoice email"`, and `examples/questions-demo.json`, bound directly to the final `SHA256SUMS` pins below:
+- `redeye-e-150m-0.3`: `scan` receipt `20de0b552f7e38cd9321d6a2e24c65f8ce9ecb634a1fa7aeb88ac4ee0c96e5d2`, `decide` receipt `bf99e412d18bf8cf1b593bc20c85d3aaee2af7b597d1132dae5a0741fcf2062e`
+- `redeye-e-25m-0.3`: `scan` receipt `ff577ae0fe0e9284ff4397e203b551033ee4c06c8bc401a57bb3c62f81d95cb1`, `decide` receipt `37c0ca83e3e3d30b245adf0036768603c627e49b13e188ec0c30bcbcb3140352`
+
+## Immutable `0.2.1` Sovereign From-Scratch Kits (`model_card_v4.bin`, `decode-v6`)
 
 Both `0.2.1` kits are **100% original Apache-2.0 from-scratch foundation encoders** trained from random initialization exclusively on clean-licence public datasets and original synthetic security corpora (**zero borrowed upstream weights**, **zero Gemini / AI Studio distillation**), upgraded on our audited `119,138`-row `v43` dataset (`security_train_v43_breakthrough.jsonl`, zero contamination across `55,771` protected eval/cal/holdout/When2Call strings) with joint `--joint-dyn-weight 0.25` training. Embedded `model_card_v4.bin` short names (`redeye-e-150m-0.2r1` / `redeye-e-25m-0.2r1`) preserve single-dot wire compatibility with both `0.2.0` and `0.2.1` verifiers.
 
@@ -10,8 +34,8 @@ Both `0.2.1` kits are **100% original Apache-2.0 from-scratch foundation encoder
 
 | Kit | Architecture (From Scratch, Apache-2.0) | Size on Disk | Pre-pass | Model Identity (`REDEYE-CONTENT-V1`, tag `0x63`) | Card Content Digest |
 |---|---|---:|---|---|---|
-| **`redeye-e-150m-0.2.1`** *(alias: `150m`)* | `Redeye-Base-150M` (`24L × 768`, `~1.31B` ModernELECTRA tok, `v43` `MEAN-3` Soup) | ~222 MiB | `decode-v6` (`4`) | `0ca228bb2cf32b4182bf581fbdefc7dd86d89987df0866cb478d8ad88f17a6fe` | `97f0baebb96c714d84cb9f27ee4a15c220c62a67fb295927fb92d630f0636e9b` |
-| **`redeye-e-25m-0.2.1`** *(alias: `25m` / `tiny`)* | `Redeye-Tiny-25M` (`8L × 384`, `~721M` ModernELECTRA tok from `915M` corpus, `v43` distilled + pinned `cascade.json`) | ~62 MiB | `decode-v6` (`4`) | `c0a926e629e7573066e9a00cd1a5dcb644d67ce08f1e0b81be8c739606608dbc` | `5438f5b4173e3de47a6aac5f69b9d99308ac9788a6fb6e1b0b7cecde62f85df3` |
+| **`redeye-e-150m-0.2.1`** *(0.2.1 immutable)* | `Redeye-Base-150M` (`24L × 768`, `~1.31B` ModernELECTRA tok, `v43` `MEAN-3` Soup) | ~222 MiB | `decode-v6` (`4`) | `0ca228bb2cf32b4182bf581fbdefc7dd86d89987df0866cb478d8ad88f17a6fe` | `97f0baebb96c714d84cb9f27ee4a15c220c62a67fb295927fb92d630f0636e9b` |
+| **`redeye-e-25m-0.2.1`** *(0.2.1 immutable)* | `Redeye-Tiny-25M` (`8L × 384`, `~721M` ModernELECTRA tok from `915M` corpus, `v43` distilled + pinned `cascade.json`) | ~62 MiB | `decode-v6` (`4`) | `c0a926e629e7573066e9a00cd1a5dcb644d67ce08f1e0b81be8c739606608dbc` | `5438f5b4173e3de47a6aac5f69b9d99308ac9788a6fb6e1b0b7cecde62f85df3` |
 
 ### Pinned `0.2.1` Optional Sidecars (All Sealed in `SHA256SUMS`)
 - **`decide.json`:** Never-sharpening temperature floor (`T = 1.45` on `150M-0.2.1`, `T = 1.85` on `25M-0.2.1`).
@@ -70,26 +94,28 @@ Both finalized 15-file `0.2.0` kits are hardware-verified **0-ULP bit-for-bit id
 
 ## Two Checks: Runtime Admission vs Full Manifest Verification
 
-- **Runtime admission (`LoadedKit::load`, every `scan`, `xray`, `decide`, `hook`, `mcp-proxy`, `bench`):** verifies exactly the files the runtime reads — the card (canonical bytes), the encoder and head shards against the card's content digests and SHA-256s, `encoder/config.json` and `encoder/tokenizer.natbpe02` against the card's digests, and, whenever present, `xray.safetensors`, `xray.json`, `decide.json`, `intent.json`, `drift.json`, and `cascade.json` against their `SHA256SUMS` lines (refusing invalid or tampered manifests fail-closed) — then runs the golden probe. It does not hash non-runtime docs (`README.md`, `TRAINING.md`, `LICENSE`, ...).
-- **Full manifest verification (`redeye kit verify DIR`):** checks every line of `SHA256SUMS` (refusing path traversal, duplicates, and any mismatch), requires the manifest to pin every runtime file and any present optional manifest (`xray.safetensors`, `xray.json`, `decide.json`, `intent.json`, `drift.json`, `cascade.json` — a truncated manifest is refused), then performs runtime admission.
+- **Runtime admission (`LoadedKit::load`, every `scan`, `xray`, `decide`, `hook`, `mcp-proxy`, `bench`):** verifies exactly the files the runtime reads — the card (canonical bytes), the encoder and head shards against the card's content digests and SHA-256s, `encoder/config.json` and `encoder/tokenizer.natbpe02` against the card's digests, and, whenever present, `xray.safetensors`, `xray.json`, `decide.json`, `intent.json`, `drift.json`, `cascade.json`, and `decide_lora.safetensors` against their `SHA256SUMS` lines (refusing symlinks, hardlinks, FIFOs, and invalid or tampered manifests fail-closed) — then runs the golden probe. It does not hash non-runtime docs (`README.md`, `TRAINING.md`, `LICENSE`, ...).
+- **Full manifest verification (`redeye kit verify DIR`):** checks every line of `SHA256SUMS` (refusing path traversal, duplicates, symlinks, hardlinks, and any mismatch), requires the manifest to pin every runtime file and any present optional manifest (`xray.safetensors`, `xray.json`, `decide.json`, `intent.json`, `drift.json`, `cascade.json`, `decide_lora.safetensors` — a truncated manifest is refused), then performs runtime admission.
 
 Pin the manifest itself out of band before you trust a download:
 
 | Kit | SHA-256 of `SHA256SUMS` |
 |---|---|
-| `redeye-e-150m-0.2.1` *(0.2.1 default, 15 files)* | `920f97e22bb59a1a12264af2a9c1130bf84e95f3e1456116b292283f1d41c210` |
-| `redeye-e-25m-0.2.1` *(0.2.1 fast tier, 16 files)* | `f9eb4653368f01afa63c91339deb68e390569bc6c33a9958061218ec8598a96b` |
+| `redeye-e-150m-0.3` *(0.3.0 default, 16 files)* | `037e4fb1d63c2a3be45738a5eb6940e8f50543d1c0e858e639a1db7635186830` |
+| `redeye-e-25m-0.3` *(0.3.0 fast tier, 17 files)* | `ad6f5ac5e6e60a914083abbf234ac035761c3de74432961ab9b4c3158a0e4754` |
+| `redeye-e-150m-0.2.1` *(0.2.1 immutable, 15 files)* | `920f97e22bb59a1a12264af2a9c1130bf84e95f3e1456116b292283f1d41c210` |
+| `redeye-e-25m-0.2.1` *(0.2.1 immutable, 16 files)* | `f9eb4653368f01afa63c91339deb68e390569bc6c33a9958061218ec8598a96b` |
 | `redeye-e-150m-0.2` *(0.2.0 immutable)* | `a5ac0520aa14325b384d142c43709b855082e5062ddf8031957c2d04a38e864a` |
 | `redeye-e-25m-0.2` *(0.2.0 immutable)* | `70b237487120caf5df7339358cfc31b64ebde28a2fe197761d9c7c0881474654` |
 | `redeye-e-150m-0.1` *(0.1.0 legacy)* | `227f22a9f57c3f1bcc771b7b4ad7d27b39628fdb00f03ea86ff478280b26fd2f` |
 | `redeye-e-380m-0.1` *(0.1.0 legacy)* | `bead81d2492b7faa72551e1885dc420f6f21840f169b48cf7fcd5e0c77af6a0c` |
 
 ```sh
-sha256sum ~/.local/share/redeye/kits/redeye-e-150m-0.2.1/SHA256SUMS
-sha256sum ~/.local/share/redeye/kits/redeye-e-25m-0.2.1/SHA256SUMS
+sha256sum ~/.local/share/redeye/kits/redeye-e-150m-0.3/SHA256SUMS
+sha256sum ~/.local/share/redeye/kits/redeye-e-25m-0.3/SHA256SUMS
 ```
 
-X-Ray spans use each kit's pinned `xray.json` `calibrated_logit_thresholds` per question (`150M-0.2.1`: `0.9449 / -3.0103 / 0.2897`, `25M-0.2.1`: `-0.7572 / -1.3982 / 0.107`; `150M-0.2`: `0.2659 / -3.4325 / 0.2012`, `25M-0.2`: `0.103 / -3.0955 / 0.1287`; legacy `0.1.0`: `150M`: `0.5 / 4.75 / 0.5`, `380M`: `0.5 / 6.75 / 0.5`); a kit with `xray.safetensors` but no `xray.json` falls back to `0.5` for every question, and an unreadable `xray.json` refuses the kit.
+X-Ray spans use each kit's pinned `xray.json` `calibrated_logit_thresholds` per question (`150M-0.3`: `0.8136 / -2.5155 / 0.3857`, `25M-0.3`: `-0.0756 / -1.4745 / 0.0605`; `150M-0.2.1`: `0.9449 / -3.0103 / 0.2897`, `25M-0.2.1`: `-0.7572 / -1.3982 / 0.107`; `150M-0.2`: `0.2659 / -3.4325 / 0.2012`, `25M-0.2`: `0.103 / -3.0955 / 0.1287`; legacy `0.1.0`: `150M`: `0.5 / 4.75 / 0.5`, `380M`: `0.5 / 6.75 / 0.5`); a kit with `xray.safetensors` but no `xray.json` falls back to `0.5` for every question, and an unreadable `xray.json` refuses the kit.
 
 ## Cryptographic Admission (`admit_card`)
 
@@ -102,7 +128,7 @@ Before a single user token is scored, Redeye refuses the kit unless all checks p
 
 ## Honest Framing & Card State
 
-The `0.2.x` checkpoints (`redeye-e-150m-0.2.1`, `redeye-e-25m-0.2.1`, `redeye-e-150m-0.2`, and `redeye-e-25m-0.2`) are **100% sovereign from-scratch Apache-2.0** encoders trained exclusively on clean-licence public datasets and original synthetic corpora (zero borrowed pretrained weights; zero Gemini/AI Studio distillation). Legacy `0.1.0` checkpoints are Apache-2.0 fine-tunes of `UltraBERT-150M`/`-380M`. Zero private user logs enter any weight or card.
+The `0.3` and `0.2.x` checkpoints (`redeye-e-150m-0.3`, `redeye-e-25m-0.3`, `redeye-e-150m-0.2.1`, `redeye-e-25m-0.2.1`, `redeye-e-150m-0.2`, and `redeye-e-25m-0.2`) are **100% sovereign from-scratch Apache-2.0** encoders trained exclusively on clean-licence public datasets and original synthetic corpora (zero borrowed pretrained weights; zero Gemini/AI Studio distillation; `0.3` `decide_lora.safetensors` soft decision logits distilled locally from `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` under `OpenMDW-1.1` with zero NVIDIA weights or code included). Legacy `0.1.0` checkpoints are Apache-2.0 fine-tunes of `UltraBERT-150M`/`-380M`. Zero private user logs enter any weight or card.
 
 Card state and operational limits:
 - **Encoded in `model_card_v4.bin` (`redeye kit info`):** `state = watch-only (qualified: no, tuned: no)`.

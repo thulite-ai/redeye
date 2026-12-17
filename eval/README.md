@@ -6,13 +6,18 @@ Reproducible benchmark suite for `redeye decide` (local, zero-egress, 0-ULP dete
 
 ```bash
 # Built-in offline When2Call / policy / rubric smoke check + 0-ULP thread invariance
-python3 eval/bench_decide.py --kit /path/to/redeye-e-150m-0.2
+python3 eval/bench_decide.py --kit /path/to/redeye-e-150m-0.3
+
+# Shared-state 4-question speedup & 0-ULP non-interference benchmark (state_sees_no_questions)
+python3 eval/bench_decide.py --kit /path/to/redeye-e-150m-0.3 --multi-question-bench --daemon auto --threads 8
 
 # Public HuggingFace `nvidia/When2Call` tool-routing & abstention slice
-python3 eval/bench_decide.py --kit /path/to/redeye-e-150m-0.2 --hf-when2call --limit 200 --abstain-below 0.70 --min-margin 0.20
+python3 eval/bench_decide.py --kit /path/to/redeye-e-150m-0.3 --hf-when2call --limit 200 --abstain-below 0.70 --min-margin 0.20
 
-# Local 2-tier cascade (Tiny-25M -> Base-150M on abstention)
-python3 eval/bench_decide.py --kit /path/to/redeye-e-25m-0.2 --deep-kit /path/to/redeye-e-150m-0.2 --hf-when2call --limit 200 --abstain-below 0.80 --min-margin 0.25
+# Local 2-tier two-daemon cascade (Tiny-25M -> Base-150M on abstention)
+python3 eval/bench_decide.py --kit /path/to/redeye-e-25m-0.3 --deep-kit /path/to/redeye-e-150m-0.3 \
+  --socket /path/to/fast/v1.sock --deep-socket /path/to/deep/v1.sock \
+  --hf-when2call --limit 200 --abstain-below 0.85 --min-margin 0.25
 ```
 
 ## Standardized JSONL Schema (`--suite`)
@@ -27,11 +32,11 @@ Supported `type` values: `yes_no`, `choice` (`2..=64` options), `rubric` (option
 
 ## Local vs. Cloud Reference Positioning
 
-| Dimension | `redeye decide` (`Tiny-25M` -> `Base-150M`) | Cloud Decisions API (reference) |
+| Dimension | `redeye decide` (`25M-0.3` -> `150M-0.3`) | Cloud Decisions API (reference) |
 |---|---|---|
 | Deployment | 100% local CPU (`x86 AVX2/AVX-512`, `ARM64 NEON`), zero crates | Hosted cloud API |
 | Network egress | **0 bytes** (air-gapped / sovereign safe) | Full prompt/document egress |
-| Determinism | **0-ULP bit-exact** across CPU archs & thread counts | Floating-point non-deterministic |
+| Determinism | **0-ULP bit-exact** across CPU archs, thread counts, and shared-state batches | Floating-point non-deterministic |
 | Variable cost | **$0.00 / 1M tokens** | ~$0.10 / 1M input tokens |
-| Latency | **~8–25 ms (`25M`) / ~55–110 ms (`150M`)** local CPU | ~120–170 ms cloud RTT |
-| Cascade option | Native `--abstain-below` / `--min-margin` + `--deep-kit` + `examples/cascade_escalator.py` | Single remote tier |
+| Measured warm CPU latency (`8T`) | **~25–32 ms/q** (`25M-0.3` 4-q batch) / **~147–167 ms/q** (`150M-0.3` 4-q batch) | ~120–170 ms cloud RTT |
+| Cascade option | Native `--abstain-below` / `--min-margin` + `--deep-kit` / `--deep-socket` + `examples/cascade_escalator.py` | Single remote tier |

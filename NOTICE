@@ -16,19 +16,36 @@ with it. The binary holds code and data under each of them.
 Models (distributed separately, Apache-2.0)
 -------------------------------------------
 
-redeye-e-150m-0.2
+redeye-e-150m-0.3
   Original 24-layer sovereign encoder (Redeye-Base-150M) trained from random
-  initialization (~1.31B ModernELECTRA tokens, Shared-Basin MEAN-3 Soup,
-  symmetric Q8 profile q8-i32-sequential-v1, FiLM X-Ray span head, and
-  DynamicOptionHead). Zero borrowed upstream pretrained weights; zero Gemini
+  initialization (~1.31B ModernELECTRA tokens, v44 Shared-Basin MEAN-3 Soup,
+  symmetric Q8 profile q8-i32-sequential-v1, FiLM X-Ray span head,
+  DynamicOptionHead, and isolated rank-24 state_sees_no_questions
+  decide_lora.safetensors sidecar). Soft teacher logits for decide_lora on
+  synthetic and clean-licence decision cases came from
+  nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 (OpenMDW-1.1); no NVIDIA
+  weights or code are included. Zero borrowed upstream pretrained weights;
+  zero Gemini API / Google AI Studio / closed-weight LLM distillation.
+
+redeye-e-25m-0.3
+  Original 8-layer sovereign encoder (Redeye-Tiny-25M v3) trained from random
+  initialization (~955M cumulative ModernELECTRA + JEPA-2048 tokens),
+  distilled from redeye-e-150m-0.3 under Q8-QAT, with SHA256SUMS-pinned
+  cascade.json and isolated rank-16 state_sees_no_questions
+  decide_lora.safetensors sidecar (soft decision teacher logits from
+  nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16, OpenMDW-1.1; no NVIDIA weights
+  or code included). Zero borrowed upstream pretrained weights; zero Gemini
   API / Google AI Studio / closed-weight LLM distillation.
 
-redeye-e-25m-0.2
-  Original 8-layer sovereign encoder (Redeye-Tiny-25M) trained from random
-  initialization (~721M ModernELECTRA tokens sampled from a 915M-token
-  6-domain corpus) and distilled from redeye-e-150m-0.2 under Q8-QAT. Zero
-  borrowed upstream pretrained weights; zero Gemini API / Google AI Studio /
-  closed-weight LLM distillation.
+redeye-e-150m-0.2.1 & redeye-e-25m-0.2.1 (immutable)
+  Prior sovereign from-scratch v43 Q8 kits (Redeye-Base-150M ~1.31B tokens;
+  Redeye-Tiny-25M ~721M tokens with pinned cascade.json). Zero borrowed
+  upstream weights; zero Gemini / AI Studio distillation.
+
+redeye-e-150m-0.2 & redeye-e-25m-0.2 (immutable)
+  Initial sovereign from-scratch Q8 kits (Redeye-Base-150M ~1.31B tokens;
+  Redeye-Tiny-25M ~721M tokens). Zero borrowed upstream weights; zero Gemini
+  API / Google AI Studio / closed-weight LLM distillation.
 
 redeye-e-150m-0.1 (legacy)
   Fine-tuned from dmis-lab/UltraBERT-150M (Apache-2.0), revision
@@ -81,6 +98,13 @@ OpenAPPA (archestra-ai, MIT)
 Clef (Cloudflare, Apache-2.0)
   The question shapes (noul, choice, score) follow Clef's schema design; no
   Clef code is included.
+
+NVIDIA Nemotron-3.5-Decision-8B (OpenMDW-1.1)
+  The state_sees_no_questions block-sparse shared-state attention layout in
+  crates/model/src/decide_lora.rs follows the published block-sparse decision
+  attention design, and soft decision logits for 0.3 decide_lora sidecars
+  were distilled locally from nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16
+  (OpenMDW-1.1); no NVIDIA weights or code are included.
 
 GPT-2 byte-to-unicode mapping (OpenAI, MIT)
   The byte-level pre-tokenizer of redeye-text uses GPT-2's published

@@ -84,8 +84,8 @@ def call_external_http_decider(
 def main() -> None:
     ap = argparse.ArgumentParser(description="3-tier Redeye local -> deep-kit -> optional HTTP cascade")
     ap.add_argument("--redeye-bin", default="redeye")
-    ap.add_argument("--kit", required=True, help="Primary local v4 kit (e.g. redeye-e-25m-0.2)")
-    ap.add_argument("--deep-kit", default=None, help="Optional local deep v4 kit (e.g. redeye-e-150m-0.2)")
+    ap.add_argument("--kit", required=True, help="Primary local v4 kit (e.g. redeye-e-25m-0.3)")
+    ap.add_argument("--deep-kit", default=None, help="Optional local deep v4 kit (e.g. redeye-e-150m-0.3)")
     ap.add_argument("--questions-json", required=True, help="Shared-context typed questions JSON file")
     ap.add_argument("--task", default=None)
     ap.add_argument("--abstain-below", type=float, default=0.80)

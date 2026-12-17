@@ -1,22 +1,27 @@
 # Local Typed Decisions (`redeye decide`) & Surgical Span Redaction
 
-`redeye decide` exposes Redeye's local, `#![no_std]`, zero-dependency Q8 encoder (`DynamicOptionHead`) as a deterministic single-pass decision engine for routing, classification, guardrail checks, and ordinal rubric scoring — with **zero network egress**, **0-ULP bit-exact reproducibility across CPU architectures and thread counts**, and **`$0.00 / 1M` marginal cost**.
+`redeye decide` exposes Redeye's local, `#![no_std]`, zero-dependency Q8 encoder (`decide_lora.safetensors` packed cross-encoder on `0.3` kits; `DynamicOptionHead` on `0.2.x` kits) as a deterministic single-pass decision engine for routing, classification, guardrail checks, and ordinal rubric scoring — with **zero network egress**, **0-ULP bit-exact reproducibility across CPU architectures and thread counts**, and **`$0.00 / 1M` marginal cost**.
 
-## Shared-Context Multi-Question Scoring (`--questions-json`)
+## Shared-State Multi-Question Scoring (`--questions-json` & `state_sees_no_questions`)
 
-Encode a shared input document once and evaluate an entire batch of typed questions against that cached context without re-encoding the input per question:
+Encode a shared input document once and evaluate an entire batch of typed questions against that cached/shared context without re-encoding the input per question:
 
 - **`yes_no`**: binary calibrated probability (`["no", "yes"]` canonical order).
 - **`choice`**: `2..=64` custom natural-language options returning exact raw logits, calibrated logits, probabilities, Shannon entropy (`prim::log1p`), top-2 margin, and abstention state.
 - **`rubric`**: ordered ordinal levels (`2..=64`) with optional numeric `"scores"` returning per-level probabilities and deterministic `expected_score`.
 
-```sh
-# 1. Start the resident daemon once (pays cold-start admission once + enables BLAKE3 option cache)
-redeye daemon start --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2.1 --threads 4
+On `0.3` kits shipping a `SHA256SUMS`-pinned `decide_lora.safetensors` (`meta.layout_version = 1.0`), Redeye runs the **`state_sees_no_questions`** block-sparse attention layout:
+- Untrusted input state `S` is encoded once per chunk (`<= 2048` tokens) and **cannot attend to any question** `Q_1..Q_m`.
+- Each question `Q_i` attends strictly to `S` and its own tokens, with RoPE positions restarted at `state_len` — guaranteeing **literal `0-ULP` non-interference** (a question yields bit-identical logits whether scored solo or batched with other questions) while accelerating 4-question evaluation **`2.32×–2.72×`** (`25.2 ms/q` on Apple M6 / `31.6 ms/q` on x86 for `25M-0.3`; `147.2 ms/q` on x86 / `166.8 ms/q` on M6 for `150M-0.3`).
+- Security paths (`scan`, `xray`, `mcp-proxy`, `hook`) never load or execute `decide_lora.safetensors`, preserving literal `0-ULP` isolation on every `V1`, `A2`, and FiLM X-Ray logit.
 
-# 2. Score 3 mixed typed questions against examples/invoice.eml in one shared-context pass
+```sh
+# 1. Start the resident daemon once (pays cold-start admission once)
+redeye daemon start --kit ~/.local/share/redeye/kits/redeye-e-150m-0.3 --threads 4
+
+# 2. Score 3 mixed typed questions against examples/invoice.eml in one shared-state pass
 redeye decide examples/invoice.eml \
-  --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2.1 \
+  --kit ~/.local/share/redeye/kits/redeye-e-150m-0.3 \
   --daemon auto \
   --task "Summarize this vendor invoice email" \
   --questions-json examples/questions-demo.json \
@@ -24,14 +29,9 @@ redeye decide examples/invoice.eml \
   --json
 ```
 
-### BLAKE3 Option-Vector Cache (Resident Daemon)
+### BLAKE3 Option-Vector Cache (`DynamicOptionHead` Fallback)
 
-In repeated workflows (agent tool routing, policy gates, batch rubric grading), the question/option catalog stays fixed while the document changes. `LoadedKit` maintains a bounded 64-entry BLAKE3 LRU cache mapping `(question kind, text, options, rubric score bits)` to pre-encoded normalized option vectors (`PreparedQuestionSet`):
-
-- Measured on 3 mixed questions (`yes_no` + `choice` + `rubric`) with `Redeye-Base-150M` (`--threads 4`):
-  - Cold CLI: `~1,577 ms` (`~1,187 ms` load + `390 ms` infer)
-  - Warm daemon cache hit (Linux x86-64 `avx512vnni-q8`): **`~61–76 ms` total** (**`5.1×` faster inference, `20.8×` faster end-to-end**)
-  - Warm daemon cache hit (Apple Silicon `neon-q8`): **`~75 ms` total**, **0-ULP bit-for-bit identical** to Linux x86-64.
+On `0.2.x` kits without `decide_lora.safetensors`, `LoadedKit` maintains a bounded 64-entry BLAKE3 LRU cache mapping `(question kind, text, options, rubric score bits)` to pre-encoded normalized option vectors (`PreparedQuestionSet`), delivering `~61–76 ms` warm daemon hits (`5.1×` faster inference, `0-ULP` exact across x86-64 and Apple Silicon).
 
 The binary wire protocol (`DECIDE` `0x06` / `DECIDED` `0x86`) never echoes request text back and round-trips exact `TaskRead` counts (`Whole { ids }` / `Cut { had, read }`).
 
@@ -41,21 +41,21 @@ Each v4 kit may optionally pin a `decide.json` file in `SHA256SUMS` specifying a
 
 When confidence drops below `--abstain-below P` or the top-1/top-2 gap drops below `--min-margin M`:
 - The question is marked `"abstained": true` and top-level `"escalate": true` (exiting `1` under `--fail-on-abstain`).
-- Pass `--deep-kit PATH` to escalate automatically from a fast local tier (`redeye-e-25m-0.2.1`) to a deeper local tier (`redeye-e-150m-0.2.1`) before ever considering external escalation.
+- Pass `--deep-kit PATH` to escalate automatically from a fast local tier (`redeye-e-25m-0.3`) to a deeper local tier (`redeye-e-150m-0.3`) before ever considering external escalation. On `0.3`, the two-daemon `25M-0.3 -> 150M-0.3` decide cascade (`--abstain-below 0.85`) beats standalone `150M-0.3` on both `nvidia/When2Call` (`54.0%` vs `52.5%`, `abstain_f1 = 0.7102`) and `decide_cal_300` (`86.0%` vs `85.7%`, `ECE = 0.0485`) at lower median latency.
 - For zero-cold-start two-tier serving, run two resident daemons in **separate `0700` socket directories** (each daemon creates its own `v1.lock` alongside its socket) and pass `--socket FAST_SOCK --deep-kit DEEP_KIT --deep-socket DEEP_SOCK` to `redeye decide`, or `--cascade --deep-kit DEEP_KIT --deep-socket DEEP_SOCK` to `redeye scan`:
   ```sh
   # Each resident daemon requires its own private 0700 directory for v1.lock isolation:
   mkdir -p -m 0700 "$XDG_RUNTIME_DIR/redeye-fast" "$XDG_RUNTIME_DIR/redeye-deep"
-  redeye daemon start --kit ~/.local/share/redeye/kits/redeye-e-25m-0.2.1 \
+  redeye daemon start --kit ~/.local/share/redeye/kits/redeye-e-25m-0.3 \
     --socket "$XDG_RUNTIME_DIR/redeye-fast/v1.sock" --threads 4 &
-  redeye daemon start --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2.1 \
+  redeye daemon start --kit ~/.local/share/redeye/kits/redeye-e-150m-0.3 \
     --socket "$XDG_RUNTIME_DIR/redeye-deep/v1.sock" --threads 4 &
 
   # Two-resident-daemon scan (uses optional SHA256SUMS-pinned cascade.json conformal band when present):
   redeye scan examples/invoice.eml \
-    --kit ~/.local/share/redeye/kits/redeye-e-25m-0.2.1 \
+    --kit ~/.local/share/redeye/kits/redeye-e-25m-0.3 \
     --daemon require --socket "$XDG_RUNTIME_DIR/redeye-fast/v1.sock" \
-    --cascade --deep-kit ~/.local/share/redeye/kits/redeye-e-150m-0.2.1 \
+    --cascade --deep-kit ~/.local/share/redeye/kits/redeye-e-150m-0.3 \
     --deep-socket "$XDG_RUNTIME_DIR/redeye-deep/v1.sock" --json
   ```
 - When the fast kit pins an optional `cascade.json` (`schema: "redeye-cascade-v1"`) in `SHA256SUMS`, `redeye scan --cascade` applies its calibrated split-conformal band `[fast_near_ppm, fast_certain_ppm)` (clamped against the active profile cut, always escalating unsettled inputs and verifying optional `deep_identity` against the deep kit before scoring).
@@ -68,12 +68,12 @@ Both `redeye scan` and `redeye decide` accept `--receipt PATH` to write a closed
 
 ```sh
 redeye decide examples/invoice.eml \
-  --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2.1 \
+  --kit ~/.local/share/redeye/kits/redeye-e-150m-0.3 \
   --questions-json examples/questions-demo.json \
   --receipt decision.receipt.json --json
 
 redeye receipt verify decision.receipt.json \
-  --kit ~/.local/share/redeye/kits/redeye-e-150m-0.2.1 \
+  --kit ~/.local/share/redeye/kits/redeye-e-150m-0.3 \
   --input examples/invoice.eml \
   --questions-json examples/questions-demo.json --json
 ```
