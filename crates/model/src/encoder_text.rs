@@ -1319,7 +1319,13 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
             |id| tok.table.is_special(id),
             outside,
         )?;
-        let special_ids = [tok.lines.cls, tok.lines.sep];
+        let mut special_buf = [tok.lines.cls, tok.lines.sep, tok.lines.sep];
+        let special_ids: &[u32] = if let Some(pad) = tok.table.pad_id() {
+            special_buf[2] = pad;
+            &special_buf
+        } else {
+            &special_buf[..2]
+        };
         let task_str = task.unwrap_or("Evaluate this payload.");
         let mut header_buf = String::new();
 
@@ -1356,7 +1362,7 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
                 )
                 .map_err(TextError::Encoder)?;
                 let raw_logits = bound
-                    .score_packed_lora_question(&packed, &special_ids, exec)
+                    .score_packed_lora_question(&packed, special_ids, exec)
                     .map_err(|e| match e {
                         EncoderError::TokenOutOfRange { .. } => TextError::OutOfVocabulary,
                         other => TextError::Encoder(other),

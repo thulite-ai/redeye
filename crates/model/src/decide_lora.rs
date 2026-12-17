@@ -1,9 +1,10 @@
 //! Isolated Packed Listwise Cross-Encoder + Decide-LoRA sidecar (`decide_lora.safetensors`).
 //!
-//! Used exclusively by `redeye decide` (and daemon `DECIDE`) when a v4 kit pins
-//! an optional `decide_lora.safetensors` sidecar in `SHA256SUMS`. Security paths
-//! (`scan`, `xray`, `mcp-proxy`, `hook`) never load or apply this adapter,
-//! guaranteeing 0-ULP isolation on all fixed `V1`/`A2`/`X-Ray` heads.
+//! Loaded and verified against `SHA256SUMS` at kit admission so any tampered,
+//! symlinked, hardlinked, or unpinned sidecar fails closed immediately; applied
+//! exclusively by `redeye decide` (and daemon `DECIDE`) and never applied by
+//! `scan`, `xray`, `mcp-proxy`, or `hook`, guaranteeing 0-ULP isolation on all
+//! fixed `V1`/`A2`/`X-Ray` heads.
 //!
 //! 100% `#![no_std]`, `#![forbid(unsafe_code)]`, zero external dependencies, and
 //! 0-ULP bit-identical across every SIMD backend and thread count.
@@ -517,8 +518,9 @@ pub struct PackedDecisionSequence {
     pub opt_ids: Vec<Vec<u32>>,
 }
 
-/// Pack header, options, and document content into ONE sequence matching
-/// Python `pack_decision_sequence` exactly.
+/// Pack header, options, and document content into ONE bounded sequence
+/// (`len <= max_len`), strictly mirroring Python `pack_decision_sequence` across
+/// all cardinalities `2..=64` and lengths `64..=2048`.
 ///
 /// # Errors
 ///
@@ -1091,5 +1093,42 @@ mod tests {
             .unwrap();
         assert_eq!(logits.len(), 3);
         assert!(logits.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "small bounded test indices in 0..64"
+    )]
+    fn pack_decision_tokens_stays_bounded_for_k64_at_1024() {
+        let header = vec![5_u32; 120];
+        let opt_prefix = vec![7_u32, 8_u32];
+        let doc_prefix = vec![9_u32, 10_u32];
+        let doc = vec![20_u32; 400];
+        let opt_vecs: Vec<Vec<u32>> = (0_u32..64).map(|i| vec![30 + (i % 10); 24]).collect();
+        let opt_refs: Vec<&[u32]> = opt_vecs.iter().map(Vec::as_slice).collect();
+
+        let packed = pack_decision_tokens(
+            1,
+            2,
+            &header,
+            &opt_prefix,
+            &opt_refs,
+            &doc_prefix,
+            &doc,
+            1024,
+            64,
+        )
+        .unwrap();
+        assert!(packed.token_ids.len() <= 1024);
+        assert_eq!(packed.spans.len(), 64);
+        assert_eq!(packed.opt_ids.len(), 64);
+        assert!(packed.opt_ids.iter().all(|o| o.len() == 7));
+        assert!(
+            packed
+                .spans
+                .iter()
+                .all(|&(s, e)| s < e && e < packed.token_ids.len())
+        );
     }
 }

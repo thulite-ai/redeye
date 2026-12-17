@@ -387,10 +387,19 @@ fn read_regular_file_to_string(path: &Path) -> std::io::Result<String> {
 /// traversal (`..` or absolute path), duplicate entries, non-regular entries
 /// (such as directories or named pipes), missing required artifacts, or any
 /// SHA-256 mismatch.
+/// Maximum size (1 MiB) accepted for a kit `SHA256SUMS` manifest.
+pub(crate) const SHA256SUMS_MAX_BYTES: usize = 1024 * 1024;
+
+/// Maximum size (1 GiB) accepted for any individual file verified by `SHA256SUMS`.
+const PINNED_FILE_MAX_BYTES: usize = 1024 * 1024 * 1024;
+
 pub(crate) fn verify_sha256sums(dir: &Path) -> Result<usize, String> {
     let sums_path = dir.join("SHA256SUMS");
-    let text = read_regular_file_to_string(&sums_path)
-        .map_err(|e| format!("missing or unreadable SHA256SUMS: {e}"))?;
+    let sums_bytes =
+        read_single_link_regular_bounded(&sums_path, "SHA256SUMS", SHA256SUMS_MAX_BYTES)
+            .map_err(|e| format!("missing or unreadable SHA256SUMS: {e}"))?;
+    let text = core::str::from_utf8(&sums_bytes)
+        .map_err(|_| "missing or unreadable SHA256SUMS: not valid UTF-8".to_owned())?;
     let mut checked = 0_usize;
     let mut pinned: Vec<String> = Vec::new();
     for (idx, raw_line) in text.lines().enumerate() {
@@ -415,7 +424,7 @@ pub(crate) fn verify_sha256sums(dir: &Path) -> Result<usize, String> {
             return Err(format!("SHA256SUMS:{line_no}: unsafe relative path"));
         }
         let full = dir.join(rel_path);
-        let bytes = read_regular_file(&full)
+        let bytes = read_single_link_regular_bounded(&full, rel, PINNED_FILE_MAX_BYTES)
             .map_err(|_| format!("SHA256SUMS:{line_no}: missing or unreadable file `{rel}`"))?;
         let got_hex = hex32(&sha256(&bytes));
         if !got_hex.eq_ignore_ascii_case(want_hex) {
@@ -433,12 +442,12 @@ pub(crate) fn verify_sha256sums(dir: &Path) -> Result<usize, String> {
     let missing: Vec<&str> = required_pinned_files(dir)
         .iter()
         .copied()
-        .chain(
-            OPTIONAL_PINNED_FILES
-                .iter()
-                .copied()
-                .filter(|f| dir.join(f).is_file()),
-        )
+        .chain(OPTIONAL_PINNED_FILES.iter().copied().filter(|f| {
+            !matches!(
+                fs::symlink_metadata(dir.join(f)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        }))
         .filter(|f| !pinned.iter().any(|p| p == f))
         .collect();
     if !missing.is_empty() {
@@ -3926,8 +3935,22 @@ mod tests {
                 "intent.json" => assert!(super::read_intent_config(&v4_dir).is_err()),
                 _ => unreachable!(),
             }
+            assert!(verify_sha256sums(&v4_dir).is_err());
             fs::remove_file(&target)?;
         }
+
+        // Symlinked or hardlinked SHA256SUMS must also be refused by verify_sha256sums & receipt hashing.
+        let sums = v4_dir.join("SHA256SUMS");
+        let sums_copy = v4_dir.join("SHA256SUMS.copy");
+        fs::copy(&sums, &sums_copy)?;
+        fs::remove_file(&sums)?;
+        std::os::unix::fs::symlink(&sums_copy, &sums)?;
+        assert!(verify_sha256sums(&v4_dir).is_err());
+        assert!(crate::receipt::hash_sha256sums_file(&v4_dir).is_err());
+        fs::remove_file(&sums)?;
+        fs::hard_link(&sums_copy, &sums)?;
+        assert!(verify_sha256sums(&v4_dir).is_err());
+        assert!(crate::receipt::hash_sha256sums_file(&v4_dir).is_err());
 
         fs::remove_dir_all(&v4_dir)?;
         Ok(())

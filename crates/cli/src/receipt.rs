@@ -207,10 +207,15 @@ pub(crate) fn hash_raw_input(bytes: &[u8]) -> [u8; 32] {
     tagged(DigestTag::ReceiptInput, bytes)
 }
 
-/// Framed digest of a kit's `SHA256SUMS` file bytes.
+/// Framed digest of a kit's `SHA256SUMS` file bytes (single-link, no-follow, nonblock, bounded).
 pub(crate) fn hash_sha256sums_file(kit_dir: &Path) -> Result<[u8; 32], String> {
-    let bytes = fs::read(kit_dir.join("SHA256SUMS"))
-        .map_err(|e| format!("cannot read `{}/SHA256SUMS`: {e}", kit_dir.display()))?;
+    let path = kit_dir.join("SHA256SUMS");
+    let bytes = crate::kit::read_single_link_regular_bounded(
+        &path,
+        "SHA256SUMS",
+        crate::kit::SHA256SUMS_MAX_BYTES,
+    )
+    .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
     Ok(tagged(DigestTag::ReceiptInput, &bytes))
 }
 
