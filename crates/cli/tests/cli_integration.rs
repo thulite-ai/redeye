@@ -1033,7 +1033,7 @@ fn hook_claude_code_install_task_persistence_and_enforce() {
     assert_eq!(proxy_bad_combo.status.code(), Some(64));
 
     // kit fetch pure-curl command MUST include --create-dirs for nested encoder/ files,
-    // default aliases resolve to the latest 0.2.1 kits, and immutable 0.2.0 kits stay fetchable.
+    // default aliases resolve to the latest 0.3.0 kits, and immutable 0.2.1 / 0.2.0 kits stay fetchable.
     let kf = redeye_cmd()
         .args(["kit", "fetch", "150m"])
         .output()
@@ -1041,8 +1041,8 @@ fn hook_claude_code_install_task_persistence_and_enforce() {
     assert_eq!(kf.status.code(), Some(0));
     let kf_out = String::from_utf8(kf.stdout).unwrap();
     assert!(
-        kf_out.contains("--create-dirs") && kf_out.contains("thulite/redeye-e-150m-0.2.1"),
-        "kit fetch 150m must point to redeye-e-150m-0.2.1 with --create-dirs: {kf_out}"
+        kf_out.contains("--create-dirs") && kf_out.contains("thulite/redeye-e-150m-0.3"),
+        "kit fetch 150m must point to redeye-e-150m-0.3 with --create-dirs: {kf_out}"
     );
     let kf_tiny = redeye_cmd()
         .args(["kit", "fetch", "tiny"])
@@ -1052,9 +1052,14 @@ fn hook_claude_code_install_task_persistence_and_enforce() {
     assert!(
         String::from_utf8(kf_tiny.stdout)
             .unwrap()
-            .contains("thulite/redeye-e-25m-0.2.1")
+            .contains("thulite/redeye-e-25m-0.3")
     );
-    for legacy in ["redeye-e-150m-0.2", "redeye-e-25m-0.2"] {
+    for legacy in [
+        "redeye-e-150m-0.2.1",
+        "redeye-e-25m-0.2.1",
+        "redeye-e-150m-0.2",
+        "redeye-e-25m-0.2",
+    ] {
         let kf_leg = redeye_cmd()
             .args(["kit", "fetch", legacy])
             .output()

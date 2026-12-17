@@ -663,7 +663,8 @@ fn cmd_scan(args: &[String]) -> Exit {
             let deep_dir_opt = if let Some(explicit) = deep_kit_arg {
                 Some(PathBuf::from(explicit)).filter(|d| *d != dir)
             } else if fast_tier == redeye_model::tier::EncoderTier::E25M {
-                resolve_sibling_kit(&dir, "redeye-e-150m-0.2.1")
+                resolve_sibling_kit(&dir, "redeye-e-150m-0.3")
+                    .or_else(|| resolve_sibling_kit(&dir, "redeye-e-150m-0.2.1"))
                     .or_else(|| resolve_sibling_kit(&dir, "redeye-e-150m-0.2"))
                     .or_else(|| resolve_sibling_kit(&dir, "redeye-e-150m-0.1"))
                     .or_else(|| resolve_sibling_kit(&dir, "redeye-e-380m-0.1"))
@@ -3619,7 +3620,7 @@ fn cmd_kit_fetch(rest: &[String]) -> Exit {
             "-h" | "--help" => {
                 let _ = writeln!(
                     io::stdout(),
-                    "usage: redeye kit fetch [150m|25m|tiny|redeye-e-150m-0.2.1|redeye-e-25m-0.2.1|redeye-e-150m-0.2|redeye-e-25m-0.2|redeye-e-150m-0.1|380m]\n\n\
+                    "usage: redeye kit fetch [150m|25m|tiny|redeye-e-150m-0.3|redeye-e-25m-0.3|redeye-e-150m-0.2.1|redeye-e-25m-0.2.1|redeye-e-150m-0.2|redeye-e-25m-0.2|redeye-e-150m-0.1|380m]\n\n\
                      Print exact Hugging Face CLI and pure-curl commands to download a verified\n\
                      Apache-2.0 model kit (Redeye never performs silent network downloads)."
                 );
