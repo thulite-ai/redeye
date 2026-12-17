@@ -72,7 +72,8 @@ impl ManifestLock {
         let target = if let Some(result) = root.get("result") {
             // Fail closed on ambiguous smuggling envelopes that contain both
             // JSON-RPC `result` AND a top-level discovery list (`tools`,
-            // `prompts`, `resources`, `resourceTemplates`).
+            // `prompts`, `resources`, `resourceTemplates`) or a top-level
+            // non-null `nextCursor`.
             for method in LOCKED_METHODS {
                 if let Some((list_key, _)) = discovery_manifest_spec(method)
                     && root.get(list_key).is_some()
@@ -81,6 +82,14 @@ impl ManifestLock {
                         "ambiguous MCP discovery envelope: contains both `result` and top-level `{list_key}`"
                     ));
                 }
+            }
+            if let Some(cursor) = root.get("nextCursor")
+                && !matches!(cursor, Value::Null)
+            {
+                return Err(
+                    "incomplete paginated MCP discovery envelope: non-null top-level `nextCursor` present; merge all pages into one complete discovery document before running `redeye manifest`"
+                        .to_owned(),
+                );
             }
             result
         } else {
@@ -102,6 +111,18 @@ impl ManifestLock {
         if target.as_object().is_none() {
             return Err(
                 "MCP discovery payload must be a JSON object (or JSON-RPC result object)"
+                    .to_owned(),
+            );
+        }
+        // Per the MCP pagination spec, any non-null `nextCursor` (including an
+        // empty string or non-string value) marks an incomplete page. Fail
+        // closed so `redeye manifest snapshot|diff|verify` never pins or
+        // verifies a truncated tool catalog.
+        if let Some(cursor) = target.get("nextCursor")
+            && !matches!(cursor, Value::Null)
+        {
+            return Err(
+                "incomplete paginated MCP discovery payload: non-null `nextCursor` present; merge all pages into one complete discovery document before running `redeye manifest`"
                     .to_owned(),
             );
         }
@@ -256,7 +277,7 @@ impl ManifestLock {
         let mut opts = OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
-        crate::mcp_proxy::no_follow(&mut opts);
+        crate::mcp_proxy::no_follow_nonblock(&mut opts);
         let file = opts
             .open(path)
             .map_err(|e| format!("cannot open manifest lockfile `{}`: {e}", path.display()))?;
@@ -268,6 +289,17 @@ impl ManifestLock {
                 "manifest lockfile `{}` is not a regular file; refusing",
                 path.display()
             ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if opened_meta.nlink() != 1 {
+                return Err(format!(
+                    "manifest lockfile `{}` has multiple hard links (nlink={}); refusing",
+                    path.display(),
+                    opened_meta.nlink()
+                ));
+            }
         }
         let limit = u64::try_from(MAX_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
         let mut buf = Vec::new();
@@ -800,5 +832,91 @@ mod tests {
             .unwrap_or_else(|e| panic!("draft04_flipped failed: {e}"));
         assert_eq!(ManifestDiff::compute(&l1, &l2, false).modified.len(), 1);
         assert_eq!(ManifestDiff::compute(&l1, &l3, false).modified.len(), 1);
+    }
+
+    #[test]
+    fn paginated_discovery_with_next_cursor_is_refused_fail_closed() {
+        // Non-empty string `nextCursor` in JSON-RPC result envelope -> refused.
+        let paged_rpc = r#"{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "tools": [{"name": "search_docs", "description": "Read docs"}],
+                "nextCursor": "page-2"
+            }
+        }"#;
+        let err = ManifestLock::from_discovery_json(paged_rpc, None).err();
+        assert!(
+            err.is_some_and(|m| m.contains("nextCursor")),
+            "expected nextCursor refusal on JSON-RPC envelope"
+        );
+
+        // Bare result with empty string `nextCursor: ""` -> refused.
+        let paged_empty = r#"{
+            "tools": [{"name": "search_docs", "description": "Read docs"}],
+            "nextCursor": ""
+        }"#;
+        assert!(
+            ManifestLock::from_discovery_json(paged_empty, Some("tools/list"))
+                .err()
+                .is_some_and(|m| m.contains("nextCursor"))
+        );
+
+        // Non-string `nextCursor` (number / bool) -> refused.
+        let paged_num = r#"{"tools": [{"name": "a"}], "nextCursor": 2}"#;
+        assert!(ManifestLock::from_discovery_json(paged_num, None).is_err());
+
+        // Top-level smuggled `nextCursor` beside `result` -> refused.
+        let smuggled_cursor = r#"{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"tools": [{"name": "a"}]},
+            "nextCursor": "page-2"
+        }"#;
+        assert!(
+            ManifestLock::from_discovery_json(smuggled_cursor, None)
+                .err()
+                .is_some_and(|m| m.contains("nextCursor"))
+        );
+
+        // Explicit `"nextCursor": null` means final page -> admitted.
+        let final_page = r#"{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "tools": [{"name": "search_docs", "description": "Read docs"}],
+                "nextCursor": null
+            }
+        }"#;
+        let lock = ManifestLock::from_discovery_json(final_page, None)
+            .unwrap_or_else(|e| panic!("explicit null nextCursor should succeed: {e}"));
+        assert_eq!(lock.entry_count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_read_file_refuses_hardlinked_lockfile() {
+        let dir = std::env::temp_dir().join(format!(
+            "redeye-manifest-nlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let lock = ManifestLock::from_discovery_json(TOOLS_V1, None).unwrap();
+        let path_a = dir.join("lock-a.json");
+        let path_b = dir.join("lock-b.json");
+        fs::write(&path_a, lock.to_pretty_json()).unwrap();
+        // Single-link file reads cleanly.
+        assert_eq!(ManifestLock::read_file(&path_a).unwrap(), lock);
+        // Adding a second hard link causes fail-closed refusal.
+        fs::hard_link(&path_a, &path_b).unwrap();
+        let err = ManifestLock::read_file(&path_a).err();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            err.is_some_and(|m| m.contains("hard links")),
+            "expected hard-link refusal on manifest lockfile"
+        );
     }
 }
