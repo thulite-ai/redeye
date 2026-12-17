@@ -3036,7 +3036,7 @@ mod tests {
     /// text scorer's (the two-pass path's) logits. Run with
     /// `REDEYE_KIT_DIR=<kit> cargo test --release -p redeye -- --ignored`.
     #[test]
-    #[ignore = "requires REDEYE_KIT_DIR pointing at a staged kit directory"]
+    #[ignore = "requires REDEYE_KIT_DIR pointing at a staged 0.1.0 (v3) kit directory"]
     fn real_kit_one_pass_logits_are_bit_identical_with_xray_on_or_off_and_any_thread_count() {
         use super::{ALL_LOGITS, Attribution, LoadedKit, OperatingProfile};
         use redeye_model::encoder_text::{TextScores, score_text_cutting_task};

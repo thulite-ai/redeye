@@ -12,8 +12,8 @@ Encode a shared input document once and evaluate an entire batch of typed questi
 
 On `0.3` kits shipping a `SHA256SUMS`-pinned `decide_lora.safetensors` (`meta.layout_version = 1.0`), Redeye runs the **`state_sees_no_questions`** block-sparse attention layout:
 - Untrusted input state `S` is encoded once per chunk (`<= 2048` tokens) and **cannot attend to any question** `Q_1..Q_m`.
-- Each question `Q_i` attends strictly to `S` and its own tokens, with RoPE positions restarted at `state_len` — guaranteeing **literal `0-ULP` non-interference** (a question yields bit-identical logits whether scored solo or batched with other questions) while accelerating 4-question evaluation **`2.32×–2.72×`** (`25.2 ms/q` on Apple M6 / `31.6 ms/q` on x86 for `25M-0.3`; `147.2 ms/q` on x86 / `166.8 ms/q` on M6 for `150M-0.3`).
-- Security paths (`scan`, `xray`, `mcp-proxy`, `hook`) never load or execute `decide_lora.safetensors`, preserving literal `0-ULP` isolation on every `V1`, `A2`, and FiLM X-Ray logit.
+- Each question `Q_i` attends strictly to `S` and its own tokens, with RoPE positions restarted at `state_len` — guaranteeing **literal `0-ULP` non-interference** (a question yields bit-identical logits whether scored solo or batched with other questions) while accelerating 4-question evaluation **`2.32×–2.86×`** (`25.0 ms/q` on Apple M6 / `31.6 ms/q` on x86 for `25M-0.3`; `147.2 ms/q` on x86 / `166.7 ms/q` on M6 for `150M-0.3`).
+- `LoadedKit::load` admits and verifies `decide_lora.safetensors` against `SHA256SUMS` at kit load (failing closed on tampering, symlinks, or hardlinks); security paths (`scan`, `xray`, `mcp-proxy`, `hook`) never execute the adapter, preserving literal `0-ULP` isolation on every `V1`, `A2`, and FiLM X-Ray logit.
 
 ```sh
 # 1. Start the resident daemon once (pays cold-start admission once)

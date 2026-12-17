@@ -122,7 +122,7 @@ usage: redeye <command> [args]
 commands:
   scan          Inspect text from a file or stdin (DecodeV5/V6 + Q8 encoder)
   xray          Show exact raw-byte highlighted spans (X-Ray + OffsetMap)
-  decide        Zero-shot custom policy classification via v4 DynamicOptionHead
+  decide        Zero-shot custom policy classification via v4 Decide-LoRA / DynamicOptionHead
   mcp-proxy     Wrap a stdio or loopback HTTP MCP server with OpenAPPA + inspection
   manifest      Snapshot, diff, or verify MCP discovery manifests against a lockfile
   hook          Agent hooks for Claude Code, Codex CLI, and Cursor
@@ -4302,7 +4302,7 @@ usage: redeye decide [FILE|-] --question TEXT --option A --option B [options]
        redeye decide [FILE|-] --questions-json FILE [options]
 
 Score one or more typed zero-shot policy questions (yes_no, choice, rubric) over
-shared untrusted text using a v4 kit's isolated DynamicOptionHead. Shared-context
+shared untrusted text using a v4 kit's isolated Decide-LoRA / DynamicOptionHead. Shared-context
 multi-question batches encode each document window ONCE (0-ULP bit-exact across
 CPU backends and thread counts) with optional temperature scaling, confidence/margin
 abstention, and local --deep-kit escalation.
