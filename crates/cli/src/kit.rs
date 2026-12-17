@@ -4360,22 +4360,25 @@ mod tests {
             );
         }
 
-        // Unknown `meta.layout_version = 2.0` -> refused fail-closed even when SHA256SUMS matches!
-        let bad_lv_bytes = build_lora_bytes(false, Some(2.0_f32));
-        let bad_lv_dig = sha256(&bad_lv_bytes);
-        let mut bad_lv_hex = String::with_capacity(64);
-        for b in bad_lv_dig {
-            let _ = write!(&mut bad_lv_hex, "{b:02x}");
+        // Unknown/invalid `meta.layout_version` (`2.0`, `-0.0`, `NaN`) -> refused fail-closed even when SHA256SUMS matches!
+        for bad_lv in [2.0_f32, -0.0_f32, f32::NAN] {
+            let bad_lv_bytes = build_lora_bytes(false, Some(bad_lv));
+            let bad_lv_dig = sha256(&bad_lv_bytes);
+            let mut bad_lv_hex = String::with_capacity(64);
+            for b in bad_lv_dig {
+                let _ = write!(&mut bad_lv_hex, "{b:02x}");
+            }
+            fs::write(v4_dir.join("decide_lora.safetensors"), &bad_lv_bytes)?;
+            fs::write(
+                &sums_path,
+                format!("{orig_sums}{bad_lv_hex}  decide_lora.safetensors\n"),
+            )?;
+            assert!(
+                super::LoadedKit::load(&v4_dir, redeye_simd::BestQ8::Scalar(redeye_simd::Scalar))
+                    .is_err(),
+                "expected fail-closed refusal for meta.layout_version={bad_lv:?}"
+            );
         }
-        fs::write(v4_dir.join("decide_lora.safetensors"), &bad_lv_bytes)?;
-        fs::write(
-            &sums_path,
-            format!("{orig_sums}{bad_lv_hex}  decide_lora.safetensors\n"),
-        )?;
-        assert!(
-            super::LoadedKit::load(&v4_dir, redeye_simd::BestQ8::Scalar(redeye_simd::Scalar))
-                .is_err()
-        );
 
         fs::remove_dir_all(&v4_dir)?;
         Ok(())

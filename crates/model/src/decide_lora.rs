@@ -50,8 +50,9 @@ fn mul(a: usize, b: usize) -> Result<usize> {
 pub const MAX_LORA_RANK: usize = 128;
 
 /// Maximum packed token length for a single `state_sees_no_questions` forward pass
-/// (shared state `S` plus multiple isolated questions `Q_0..Q_{M-1}`).
-pub const PACKED_SHARED_SEQ_MAX: usize = 4096;
+/// (shared state `S` plus multiple isolated questions `Q_0..Q_{M-1}`), pinned to
+/// [`ENCODER_SEQ_MAX`] so every packed chunk is admitted by [`PackedSpanReadoutHead::score_spans_metered`].
+pub const PACKED_SHARED_SEQ_MAX: usize = ENCODER_SEQ_MAX;
 
 /// Maximum number of questions packed into a single `state_sees_no_questions` pass.
 pub const SHARED_STATE_MAX_QUESTIONS: usize = 64;
@@ -1692,7 +1693,8 @@ mod tests {
     #[test]
     #[allow(
         clippy::cast_possible_truncation,
-        reason = "small bounded test indices in 0..64"
+        clippy::too_many_lines,
+        reason = "small bounded test indices in 0..64 and full K=64 / wide-chunk / bad-layout matrix"
     )]
     fn pack_shared_state_chunks_handles_k64_and_refuses_bad_layouts() {
         let state_prefix = vec![4_u32; 20];
@@ -1751,6 +1753,36 @@ mod tests {
             ),
             Err(EncoderError::Bound)
         );
+
+        // Wide multi-question batches whose combined length exceeds `ENCODER_SEQ_MAX` (2048)
+        // must flush cleanly at `PACKED_SHARED_SEQ_MAX == ENCODER_SEQ_MAX` so every chunk passes
+        // both layout validation and `PackedSpanReadoutHead::score_spans_metered`!
+        let wide_qs: Vec<(&[u32], &[&[u32]])> = (0..4)
+            .map(|_| (q_ids.as_slice(), opt_refs.as_slice()))
+            .collect();
+        let wide_chunks = pack_shared_state_chunks(
+            1,
+            2,
+            &state_prefix,
+            &content,
+            &q_prefix,
+            &opt_prefix,
+            &wide_qs,
+            2048,
+            64,
+        )
+        .unwrap();
+        assert!(wide_chunks.len() >= 2);
+        let mut seen_q_indices = Vec::new();
+        for c in &wide_chunks {
+            assert!(c.token_ids.len() <= ENCODER_SEQ_MAX);
+            assert!(c.layout.validate(c.token_ids.len(), 2048).unwrap() <= 2048);
+            for qm in &c.questions {
+                seen_q_indices.push(qm.question_index);
+                assert_eq!(qm.spans.len(), 64);
+            }
+        }
+        assert_eq!(seen_q_indices, vec![0, 1, 2, 3]);
 
         // Reject bad layouts fail-closed.
         assert_eq!(

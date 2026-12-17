@@ -1330,7 +1330,10 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
         } else {
             &special_buf[..2]
         };
-        let task_str = task.unwrap_or("Evaluate this payload.");
+        let task_str = match task {
+            Some(t) if !t.is_empty() => t,
+            _ => "Evaluate this payload.",
+        };
         let mut header_buf = String::new();
 
         match lora_layout {
