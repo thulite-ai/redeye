@@ -1106,7 +1106,7 @@ impl EncoderModel {
         k: &K,
         exec: &E,
     ) -> Result<Vec<f32>> {
-        self.forward_states_lanes_opt(token_ids, Some(lora), k, &Spread(exec))
+        self.forward_states_lanes_opt(token_ids, Some(lora), None, k, &Spread(exec))
     }
 
     /// [`EncoderModel::forward_states_with_lora_exec`] running inline on the
@@ -1121,7 +1121,49 @@ impl EncoderModel {
         lora: &crate::decide_lora::EncoderLora,
         k: &K,
     ) -> Result<Vec<f32>> {
-        self.forward_states_lanes_opt(token_ids, Some(lora), k, &Inline)
+        self.forward_states_lanes_opt(token_ids, Some(lora), None, k, &Inline)
+    }
+
+    /// Run ONE block-sparse `state_sees_no_questions` shared-state pass over
+    /// `[S | Q_0 | ... | Q_{M-1}]` with an isolated `LoRA` adapter and `RoPE`
+    /// position restart per question.
+    ///
+    /// Guarantees exact 0-ULP non-interference across questions, question
+    /// ordering, and thread counts while never modifying base `scan`/`xray`
+    /// paths.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` / `Bound` / `EmptySequence` / `TokenOutOfRange` on invalid
+    /// layout, adapter, or tokens; then as [`EncoderModel::forward_states_with_exec`].
+    pub fn forward_states_with_lora_layout_exec<
+        K: Q8Kernels + Sync + ?Sized,
+        E: Executor + ?Sized,
+    >(
+        &self,
+        token_ids: &[u32],
+        lora: &crate::decide_lora::EncoderLora,
+        layout: &crate::decide_lora::SharedStateLayout,
+        k: &K,
+        exec: &E,
+    ) -> Result<Vec<f32>> {
+        self.forward_states_lanes_opt(token_ids, Some(lora), Some(layout), k, &Spread(exec))
+    }
+
+    /// [`EncoderModel::forward_states_with_lora_layout_exec`] running inline on
+    /// the caller thread.
+    ///
+    /// # Errors
+    ///
+    /// As [`EncoderModel::forward_states_with_lora_layout_exec`].
+    pub fn forward_states_with_lora_layout_q8<K: Q8Kernels + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        lora: &crate::decide_lora::EncoderLora,
+        layout: &crate::decide_lora::SharedStateLayout,
+        k: &K,
+    ) -> Result<Vec<f32>> {
+        self.forward_states_lanes_opt(token_ids, Some(lora), Some(layout), k, &Inline)
     }
 
     pub(crate) fn forward_states_lanes<K: Q8Kernels + ?Sized, L: Lanes<K>>(
@@ -1130,13 +1172,34 @@ impl EncoderModel {
         k: &K,
         lanes: &L,
     ) -> Result<Vec<f32>> {
-        self.forward_states_lanes_opt(token_ids, None, k, lanes)
+        self.forward_states_lanes_opt(token_ids, None, None, k, lanes)
+    }
+
+    fn admit_layout(
+        &self,
+        token_ids: &[u32],
+        layout: &crate::decide_lora::SharedStateLayout,
+    ) -> Result<(usize, usize)> {
+        if token_ids.is_empty() {
+            return Err(EncoderError::EmptySequence);
+        }
+        let max_pos = layout.validate(token_ids.len(), self.config.max_seq_len)?;
+        for t in token_ids {
+            if usize::try_from(*t).map_or(true, |i| i >= self.config.vocab_size) {
+                return Err(EncoderError::TokenOutOfRange {
+                    token: *t,
+                    vocab: self.config.vocab_size,
+                });
+            }
+        }
+        Ok((token_ids.len(), max_pos))
     }
 
     fn forward_states_lanes_opt<K: Q8Kernels + ?Sized, L: Lanes<K>>(
         &self,
         token_ids: &[u32],
         lora: Option<&crate::decide_lora::EncoderLora>,
+        layout: Option<&crate::decide_lora::SharedStateLayout>,
         k: &K,
         lanes: &L,
     ) -> Result<Vec<f32>> {
@@ -1144,7 +1207,14 @@ impl EncoderModel {
         if let Some(adapter) = lora {
             adapter.check_for_config(&self.config)?;
         }
-        let seq = self.admit(token_ids)?;
+        let (seq, rotary_len, pos_ids) = if let Some(lay) = layout {
+            let (s, max_pos) = self.admit_layout(token_ids, lay)?;
+            let pids = lay.position_ids(s)?;
+            (s, max_pos, Some(pids))
+        } else {
+            let s = self.admit(token_ids)?;
+            (s, s, None)
+        };
         let h = self.config.hidden_size;
         let mut x = zeros(mul(seq, h)?)?;
         for (dst, t) in x.chunks_exact_mut(h).zip(token_ids) {
@@ -1158,7 +1228,7 @@ impl EncoderModel {
                 .map(|r| r.embedding_norm_bias.as_slice());
             self.norm_rows(&mut x, n, bias, k, lanes)?;
         }
-        let rotary = self.rotary_tables(seq, k, lanes)?;
+        let rotary = self.rotary_tables(rotary_len, k, lanes)?;
         for (l, layer) in self.weights.layers.iter().enumerate() {
             let layer_lora = match lora {
                 Some(adapter) => Some((
@@ -1167,7 +1237,18 @@ impl EncoderModel {
                 )),
                 None => None,
             };
-            self.attention(l, layer, layer_lora, &mut x, seq, &rotary, k, lanes)?;
+            self.attention(
+                l,
+                layer,
+                layer_lora,
+                layout,
+                pos_ids.as_deref(),
+                &mut x,
+                seq,
+                &rotary,
+                k,
+                lanes,
+            )?;
             self.mlp(l, layer, layer_lora, &mut x, k, lanes)?;
         }
         let bias = self.redeye.as_ref().map(|r| r.final_norm_bias.as_slice());
@@ -1246,6 +1327,7 @@ impl EncoderModel {
         index: usize,
         layer: &EncoderLayer,
         layer_lora: Option<(&crate::decide_lora::EncoderLayerLora, f32)>,
+        pos_ids: Option<&[usize]>,
         normed: &[f32],
         seq: usize,
         rotary: &Rotary,
@@ -1297,8 +1379,12 @@ impl EncoderModel {
                 };
                 for (offset, position) in run.chunks_exact_mut(width).enumerate() {
                     let i = first.checked_add(offset).ok_or(EncoderError::Bound)?;
-                    let c = row(cos, i, half)?;
-                    let s = row(sin, i, half)?;
+                    let rope_pos = match pos_ids {
+                        Some(pids) => *pids.get(i).ok_or(EncoderError::Shape)?,
+                        None => i,
+                    };
+                    let c = row(cos, rope_pos, half)?;
+                    let s = row(sin, rope_pos, half)?;
                     for head in position.chunks_exact_mut(head_dim) {
                         if let Some((w, b)) = affine {
                             layer_norm(head, Some(w), Some(b), eps, &mut normed)?;
@@ -1315,13 +1401,16 @@ impl EncoderModel {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "the layer, its stream, the pass's rotary tables and the executor"
+        clippy::too_many_lines,
+        reason = "the layer, optional LoRA/shared-state layout, rotary tables and executor"
     )]
     fn attention<K: Q8Kernels + ?Sized, L: Lanes<K>>(
         &self,
         index: usize,
         layer: &EncoderLayer,
         layer_lora: Option<(&crate::decide_lora::EncoderLayerLora, f32)>,
+        layout: Option<&crate::decide_lora::SharedStateLayout>,
+        pos_ids: Option<&[usize]>,
         x: &mut [f32],
         seq: usize,
         rotary: &Rotary,
@@ -1338,8 +1427,9 @@ impl EncoderModel {
                 .map(|n| n.attn_norm_bias.as_slice());
             self.norm_rows(&mut normed, norm, bias, k, lanes)?;
         }
-        let [queries, keys, values] =
-            self.project(index, layer, layer_lora, &normed, seq, rotary, k, lanes)?;
+        let [queries, keys, values] = self.project(
+            index, layer, layer_lora, pos_ids, &normed, seq, rotary, k, lanes,
+        )?;
         // Every head's keys transposed once per layer (coordinate `d` of key
         // `j` at `d * seq + j` within the head's block), so that a score's
         // lanes read adjacent keys; the values are read as stored.
@@ -1362,22 +1452,90 @@ impl EncoderModel {
                 let unit = first.checked_add(offset).ok_or(EncoderError::Bound)?;
                 let i = unit.checked_div(heads).ok_or(EncoderError::Shape)?;
                 let head = unit.checked_rem(heads).ok_or(EncoderError::Shape)?;
-                let (first_key, past) = attended(i, seq, radius)?;
-                let span = past.checked_sub(first_key).ok_or(EncoderError::Shape)?;
-                let window = scores.get_mut(..span).ok_or(EncoderError::Shape)?;
                 let query = row(&queries, i, width)?;
                 let query_head = row(query, head, head_dim)?;
-                // `ops::dot(q, k_j) * scale` for each `j` in `first..past`,
-                // and below `out[d] += p_j * v_j[d]` over ascending `j` from
-                // +0: the backend's lanes hold keys, then coordinates, each
-                // output's operations in this order (quant_i8, spec).
                 let keys_head = row(&keys_t, head, head_block)?;
-                k.attn_scores_head(query_head, keys_head, seq, first_key, scale, window)?;
-                k.softmax_slice(window)?;
                 let values_head = values
                     .get(mul(head, head_dim)?..)
                     .ok_or(EncoderError::Shape)?;
-                k.attn_weighted_sum_head(window, values_head, width, first_key, out)?;
+                if let Some(lay) = layout {
+                    if i < lay.state_len {
+                        // Shared context `S`: attends ONLY to `[0..state_len)`.
+                        let (first_key, past) = attended(i, lay.state_len, radius)?;
+                        let span = past.checked_sub(first_key).ok_or(EncoderError::Shape)?;
+                        let window = scores.get_mut(..span).ok_or(EncoderError::Shape)?;
+                        k.attn_scores_head(query_head, keys_head, seq, first_key, scale, window)?;
+                        k.softmax_slice(window)?;
+                        k.attn_weighted_sum_head(window, values_head, width, first_key, out)?;
+                    } else {
+                        // Question `Q_m`: attends ONLY to `[0..state_len) ∪ [seg_start..seg_end)`
+                        // using logical positions `[0..state_len + q_len)` so results are
+                        // 0-ULP bit-identical to scoring `[S || Q_m]` alone.
+                        let (seg_start, seg_end) =
+                            lay.question_segment(i).ok_or(EncoderError::Shape)?;
+                        let q_len = seg_end.checked_sub(seg_start).ok_or(EncoderError::Shape)?;
+                        let local_len = lay
+                            .state_len
+                            .checked_add(q_len)
+                            .ok_or(EncoderError::Bound)?;
+                        let pos_i = lay
+                            .state_len
+                            .checked_add(i.checked_sub(seg_start).ok_or(EncoderError::Shape)?)
+                            .ok_or(EncoderError::Bound)?;
+                        let (w_first, w_past) = attended(pos_i, local_len, radius)?;
+                        let s_first = w_first.min(lay.state_len);
+                        let s_past = w_past.min(lay.state_len);
+                        let len1 = s_past.checked_sub(s_first).ok_or(EncoderError::Shape)?;
+                        let q_rel_first = w_first.saturating_sub(lay.state_len);
+                        let q_rel_past = w_past.saturating_sub(lay.state_len);
+                        let q_first = seg_start
+                            .checked_add(q_rel_first)
+                            .ok_or(EncoderError::Bound)?;
+                        let len2 = q_rel_past
+                            .checked_sub(q_rel_first)
+                            .ok_or(EncoderError::Shape)?;
+                        let span = len1.checked_add(len2).ok_or(EncoderError::Bound)?;
+                        let window = scores.get_mut(..span).ok_or(EncoderError::Shape)?;
+                        let (s_scores, q_scores) = window.split_at_mut(len1);
+                        if len1 > 0 {
+                            k.attn_scores_head(
+                                query_head, keys_head, seq, s_first, scale, s_scores,
+                            )?;
+                        }
+                        if len2 > 0 {
+                            k.attn_scores_head(
+                                query_head, keys_head, seq, q_first, scale, q_scores,
+                            )?;
+                        }
+                        k.softmax_slice(window)?;
+                        let (s_weights, q_weights) = window.split_at(len1);
+                        if len1 > 0 {
+                            k.attn_weighted_sum_head(s_weights, values_head, width, s_first, out)?;
+                            if len2 > 0 {
+                                k.attn_weighted_sum_head_add(
+                                    q_weights,
+                                    values_head,
+                                    width,
+                                    q_first,
+                                    out,
+                                )?;
+                            }
+                        } else {
+                            k.attn_weighted_sum_head(q_weights, values_head, width, q_first, out)?;
+                        }
+                    }
+                } else {
+                    let (first_key, past) = attended(i, seq, radius)?;
+                    let span = past.checked_sub(first_key).ok_or(EncoderError::Shape)?;
+                    let window = scores.get_mut(..span).ok_or(EncoderError::Shape)?;
+                    // `ops::dot(q, k_j) * scale` for each `j` in `first..past`,
+                    // and below `out[d] += p_j * v_j[d]` over ascending `j` from
+                    // +0: the backend's lanes hold keys, then coordinates, each
+                    // output's operations in this order (quant_i8, spec).
+                    k.attn_scores_head(query_head, keys_head, seq, first_key, scale, window)?;
+                    k.softmax_slice(window)?;
+                    k.attn_weighted_sum_head(window, values_head, width, first_key, out)?;
+                }
             }
             Ok(())
         })?;

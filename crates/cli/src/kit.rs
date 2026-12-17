@@ -2789,10 +2789,17 @@ fn write_kit_sidecars(out: &mut String, kit: &LoadedKit) {
     if let KitEngine::V4(bound) = &kit.engine
         && let Some(sidecar) = bound.decide_lora()
     {
+        let layout_tag = match sidecar.layout {
+            redeye_model::decide_lora::DecideLayoutKind::LegacyBidirectional => "",
+            redeye_model::decide_lora::DecideLayoutKind::SharedStateNoQuestions => {
+                " · shared-state"
+            }
+        };
         sidecar_lines.push(format!(
-            "  decide_lora.safetensors rank {} · width {} (0-ULP isolated)",
+            "  decide_lora.safetensors rank {} · width {}{} (0-ULP isolated)",
             sidecar.lora.rank,
-            sidecar.readout.width()
+            sidecar.readout.width(),
+            layout_tag,
         ));
     }
     if kit.dir.join("decide.json").is_file() {
@@ -3971,7 +3978,7 @@ mod tests {
 
         // Build a valid Q8 `decide_lora.safetensors` matching kit_fixture's v4 micro backbone
         // (hidden=64, intermediate=128, layers=2, rank=2, width=16, ff=32, heads=4).
-        let build_lora_bytes = |extra_tensor: bool| -> Vec<u8> {
+        let build_lora_bytes = |extra_tensor: bool, layout_version: Option<f32>| -> Vec<u8> {
             let (h, inter, layers, r, width, ff) =
                 (64_usize, 128_usize, 2_usize, 2_usize, 16_usize, 32_usize);
             let mut bufs: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
@@ -4016,6 +4023,9 @@ mod tests {
                 };
 
             push_f32(&mut bufs, "meta.lora_scale".to_owned(), vec![1], &[2.0_f32]);
+            if let Some(lv) = layout_version {
+                push_f32(&mut bufs, "meta.layout_version".to_owned(), vec![1], &[lv]);
+            }
             for l in 0..layers {
                 let p = format!("lora.layers.{l}");
                 push_q8(&mut bufs, format!("{p}.qkv_a"), r, h, l * 20 + 1, false);
@@ -4151,7 +4161,7 @@ mod tests {
             base_kit.score(Some("t"), "hello world", super::OperatingProfile::Balanced)?;
 
         // Write valid `decide_lora.safetensors` WITHOUT pinning -> MUST fail closed!
-        let lora_bytes = build_lora_bytes(false);
+        let lora_bytes = build_lora_bytes(false, None);
         fs::write(v4_dir.join("decide_lora.safetensors"), &lora_bytes)?;
         assert!(
             super::LoadedKit::load(&v4_dir, redeye_simd::BestQ8::Scalar(redeye_simd::Scalar))
@@ -4260,7 +4270,7 @@ mod tests {
         );
 
         // Extra unexpected tensor even when SHA256SUMS matches -> refused fail-closed!
-        let extra_bytes = build_lora_bytes(true);
+        let extra_bytes = build_lora_bytes(true, None);
         let extra_dig = sha256(&extra_bytes);
         let mut extra_hex = String::with_capacity(64);
         for b in extra_dig {
@@ -4270,6 +4280,97 @@ mod tests {
         fs::write(
             &sums_path,
             format!("{orig_sums}{extra_hex}  decide_lora.safetensors\n"),
+        )?;
+        assert!(
+            super::LoadedKit::load(&v4_dir, redeye_simd::BestQ8::Scalar(redeye_simd::Scalar))
+                .is_err()
+        );
+
+        // Shared-state `meta.layout_version = 1.0`: admits cleanly, reports `shared-state` in
+        // `kit info`, and matches Scalar 1T == BestQ8 4T bit-for-bit across multi-question chunk!
+        let shared_bytes = build_lora_bytes(false, Some(1.0_f32));
+        let shared_dig = sha256(&shared_bytes);
+        let mut shared_hex = String::with_capacity(64);
+        for b in shared_dig {
+            let _ = write!(&mut shared_hex, "{b:02x}");
+        }
+        fs::write(v4_dir.join("decide_lora.safetensors"), &shared_bytes)?;
+        fs::write(
+            &sums_path,
+            format!("{orig_sums}{shared_hex}  decide_lora.safetensors\n"),
+        )?;
+        let shared_scalar =
+            super::LoadedKit::load(&v4_dir, redeye_simd::BestQ8::Scalar(redeye_simd::Scalar))?;
+        let shared_info = super::format_kit_info(&shared_scalar);
+        assert!(
+            shared_info.contains(
+                "decide_lora.safetensors rank 2 · width 16 · shared-state (0-ULP isolated)"
+            ),
+            "{shared_info}"
+        );
+        let shared_best =
+            super::LoadedKit::load(&v4_dir, redeye_simd::BestQ8::detect())?.with_threads(4);
+        let shared_chunk = redeye_model::decide_lora::PackedSharedStateChunk {
+            token_ids: vec![
+                61, 1, 2, 10, 11, 20, 21, 62, // state (len=8)
+                5, 62, 10, 11, 62, 12, 13, 62, // Q0 (mark=16)
+                6, 62, 20, 21, 62, 14, 15, 62, // Q1 (mark=24)
+            ],
+            layout: redeye_model::decide_lora::SharedStateLayout {
+                state_len: 8,
+                marks: vec![16, 24],
+            },
+            doc_ids: vec![10, 11, 20, 21],
+            questions: vec![
+                redeye_model::decide_lora::PackedSharedQuestionMeta {
+                    question_index: 0,
+                    spans: vec![(10, 12), (13, 15)],
+                    opt_ids: vec![vec![10, 11], vec![12, 13]],
+                },
+                redeye_model::decide_lora::PackedSharedQuestionMeta {
+                    question_index: 1,
+                    spans: vec![(18, 20), (21, 23)],
+                    opt_ids: vec![vec![20, 21], vec![14, 15]],
+                },
+            ],
+        };
+        let super::KitEngine::V4(sb) = &shared_scalar.engine else {
+            panic!("expected v4 kit");
+        };
+        let super::KitEngine::V4(bb) = &shared_best.engine else {
+            panic!("expected v4 kit");
+        };
+        let out_s = sb
+            .score_packed_lora_shared_state_chunk(
+                &shared_chunk,
+                &[61, 62, 63],
+                &redeye_model::exec::Serial,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        let out_b = bb
+            .score_packed_lora_shared_state_chunk(&shared_chunk, &[61, 62, 63], &exec4)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(out_s.len(), 2);
+        assert_eq!(out_b.len(), 2);
+        for ((is, ls), (ib, lb)) in out_s.iter().zip(&out_b) {
+            assert_eq!(is, ib);
+            assert_eq!(
+                ls.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                lb.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+        }
+
+        // Unknown `meta.layout_version = 2.0` -> refused fail-closed even when SHA256SUMS matches!
+        let bad_lv_bytes = build_lora_bytes(false, Some(2.0_f32));
+        let bad_lv_dig = sha256(&bad_lv_bytes);
+        let mut bad_lv_hex = String::with_capacity(64);
+        for b in bad_lv_dig {
+            let _ = write!(&mut bad_lv_hex, "{b:02x}");
+        }
+        fs::write(v4_dir.join("decide_lora.safetensors"), &bad_lv_bytes)?;
+        fs::write(
+            &sums_path,
+            format!("{orig_sums}{bad_lv_hex}  decide_lora.safetensors\n"),
         )?;
         assert!(
             super::LoadedKit::load(&v4_dir, redeye_simd::BestQ8::Scalar(redeye_simd::Scalar))

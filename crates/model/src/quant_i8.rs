@@ -367,6 +367,27 @@ pub trait Q8Kernels: core::fmt::Debug {
         attn_weighted_sum(weights, values, stride, first, out)
     }
 
+    /// Continue accumulating `out[d] += sum_{j} weights[j] * values[(first+j)*stride + d]`
+    /// onto an existing `out` buffer without zeroing it, preserving exact
+    /// ascending-index 0-ULP summation across disjoint block-sparse key spans
+    /// (e.g. `state_sees_no_questions` `[S] ∪ [Q_m]`).
+    ///
+    /// # Errors
+    ///
+    /// `Kernel` from `enter`, before anything else; then as
+    /// [`check_attn_weighted_sum`].
+    fn attn_weighted_sum_head_add(
+        &self,
+        weights: &[f32],
+        values: &[f32],
+        stride: usize,
+        first: usize,
+        out: &mut [f32],
+    ) -> Result<(), EncoderError> {
+        self.enter()?;
+        attn_weighted_sum_add(weights, values, stride, first, out)
+    }
+
     /// Elementwise `gate[i] = prim::silu(gate[i]) * up[i]`, bit-identical to
     /// the scalar `prim::silu` sequence.
     ///
@@ -524,6 +545,23 @@ pub fn attn_weighted_sum(
 ) -> Result<(), EncoderError> {
     check_attn_weighted_sum(weights.len(), values, stride, first, out.len())?;
     out.fill(0.0);
+    attn_weighted_sum_add(weights, values, stride, first, out)
+}
+
+/// Accumulate `weights[j] * values[(first + j) * stride + d]` onto `out[d]` in
+/// ascending `j` order without zeroing `out` first.
+///
+/// # Errors
+///
+/// As [`check_attn_weighted_sum`].
+pub fn attn_weighted_sum_add(
+    weights: &[f32],
+    values: &[f32],
+    stride: usize,
+    first: usize,
+    out: &mut [f32],
+) -> Result<(), EncoderError> {
+    check_attn_weighted_sum(weights.len(), values, stride, first, out.len())?;
     if weights.is_empty() {
         return Ok(());
     }

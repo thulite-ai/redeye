@@ -49,6 +49,124 @@ fn mul(a: usize, b: usize) -> Result<usize> {
 /// Maximum permitted `LoRA` rank admitted by a `decide_lora.safetensors` sidecar.
 pub const MAX_LORA_RANK: usize = 128;
 
+/// Maximum packed token length for a single `state_sees_no_questions` forward pass
+/// (shared state `S` plus multiple isolated questions `Q_0..Q_{M-1}`).
+pub const PACKED_SHARED_SEQ_MAX: usize = 4096;
+
+/// Maximum number of questions packed into a single `state_sees_no_questions` pass.
+pub const SHARED_STATE_MAX_QUESTIONS: usize = 64;
+
+/// Framing and attention layout expected by a `decide_lora.safetensors` sidecar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecideLayoutKind {
+    /// Legacy single-question Q-first bidirectional layout (`meta.layout_version` absent or `0.0`).
+    LegacyBidirectional,
+    /// Shared-state S-first `state_sees_no_questions` block-sparse layout (`meta.layout_version == 1.0`).
+    ///
+    /// Shared context `S` occupies `[0..state_len)` and attends only to itself; each
+    /// question `Q_m` occupies `[start_m..marks[m])` with `RoPE` positions restarting
+    /// at `state_len` and attends only to `[0..state_len) ∪ [start_m..marks[m])`.
+    /// Guarantees 0-ULP non-interference across questions, ordering, and chunk splits.
+    SharedStateNoQuestions,
+}
+
+/// Block-sparse `state_sees_no_questions` layout descriptor for one packed forward pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedStateLayout {
+    /// Number of leading tokens belonging to the shared context `S` (`>= 1`).
+    pub state_len: usize,
+    /// Strictly increasing exclusive end indices for each question `Q_0..Q_{M-1}`,
+    /// with `state_len < marks[0]` and `*marks.last() == seq_len`.
+    pub marks: Vec<usize>,
+}
+
+impl SharedStateLayout {
+    /// Validate this layout against `seq_len` and `max_seq_len`, returning the
+    /// maximum logical `RoPE` position count `max_m(state_len + len(Q_m))`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on empty/non-monotonic marks or mismatched `seq_len`; `Bound`
+    /// when `seq_len > PACKED_SHARED_SEQ_MAX`, `marks.len() > SHARED_STATE_MAX_QUESTIONS`,
+    /// or any question's logical span `state_len + len(Q_m)` exceeds `max_seq_len`.
+    pub fn validate(&self, seq_len: usize, max_seq_len: usize) -> Result<usize> {
+        if self.state_len == 0 || self.marks.is_empty() || seq_len == 0 {
+            return Err(EncoderError::Shape);
+        }
+        if seq_len > PACKED_SHARED_SEQ_MAX || self.marks.len() > SHARED_STATE_MAX_QUESTIONS {
+            return Err(EncoderError::Bound);
+        }
+        if self.state_len > max_seq_len {
+            return Err(EncoderError::Bound);
+        }
+        let mut prev = self.state_len;
+        let mut max_pos = self.state_len;
+        for &end in &self.marks {
+            if end <= prev || end > seq_len {
+                return Err(EncoderError::Shape);
+            }
+            let q_len = end.checked_sub(prev).ok_or(EncoderError::Shape)?;
+            let logical = self
+                .state_len
+                .checked_add(q_len)
+                .ok_or(EncoderError::Bound)?;
+            if logical > max_seq_len {
+                return Err(EncoderError::Bound);
+            }
+            if logical > max_pos {
+                max_pos = logical;
+            }
+            prev = end;
+        }
+        if prev != seq_len {
+            return Err(EncoderError::Shape);
+        }
+        Ok(max_pos)
+    }
+
+    /// Return the segment `(start_m, end_m)` containing token index `idx >= state_len`.
+    #[must_use]
+    pub fn question_segment(&self, idx: usize) -> Option<(usize, usize)> {
+        if idx < self.state_len {
+            return None;
+        }
+        let mut start = self.state_len;
+        for &end in &self.marks {
+            if idx < end {
+                return Some((start, end));
+            }
+            start = end;
+        }
+        None
+    }
+
+    /// Build the logical `RoPE` position IDs for every token in `0..seq_len`.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` / `Bound` if invalid, or `Resource` on allocation failure.
+    pub fn position_ids(&self, seq_len: usize) -> Result<Vec<usize>> {
+        let mut pos = Vec::new();
+        pos.try_reserve_exact(seq_len)
+            .map_err(|_| EncoderError::Resource)?;
+        for i in 0..self.state_len {
+            pos.push(i);
+        }
+        let mut start = self.state_len;
+        for &end in &self.marks {
+            let q_len = end.checked_sub(start).ok_or(EncoderError::Shape)?;
+            for off in 0..q_len {
+                pos.push(self.state_len.checked_add(off).ok_or(EncoderError::Bound)?);
+            }
+            start = end;
+        }
+        if pos.len() != seq_len {
+            return Err(EncoderError::Shape);
+        }
+        Ok(pos)
+    }
+}
+
 /// Number of exact integer-deterministic symbolic copy-pointer features per option.
 pub const SYMBOLIC_COPY_FEATURES: usize = 10;
 
@@ -397,6 +515,8 @@ pub struct DecideLoraSidecar {
     pub lora: EncoderLora,
     /// Listwise span + symbolic copy-pointer readout head.
     pub readout: PackedSpanReadoutHead,
+    /// Framing and attention layout declared by `meta.layout_version`.
+    pub layout: DecideLayoutKind,
 }
 
 impl DecideLoraSidecar {
@@ -422,6 +542,19 @@ impl DecideLoraSidecar {
 
         let scale_vec = r.values("meta.lora_scale", &[1])?;
         let scale = *scale_vec.first().ok_or(EncoderError::Shape)?;
+        let layout = if set.tensor("meta.layout_version").is_some() {
+            let lv = r.values("meta.layout_version", &[1])?;
+            let raw = *lv.first().ok_or(EncoderError::Shape)?;
+            if raw.to_bits() == 0.0_f32.to_bits() {
+                DecideLayoutKind::LegacyBidirectional
+            } else if raw.to_bits() == 1.0_f32.to_bits() {
+                DecideLayoutKind::SharedStateNoQuestions
+            } else {
+                return Err(EncoderError::Shape);
+            }
+        } else {
+            DecideLayoutKind::LegacyBidirectional
+        };
 
         let mut layers = Vec::new();
         layers
@@ -494,7 +627,11 @@ impl DecideLoraSidecar {
             readout_heads,
         )?;
 
-        Ok(Self { lora, readout })
+        Ok(Self {
+            lora,
+            readout,
+            layout,
+        })
     }
 
     /// Scratch budget used when scoring one packed decision sequence.
@@ -650,6 +787,241 @@ pub fn pack_decision_tokens(
         doc_ids,
         opt_ids,
     })
+}
+
+/// Per-question span and symbolic copy metadata inside a [`PackedSharedStateChunk`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedSharedQuestionMeta {
+    /// Index of this question in the caller's original question slice.
+    pub question_index: usize,
+    /// Absolute token spans `(start, end)` inside `chunk.token_ids` for each option `0..K`.
+    pub spans: Vec<(usize, usize)>,
+    /// Truncated option token IDs placed into `chunk.token_ids` (for symbolic copy features).
+    pub opt_ids: Vec<Vec<u32>>,
+}
+
+/// One packed `state_sees_no_questions` multi-question chunk `[S | Q_a | ... | Q_b]`
+/// ready for a single shared-state forward pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedSharedStateChunk {
+    /// Complete packed token IDs (`len <= PACKED_SHARED_SEQ_MAX`).
+    pub token_ids: Vec<u32>,
+    /// Block-sparse layout (`state_len`, `marks`) with `marks.len() == questions.len()`.
+    pub layout: SharedStateLayout,
+    /// Truncated document tokens placed inside `S` (identical across all chunks).
+    pub doc_ids: Vec<u32>,
+    /// Per-question span/option metadata in chunk order.
+    pub questions: Vec<PackedSharedQuestionMeta>,
+}
+
+/// Pack ONE shared context state `S` (`[CLS] <state_prefix> <content> [SEP]`) and
+/// `M` independent questions `Q_0..Q_{M-1}` into one or more
+/// `state_sees_no_questions` chunks (`len <= PACKED_SHARED_SEQ_MAX`, every
+/// `state_len + len(Q_m) <= max_seq_len`).
+///
+/// The shared state `S` budget depends solely on `max_seq_len` (never on `M`, `K`,
+/// or question ordering), guaranteeing exact 0-ULP non-interference across
+/// single-question vs. multi-question calls, reordering, and chunk splits.
+///
+/// # Errors
+///
+/// `Shape` if `questions.is_empty()`, any question has `< 2` options, or
+/// `max_seq_len < 64`; `Bound` if `max_seq_len > ENCODER_SEQ_MAX`, any question
+/// has `> ENCODER_OPTIONS_MAX` options, or a question cannot fit within
+/// `max_seq_len - state_len`; `Resource` on allocation failure.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "explicit token slices keep shared-state framing 100% pure and tokenizer-independent"
+)]
+pub fn pack_shared_state_chunks(
+    cls_id: u32,
+    sep_id: u32,
+    state_prefix_ids: &[u32],
+    content_ids: &[u32],
+    q_prefix_ids: &[u32],
+    opt_prefix_ids: &[u32],
+    questions: &[(&[u32], &[&[u32]])],
+    max_seq_len: usize,
+    max_opt_toks: usize,
+) -> Result<Vec<PackedSharedStateChunk>> {
+    if questions.is_empty() || max_seq_len < 64 {
+        return Err(EncoderError::Shape);
+    }
+    if max_seq_len > ENCODER_SEQ_MAX {
+        return Err(EncoderError::Bound);
+    }
+
+    // 1. Build shared context `S` strictly from `max_seq_len` alone (question-invariant!).
+    let state_cap = max_seq_len.checked_div(2).unwrap_or(32).clamp(32, 640);
+    let state_body_cap = state_cap.saturating_sub(2);
+    let prefix_take = state_prefix_ids.len().min(state_body_cap.min(96));
+    let doc_rem = state_body_cap.saturating_sub(prefix_take);
+    let doc_take = content_ids.len().min(doc_rem);
+
+    let mut state_tokens = Vec::new();
+    state_tokens
+        .try_reserve_exact(2_usize.saturating_add(prefix_take).saturating_add(doc_take))
+        .map_err(|_| EncoderError::Resource)?;
+    state_tokens.push(cls_id);
+    if let Some(ps) = state_prefix_ids.get(..prefix_take) {
+        state_tokens.extend_from_slice(ps);
+    }
+    let mut doc_ids = Vec::new();
+    doc_ids
+        .try_reserve_exact(doc_take)
+        .map_err(|_| EncoderError::Resource)?;
+    if let Some(ds) = content_ids.get(..doc_take) {
+        doc_ids.extend_from_slice(ds);
+        state_tokens.extend_from_slice(ds);
+    }
+    state_tokens.push(sep_id);
+    let state_len = state_tokens.len();
+
+    // 2. Pack each question `Q_m` independently and greedily assemble chunks.
+    let mut chunks: Vec<PackedSharedStateChunk> = Vec::new();
+    let mut cur_tokens: Vec<u32> = Vec::new();
+    let mut cur_marks: Vec<usize> = Vec::new();
+    let mut cur_questions: Vec<PackedSharedQuestionMeta> = Vec::new();
+
+    for (q_idx, &(q_ids, options_ids)) in questions.iter().enumerate() {
+        let k = options_ids.len();
+        if k < 2 {
+            return Err(EncoderError::Shape);
+        }
+        if k > ENCODER_OPTIONS_MAX {
+            return Err(EncoderError::Bound);
+        }
+        let q_limit = if k > 16 { 1024 } else { 640 };
+        let q_budget = max_seq_len.saturating_sub(state_len).min(q_limit);
+        let q_header_cap = q_budget.checked_div(4).unwrap_or(0).min(64);
+        let q_take = q_ids
+            .len()
+            .min(q_header_cap.saturating_sub(q_prefix_ids.len()));
+        let q_hdr_len = q_prefix_ids.len().saturating_add(q_take).saturating_add(1);
+        if q_hdr_len >= q_budget {
+            return Err(EncoderError::Bound);
+        }
+        let avail_for_opts = q_budget.saturating_sub(q_hdr_len);
+        let per_opt_slot = avail_for_opts.checked_div(k).unwrap_or(0);
+        let opt_cap = max_opt_toks.min(
+            per_opt_slot
+                .saturating_sub(opt_prefix_ids.len())
+                .saturating_sub(1)
+                .max(1),
+        );
+
+        let mut q_tokens = Vec::new();
+        q_tokens
+            .try_reserve(q_budget)
+            .map_err(|_| EncoderError::Resource)?;
+        q_tokens.extend_from_slice(q_prefix_ids);
+        if let Some(qs) = q_ids.get(..q_take) {
+            q_tokens.extend_from_slice(qs);
+        }
+        q_tokens.push(sep_id);
+
+        let mut rel_spans = Vec::new();
+        rel_spans
+            .try_reserve_exact(k)
+            .map_err(|_| EncoderError::Resource)?;
+        let mut opt_ids = Vec::new();
+        opt_ids
+            .try_reserve_exact(k)
+            .map_err(|_| EncoderError::Resource)?;
+
+        for &raw_opt in options_ids {
+            let take = raw_opt.len().min(opt_cap);
+            let mut o_toks = Vec::new();
+            o_toks
+                .try_reserve_exact(take.max(1))
+                .map_err(|_| EncoderError::Resource)?;
+            if take == 0 {
+                o_toks.push(sep_id);
+            } else if let Some(s) = raw_opt.get(..take) {
+                o_toks.extend_from_slice(s);
+            }
+            let needed = opt_prefix_ids
+                .len()
+                .saturating_add(o_toks.len())
+                .saturating_add(1);
+            if q_tokens.len().saturating_add(needed) > q_budget {
+                return Err(EncoderError::Bound);
+            }
+            let start = q_tokens.len();
+            q_tokens.extend_from_slice(opt_prefix_ids);
+            q_tokens.extend_from_slice(&o_toks);
+            let end = q_tokens.len();
+            q_tokens.push(sep_id);
+            rel_spans.push((start, end));
+            opt_ids.push(o_toks);
+        }
+
+        if state_len.saturating_add(q_tokens.len()) > PACKED_SHARED_SEQ_MAX {
+            return Err(EncoderError::Bound);
+        }
+
+        let need_flush = !cur_questions.is_empty()
+            && (cur_tokens.len().saturating_add(q_tokens.len()) > PACKED_SHARED_SEQ_MAX
+                || cur_questions.len() >= SHARED_STATE_MAX_QUESTIONS);
+        if need_flush {
+            let mut doc_copy = Vec::new();
+            doc_copy
+                .try_reserve_exact(doc_ids.len())
+                .map_err(|_| EncoderError::Resource)?;
+            doc_copy.extend_from_slice(&doc_ids);
+            chunks.push(PackedSharedStateChunk {
+                token_ids: core::mem::take(&mut cur_tokens),
+                layout: SharedStateLayout {
+                    state_len,
+                    marks: core::mem::take(&mut cur_marks),
+                },
+                doc_ids: doc_copy,
+                questions: core::mem::take(&mut cur_questions),
+            });
+        }
+        if cur_tokens.is_empty() {
+            cur_tokens
+                .try_reserve(state_len.saturating_add(q_tokens.len()))
+                .map_err(|_| EncoderError::Resource)?;
+            cur_tokens.extend_from_slice(&state_tokens);
+        }
+        let base_offset = cur_tokens.len();
+        cur_tokens
+            .try_reserve(q_tokens.len())
+            .map_err(|_| EncoderError::Resource)?;
+        cur_tokens.extend_from_slice(&q_tokens);
+        let mut abs_spans = Vec::new();
+        abs_spans
+            .try_reserve_exact(rel_spans.len())
+            .map_err(|_| EncoderError::Resource)?;
+        for (s, e) in rel_spans {
+            abs_spans.push((
+                base_offset.checked_add(s).ok_or(EncoderError::Bound)?,
+                base_offset.checked_add(e).ok_or(EncoderError::Bound)?,
+            ));
+        }
+        cur_marks.push(cur_tokens.len());
+        cur_questions.push(PackedSharedQuestionMeta {
+            question_index: q_idx,
+            spans: abs_spans,
+            opt_ids,
+        });
+    }
+
+    if !cur_questions.is_empty() {
+        chunks.push(PackedSharedStateChunk {
+            token_ids: cur_tokens,
+            layout: SharedStateLayout {
+                state_len,
+                marks: cur_marks,
+            },
+            doc_ids,
+            questions: cur_questions,
+        });
+    }
+
+    Ok(chunks)
 }
 
 /// Compute the 10 exact integer-deterministic `#![no_std]` symbolic copy-pointer
@@ -902,7 +1274,16 @@ mod tests {
     }
 
     fn tiny_model_and_sidecar() -> (EncoderModel, DecideLoraSidecar) {
-        let cfg = tiny_cfg();
+        let (model, mut sidecar) = tiny_model_and_sidecar_with_cfg(tiny_cfg());
+        sidecar.layout = DecideLayoutKind::LegacyBidirectional;
+        (model, sidecar)
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "deterministic micro encoder and LoRA test fixture builder"
+    )]
+    fn tiny_model_and_sidecar_with_cfg(cfg: EncoderConfig) -> (EncoderModel, DecideLoraSidecar) {
         let (h, inter) = (cfg.hidden_size, cfg.intermediate_size);
         let mut layers = Vec::new();
         let mut layer_norms = Vec::new();
@@ -1002,6 +1383,7 @@ mod tests {
                 layers: lora_layers,
             },
             readout,
+            layout: DecideLayoutKind::SharedStateNoQuestions,
         };
         (model, sidecar)
     }
@@ -1129,6 +1511,271 @@ mod tests {
                 .spans
                 .iter()
                 .all(|&(s, e)| s < e && e < packed.token_ids.len())
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end 0-ULP non-interference proof across local/global layers, orderings, and solo runs"
+    )]
+    fn shared_state_layout_guarantees_zero_ulp_non_interference_local_and_global() {
+        let mut cfg = tiny_cfg();
+        cfg.num_layers = 4;
+        // Mix local sliding-window (`Some(4)`) and global (`None`) layers with distinct RoPE thetas,
+        // matching `Redeye-Base-150M` hybrid attention!
+        cfg.layer_window_radii = vec![Some(4), None, Some(4), None];
+        cfg.layer_rope_theta = vec![10_000.0, 160_000.0, 10_000.0, 160_000.0];
+        let (model, sidecar) = tiny_model_and_sidecar_with_cfg(cfg);
+
+        let state_prefix = [4_u32, 5];
+        let content = [10_u32, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];
+        let q_prefix = [6_u32];
+        let opt_prefix = [7_u32];
+
+        let q0_ids = [22_u32, 23];
+        let q0_o0 = [10_u32, 11];
+        let q0_o1 = [24_u32, 25];
+        let q0_opts: [&[u32]; 2] = [&q0_o0, &q0_o1];
+
+        let q1_ids = [26_u32, 27, 28];
+        let q1_o0 = [12_u32, 13, 14];
+        let q1_o1 = [29_u32, 30];
+        let q1_o2 = [18_u32, 19, 20];
+        let q1_opts: [&[u32]; 3] = [&q1_o0, &q1_o1, &q1_o2];
+
+        let q2_ids = [31_u32];
+        let q2_o0 = [15_u32, 16];
+        let q2_o1 = [21_u32];
+        let q2_o2 = [25_u32, 26];
+        let q2_o3 = [10_u32, 11, 12];
+        let q2_opts: [&[u32]; 4] = [&q2_o0, &q2_o1, &q2_o2, &q2_o3];
+
+        let all_qs: [(&[u32], &[&[u32]]); 3] = [
+            (&q0_ids, &q0_opts),
+            (&q1_ids, &q1_opts),
+            (&q2_ids, &q2_opts),
+        ];
+        let perm_qs: [(&[u32], &[&[u32]]); 3] = [
+            (&q2_ids, &q2_opts),
+            (&q0_ids, &q0_opts),
+            (&q1_ids, &q1_opts),
+        ];
+
+        let chunks_all = pack_shared_state_chunks(
+            1,
+            2,
+            &state_prefix,
+            &content,
+            &q_prefix,
+            &opt_prefix,
+            &all_qs,
+            64,
+            16,
+        )
+        .unwrap();
+        assert_eq!(chunks_all.len(), 1);
+        let c_all = &chunks_all[0];
+
+        let states_all = model
+            .forward_states_with_lora_layout_q8(
+                &c_all.token_ids,
+                &sidecar.lora,
+                &c_all.layout,
+                &ScalarQ8,
+            )
+            .unwrap();
+        let states_all_exec = model
+            .forward_states_with_lora_layout_exec(
+                &c_all.token_ids,
+                &sidecar.lora,
+                &c_all.layout,
+                &ScalarQ8,
+                &Serial,
+            )
+            .unwrap();
+        assert_eq!(
+            states_all.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            states_all_exec
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+
+        let chunks_perm = pack_shared_state_chunks(
+            1,
+            2,
+            &state_prefix,
+            &content,
+            &q_prefix,
+            &opt_prefix,
+            &perm_qs,
+            64,
+            16,
+        )
+        .unwrap();
+        let c_perm = &chunks_perm[0];
+        let states_perm = model
+            .forward_states_with_lora_layout_q8(
+                &c_perm.token_ids,
+                &sidecar.lora,
+                &c_perm.layout,
+                &ScalarQ8,
+            )
+            .unwrap();
+
+        let score_chunk = |c: &PackedSharedStateChunk, st: &[f32]| -> Vec<Vec<u32>> {
+            c.questions
+                .iter()
+                .map(|qm| {
+                    let sym =
+                        compute_symbolic_copy_vec_10(&c.doc_ids, &qm.opt_ids, &[0, 1, 2]).unwrap();
+                    sidecar
+                        .readout
+                        .score_spans(st, c.token_ids.len(), &qm.spans, &sym, &ScalarQ8)
+                        .unwrap()
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect()
+                })
+                .collect()
+        };
+
+        let logits_all = score_chunk(c_all, &states_all);
+        let logits_perm = score_chunk(c_perm, &states_perm);
+
+        // Permuted order `[Q2, Q0, Q1]` produces 0-ULP bit-identical logits for every question!
+        assert_eq!(logits_all[0], logits_perm[1]);
+        assert_eq!(logits_all[1], logits_perm[2]);
+        assert_eq!(logits_all[2], logits_perm[0]);
+
+        // Scoring each question ALONE `[S | Q_m]` produces 0-ULP bit-identical logits AND
+        // identical `S` hidden states!
+        let h = model.config().hidden_size;
+        let s_bits_all: Vec<u32> = states_all[..c_all.layout.state_len * h]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        for (m, &(q_ids, q_opts)) in all_qs.iter().enumerate() {
+            let solo_chunks = pack_shared_state_chunks(
+                1,
+                2,
+                &state_prefix,
+                &content,
+                &q_prefix,
+                &opt_prefix,
+                &[(q_ids, q_opts)],
+                64,
+                16,
+            )
+            .unwrap();
+            let c_solo = &solo_chunks[0];
+            assert_eq!(c_solo.layout.state_len, c_all.layout.state_len);
+            let st_solo = model
+                .forward_states_with_lora_layout_q8(
+                    &c_solo.token_ids,
+                    &sidecar.lora,
+                    &c_solo.layout,
+                    &ScalarQ8,
+                )
+                .unwrap();
+            let s_bits_solo: Vec<u32> = st_solo[..c_solo.layout.state_len * h]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(s_bits_all, s_bits_solo);
+            let solo_logits = score_chunk(c_solo, &st_solo);
+            assert_eq!(logits_all[m], solo_logits[0]);
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "small bounded test indices in 0..64"
+    )]
+    fn pack_shared_state_chunks_handles_k64_and_refuses_bad_layouts() {
+        let state_prefix = vec![4_u32; 20];
+        let content = vec![10_u32; 800];
+        let q_prefix = vec![6_u32, 7];
+        let opt_prefix = vec![8_u32, 9];
+        let q_ids = vec![15_u32; 40];
+        let opt_vecs: Vec<Vec<u32>> = (0_u32..64).map(|i| vec![20 + (i % 10); 24]).collect();
+        let opt_refs: Vec<&[u32]> = opt_vecs.iter().map(Vec::as_slice).collect();
+
+        for max_seq in [1024_usize, 2048] {
+            let chunks = pack_shared_state_chunks(
+                1,
+                2,
+                &state_prefix,
+                &content,
+                &q_prefix,
+                &opt_prefix,
+                &[(&q_ids, &opt_refs)],
+                max_seq,
+                64,
+            )
+            .unwrap();
+            assert_eq!(chunks.len(), 1);
+            let c = &chunks[0];
+            let max_pos = c.layout.validate(c.token_ids.len(), max_seq).unwrap();
+            assert!(max_pos <= max_seq);
+            assert_eq!(c.questions[0].spans.len(), 64);
+        }
+        // At `max_seq = 512`, `K = 32` fits cleanly while `K = 64` (256+ option tokens + header > 256) fails closed.
+        let k32 = pack_shared_state_chunks(
+            1,
+            2,
+            &state_prefix,
+            &content,
+            &q_prefix,
+            &opt_prefix,
+            &[(&q_ids, &opt_refs[..32])],
+            512,
+            64,
+        )
+        .unwrap();
+        assert_eq!(k32[0].questions[0].spans.len(), 32);
+        assert!(k32[0].layout.validate(k32[0].token_ids.len(), 512).unwrap() <= 512);
+        assert_eq!(
+            pack_shared_state_chunks(
+                1,
+                2,
+                &state_prefix,
+                &content,
+                &q_prefix,
+                &opt_prefix,
+                &[(&q_ids, &opt_refs)],
+                512,
+                64,
+            ),
+            Err(EncoderError::Bound)
+        );
+
+        // Reject bad layouts fail-closed.
+        assert_eq!(
+            SharedStateLayout {
+                state_len: 0,
+                marks: vec![10],
+            }
+            .validate(10, 64),
+            Err(EncoderError::Shape)
+        );
+        assert_eq!(
+            SharedStateLayout {
+                state_len: 10,
+                marks: vec![15, 15],
+            }
+            .validate(15, 64),
+            Err(EncoderError::Shape)
+        );
+        assert_eq!(
+            SharedStateLayout {
+                state_len: 40,
+                marks: vec![70],
+            }
+            .validate(70, 64),
+            Err(EncoderError::Bound)
         );
     }
 }

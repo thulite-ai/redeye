@@ -50,7 +50,10 @@ use redeye_core::wire::ModelIdentity;
 use crate::card::{
     CardError, EncoderPin, EncoderSets, MeasuredOn, ModelCard, QuestionPoint, XRAY_PROBE_QUESTIONS,
 };
-use crate::decide_lora::{DecideLoraSidecar, PackedDecisionSequence, compute_symbolic_copy_vec_10};
+use crate::decide_lora::{
+    DecideLayoutKind, DecideLoraSidecar, PackedDecisionSequence, PackedSharedStateChunk,
+    compute_symbolic_copy_vec_10,
+};
 use crate::encoder::{EncoderError, EncoderModel, WeightLoadMode};
 use crate::encoder_annotate::{BundleFiles, Trained};
 use crate::encoder_bundle::{BundleError, EncoderLayout, load_redeye_base, shard_digest};
@@ -299,6 +302,15 @@ impl<K: Q8Kernels> JointBoundEncoder<K> {
         self.decide_lora.as_ref()
     }
 
+    /// Framing and attention layout declared by the attached `decide_lora` sidecar.
+    #[must_use]
+    pub const fn decide_lora_layout(&self) -> Option<DecideLayoutKind> {
+        match &self.decide_lora {
+            Some(s) => Some(s.layout),
+            None => None,
+        }
+    }
+
     /// Attach a validated `decide_lora.safetensors` sidecar used strictly by
     /// `redeye decide` (never touched by `score_window` / `scan` / `xray`).
     ///
@@ -510,6 +522,56 @@ impl<K: Q8Kernels> JointBoundEncoder<K> {
             &self.k,
             &meter,
         )
+    }
+
+    /// Score a packed `state_sees_no_questions` multi-question chunk `[S | Q_a | ... | Q_b]`
+    /// in ONE single shared-state forward pass through the isolated
+    /// `decide_lora.safetensors` sidecar (never touches `V1`/`A2`/`X-Ray`).
+    ///
+    /// Returns `(question_index, raw_logits)` in chunk order; every question's
+    /// logits are 0-ULP bit-identical to scoring `[S | Q_m]` alone.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` when no `decide_lora` sidecar is attached or chunk metadata is
+    /// mismatched; then any encoder or readout refusal.
+    pub fn score_packed_lora_shared_state_chunk<E: Executor + ?Sized>(
+        &self,
+        chunk: &PackedSharedStateChunk,
+        special_ids: &[u32],
+        exec: &E,
+    ) -> Result<Vec<(usize, Vec<f32>)>, EncoderError>
+    where
+        K: Sync,
+    {
+        let sidecar = self.decide_lora.as_ref().ok_or(EncoderError::Shape)?;
+        if chunk.questions.len() != chunk.layout.marks.len() {
+            return Err(EncoderError::Shape);
+        }
+        let states = self.encoder.forward_states_with_lora_layout_exec(
+            &chunk.token_ids,
+            &sidecar.lora,
+            &chunk.layout,
+            &self.k,
+            exec,
+        )?;
+        let meter = ScratchMeter::with_budget(DecideLoraSidecar::scratch_budget());
+        let mut out = Vec::new();
+        out.try_reserve_exact(chunk.questions.len())
+            .map_err(|_| EncoderError::Resource)?;
+        for qm in &chunk.questions {
+            let sym_vecs = compute_symbolic_copy_vec_10(&chunk.doc_ids, &qm.opt_ids, special_ids)?;
+            let logits = sidecar.readout.score_spans_metered(
+                &states,
+                chunk.token_ids.len(),
+                &qm.spans,
+                &sym_vecs,
+                &self.k,
+                &meter,
+            )?;
+            out.push((qm.question_index, logits));
+        }
+        Ok(out)
     }
 
     /// Mean-pooled backbone representation (`hidden` floats) of one token
