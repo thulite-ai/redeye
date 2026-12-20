@@ -807,11 +807,11 @@ fn part(parts: &mut impl Iterator<Item = LinearLayer>) -> Result<LinearLayer, En
     reason = "exact small non-negative integer metadata verified via round-trip cast <= upper"
 )]
 fn parse_exact_small_usize(val: f32, upper: usize) -> Result<usize, EncoderError> {
-    if !val.is_finite() || val < 0.0 || val > (upper as f32) {
+    if !val.is_finite() || val.is_sign_negative() || val > (upper as f32) {
         return Err(EncoderError::Shape);
     }
     let idx = val as usize;
-    if (idx as f32).to_bits() != val.to_bits() && !(idx == 0 && val == 0.0) {
+    if (idx as f32).to_bits() != val.to_bits() {
         return Err(EncoderError::Shape);
     }
     if idx > upper {
@@ -1627,6 +1627,10 @@ mod v040_bundle_tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "covers baseline, valid v0.4.0 tap+loop bundle, partial trio, and all malformed spec rejections"
+    )]
     fn load_redeye_base_reads_optional_tap_and_loop_tensors_and_refuses_malformed() {
         let (cfg, base_items) = base_redeye_tensors();
         let layout = EncoderLayout::redeye_base(cfg, WeightLoadMode::Q8Only);
@@ -1700,31 +1704,57 @@ mod v040_bundle_tests {
             Err(BundleError::Encoder(EncoderError::Shape))
         );
 
-        // 4. Fractional loop_spec fails closed as Shape.
-        let mut bad_spec = base_items;
-        bad_spec.push((
-            String::from(LOOP_SPEC_TENSOR),
-            Dtype::F32,
-            vec![4],
-            f32_bytes(&[0.5, 2.0, 1.0, 2.0]),
-        ));
-        bad_spec.push((
-            String::from(LOOP_STEP_EMB_TENSOR),
-            Dtype::F32,
-            vec![2, 8],
-            f32_bytes(&[0.0; 16]),
-        ));
-        bad_spec.push((
-            String::from(LOOP_ANCHOR_GATE_TENSOR),
-            Dtype::F32,
-            vec![8],
-            f32_bytes(&[0.0; 8]),
-        ));
-        let bytes_bad = encode(&bad_spec);
-        let set_bad = ShardSet::single(&bytes_bad).unwrap();
-        assert_eq!(
-            load_redeye_base(&set_bad, &layout),
-            Err(BundleError::Encoder(EncoderError::Shape))
-        );
+        // 4. Fractional, signed-zero (-0.0), NaN, and max_loops > 4 specs all fail closed.
+        for (bad_loop_spec, max_l_rows, expected_err) in [
+            (
+                [0.5_f32, 2.0, 1.0, 2.0],
+                2_usize,
+                BundleError::Encoder(EncoderError::Shape),
+            ),
+            (
+                [-0.0_f32, 2.0, 1.0, 2.0],
+                2_usize,
+                BundleError::Encoder(EncoderError::Shape),
+            ),
+            (
+                [f32::NAN, 2.0, 1.0, 2.0],
+                2_usize,
+                BundleError::Encoder(EncoderError::Safetensors(
+                    crate::safetensors::SafetensorsError::Nonfinite { index: 0 },
+                )),
+            ),
+            (
+                [0.0_f32, 2.0, 1.0, 5.0],
+                5_usize,
+                BundleError::Encoder(EncoderError::Shape),
+            ),
+        ] {
+            let mut bad_spec = base_items.clone();
+            bad_spec.push((
+                String::from(LOOP_SPEC_TENSOR),
+                Dtype::F32,
+                vec![4],
+                f32_bytes(&bad_loop_spec),
+            ));
+            bad_spec.push((
+                String::from(LOOP_STEP_EMB_TENSOR),
+                Dtype::F32,
+                vec![max_l_rows, 8],
+                f32_bytes(&vec![0.0; max_l_rows * 8]),
+            ));
+            bad_spec.push((
+                String::from(LOOP_ANCHOR_GATE_TENSOR),
+                Dtype::F32,
+                vec![8],
+                f32_bytes(&[0.0; 8]),
+            ));
+            let bytes_bad = encode(&bad_spec);
+            let set_bad = ShardSet::single(&bytes_bad).unwrap();
+            assert_eq!(
+                load_redeye_base(&set_bad, &layout),
+                Err(expected_err),
+                "spec {bad_loop_spec:?} must fail closed"
+            );
+        }
     }
 }

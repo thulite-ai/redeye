@@ -555,6 +555,11 @@ fn cmd_scan(args: &[String]) -> Exit {
             "--quarantine-policy-epoch requires a verified model kit (cannot combine with --no-model)",
         );
     }
+    if receipt_arg.is_some() && (think_loops_arg.is_some() || auto_think) {
+        return usage_err(
+            "--receipt pins the kit's default loop depth; cannot combine with --think-loops or --auto-think",
+        );
+    }
 
     let (label, content) = match read_bounded_utf8_interactive(file, INPUT_BYTES) {
         Ok(v) => v,
@@ -849,16 +854,31 @@ fn cmd_scan(args: &[String]) -> Exit {
         }
     }
 
+    let supp_loops_override = if auto_think || think_loops_arg.is_some() {
+        Some(active_loops)
+    } else {
+        None
+    };
     let supplemental = match supplemental_prepass(prepass_arg, &mut scored, &content, |views| {
-        loaded.score(task, views, profile)
+        let mut extra = loaded.score_with_loops(task, views, profile, supp_loops_override)?;
+        if auto_think && active_loops == 1 && loaded.max_loops() > 1 && extra.settled {
+            let cut_ppm = extra.questions.first().map_or(500_000, |q| q.cut_ppm);
+            if auto_think_is_borderline(loaded.near_cut_ppm(), cut_ppm, extra.v1_ppms[0]) {
+                let max_l = loaded.max_loops();
+                extra = loaded.score_with_loops(task, views, profile, Some(max_l))?;
+                active_loops = max_l;
+                auto_think_escalated = true;
+            }
+        }
+        Ok(extra)
     }) {
         Ok(s) => s,
         Err(e) => return refuse_err(&e),
     };
     if let Some(rcpt_path) = receipt_arg {
-        if active_loops != loaded.default_loops() {
+        if think_loops_arg.is_some() || auto_think {
             return refuse_err(
-                "--receipt pins the kit's default loop depth; omit --think-loops/--auto-think override when emitting a receipt",
+                "--receipt pins the kit's default loop depth; omit --think-loops and --auto-think when emitting a receipt",
             );
         }
         if supplemental.is_some() {
@@ -6903,6 +6923,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "covers scan think-loops, auto-think, receipt guards, borderline heuristic, and quarantine fail-closed invariants"
+    )]
     fn v040_scan_think_and_quarantine_flags_and_digest_fail_closed() {
         assert_eq!(run(&args(&["scan", "--think-loops", "0"])), Exit::Usage);
         assert_eq!(run(&args(&["scan", "--think-loops", "5"])), Exit::Usage);
@@ -6924,6 +6948,20 @@ mod tests {
                 "--no-model",
                 "--quarantine-policy-epoch",
                 "7"
+            ])),
+            Exit::Usage
+        );
+        assert_eq!(
+            run(&args(&["scan", "--auto-think", "--receipt", "/tmp/r.json"])),
+            Exit::Usage
+        );
+        assert_eq!(
+            run(&args(&[
+                "scan",
+                "--think-loops",
+                "1",
+                "--receipt",
+                "/tmp/r.json"
             ])),
             Exit::Usage
         );

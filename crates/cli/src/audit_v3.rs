@@ -547,27 +547,63 @@ pub(crate) fn append_v3_record(
 /// fails closed at the exact 1-based line number.
 ///
 /// # Errors
+/// Read and parse an optional sibling `.chain.tip` cache safely (refusing
+/// symlinks, hardlinks, FIFOs, devices, or malformed lengths). Returns
+/// `Ok(None)` when `.chain.tip` does not exist or is empty.
 ///
-/// Returns an error naming the first failing line or I/O defect.
+/// # Errors
+///
+/// Refuses symlinked/hardlinked/non-regular `.chain.tip` or corrupt tip bytes.
+pub(crate) fn read_sibling_tip_snapshot(log_path: &Path) -> Result<Option<(u64, String)>, String> {
+    let tip_path = sibling_path(log_path, ".chain.tip");
+    match fs::symlink_metadata(&tip_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect chain tip `{}`: {e}",
+                tip_path.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let buf = crate::kit::read_single_link_regular_bounded(&tip_path, "audit chain tip", TIP_LEN)?;
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    if buf.len() != TIP_LEN {
+        return Err(format!(
+            "corrupt chain tip `{}`: expected {TIP_LEN} bytes, found {}",
+            tip_path.display(),
+            buf.len()
+        ));
+    }
+    let mut seq_bytes = [0_u8; 8];
+    let mut hash_bytes = [0_u8; 32];
+    seq_bytes.copy_from_slice(buf.get(..8).ok_or_else(|| "corrupt chain tip".to_owned())?);
+    hash_bytes.copy_from_slice(
+        buf.get(8..40)
+            .ok_or_else(|| "corrupt chain tip".to_owned())?,
+    );
+    Ok(Some((
+        u64::from_le_bytes(seq_bytes),
+        hex_encode(&hash_bytes),
+    )))
+}
+
+/// Verify an already-read raw `redeye-audit-v3` log buffer from genesis to tip
+/// without reopening the filesystem (eliminating split-read TOCTOU races).
+///
+/// # Errors
+///
+/// Returns an error naming the first failing line, truncation, or chain mismatch.
 #[allow(
     clippy::too_many_lines,
     reason = "strict sequential genesis-to-tip verification of every v3 audit record"
 )]
-pub(crate) fn verify_v3_log(log_path: &Path) -> Result<AuditVerifyReport, String> {
-    let mut file = open_regular_0600_readonly(log_path)?;
-    let len = file
-        .metadata()
-        .map_err(|e| format!("cannot stat `{}`: {e}", log_path.display()))?
-        .len();
-    if len > MAX_VERIFY_BYTES {
-        return Err(format!(
-            "audit log `{}` ({len} B) exceeds verify ceiling ({MAX_VERIFY_BYTES} B)",
-            log_path.display()
-        ));
-    }
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)
-        .map_err(|e| format!("cannot read `{}`: {e}", log_path.display()))?;
+pub(crate) fn verify_v3_bytes(
+    raw: &[u8],
+    display_label: &str,
+) -> Result<AuditVerifyReport, String> {
     if raw.is_empty() {
         return Ok(AuditVerifyReport {
             records: 0,
@@ -579,7 +615,7 @@ pub(crate) fn verify_v3_log(log_path: &Path) -> Result<AuditVerifyReport, String
 
     let mut incomplete_tail_ignored = false;
     let complete_bytes = if raw.ends_with(b"\n") {
-        &raw[..]
+        raw
     } else {
         match raw.iter().rposition(|&b| b == b'\n') {
             Some(pos) => {
@@ -588,19 +624,14 @@ pub(crate) fn verify_v3_log(log_path: &Path) -> Result<AuditVerifyReport, String
             }
             None => {
                 return Err(format!(
-                    "audit log `{}` is non-empty with no complete newline-terminated v3 record",
-                    log_path.display()
+                    "audit log `{display_label}` is non-empty with no complete newline-terminated v3 record"
                 ));
             }
         }
     };
 
-    let text = std::str::from_utf8(complete_bytes).map_err(|_| {
-        format!(
-            "audit log `{}` contains non-UTF-8 bytes",
-            log_path.display()
-        )
-    })?;
+    let text = std::str::from_utf8(complete_bytes)
+        .map_err(|_| format!("audit log `{display_label}` contains non-UTF-8 bytes"))?;
 
     let mut expected_seq = 1_u64;
     let mut expected_prev = GENESIS_PREV_HASH;
@@ -710,6 +741,29 @@ pub(crate) fn verify_v3_log(log_path: &Path) -> Result<AuditVerifyReport, String
         final_entry_hash: hex_encode(&expected_prev),
         incomplete_tail_ignored,
     })
+}
+
+/// Verify a `redeye-audit-v3` log file on disk from genesis to tip.
+///
+/// # Errors
+///
+/// Returns an error naming the first failing line or I/O defect.
+pub(crate) fn verify_v3_log(log_path: &Path) -> Result<AuditVerifyReport, String> {
+    let mut file = open_regular_0600_readonly(log_path)?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("cannot stat `{}`: {e}", log_path.display()))?
+        .len();
+    if len > MAX_VERIFY_BYTES {
+        return Err(format!(
+            "audit log `{}` ({len} B) exceeds verify ceiling ({MAX_VERIFY_BYTES} B)",
+            log_path.display()
+        ));
+    }
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)
+        .map_err(|e| format!("cannot read `{}`: {e}", log_path.display()))?;
+    verify_v3_bytes(&raw, &log_path.display().to_string())
 }
 
 fn open_regular_0600_readonly(path: &Path) -> Result<File, String> {

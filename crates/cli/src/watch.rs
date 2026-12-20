@@ -265,14 +265,44 @@ pub(crate) fn load_snapshot(path: &Path, tail: usize) -> Result<WatchSnapshot, S
         }
     }
 
+    let label = path.display().to_string();
     let chain = if saw_v3 || (!saw_v2 && !saw_other) {
-        match audit_v3::verify_v3_log(path) {
-            Ok(rep) => ChainStatus::VerifiedV3 {
-                records: rep.records,
-                final_seq: rep.final_chain_seq,
-                final_hash: rep.final_entry_hash,
-                incomplete_tail_ignored: rep.incomplete_tail_ignored,
-            },
+        // Verify the EXACT in-memory byte snapshot we just parsed (zero TOCTOU split-read).
+        match audit_v3::verify_v3_bytes(&raw, &label) {
+            Ok(rep) => {
+                let displayed_count = u64::try_from(all_events.len()).unwrap_or(u64::MAX);
+                if displayed_count == rep.records {
+                    match audit_v3::read_sibling_tip_snapshot(path) {
+                        Ok(Some((tip_seq, tip_hash)))
+                            if tip_seq != rep.final_chain_seq
+                                || tip_hash != rep.final_entry_hash =>
+                        {
+                            ChainStatus::Tampered {
+                                reason: sanitize_terminal_text(&format!(
+                                    "sibling .chain.tip (seq #{tip_seq}, {tip_hash}) disagrees with verified v3 log tip (seq #{}, {})",
+                                    rep.final_chain_seq, rep.final_entry_hash
+                                )),
+                            }
+                        }
+                        Err(tip_err) => ChainStatus::Tampered {
+                            reason: sanitize_terminal_text(&tip_err),
+                        },
+                        Ok(_) => ChainStatus::VerifiedV3 {
+                            records: rep.records,
+                            final_seq: rep.final_chain_seq,
+                            final_hash: rep.final_entry_hash,
+                            incomplete_tail_ignored: rep.incomplete_tail_ignored,
+                        },
+                    }
+                } else {
+                    ChainStatus::Tampered {
+                        reason: format!(
+                            "parsed event count ({displayed_count}) disagrees with verified v3 chain ({})",
+                            rep.records
+                        ),
+                    }
+                }
+            }
             Err(reason) => ChainStatus::Tampered {
                 reason: sanitize_terminal_text(&reason),
             },
@@ -683,6 +713,19 @@ mod tests {
         assert!(rendered.contains("VERIFIED BLAKE3 v3"));
         assert!(rendered.contains("allow 1"));
         assert!(rendered.contains("deny 1"));
+
+        // Divergent sibling `.chain.tip` must surface as a tamper alert even on an intact log.
+        let tip_path = dir.join("audit.jsonl.chain.tip");
+        let saved_tip = std::fs::read(&tip_path)?;
+        let mut stale_tip = saved_tip.clone();
+        if let Some(b0) = stale_tip.first_mut() {
+            *b0 = b0.wrapping_add(1);
+        }
+        std::fs::write(&tip_path, &stale_tip)?;
+        let tip_bad = load_snapshot(&log_path, 10)?;
+        assert!(matches!(tip_bad.chain, ChainStatus::Tampered { .. }));
+        assert!(render_frame(&log_path, &tip_bad, false).contains("CHAIN TAMPER ALERT"));
+        std::fs::write(&tip_path, &saved_tip)?;
 
         // Tamper one character in the verified log and ensure immediate alert.
         let mut raw = std::fs::read_to_string(&log_path)?;

@@ -1398,14 +1398,29 @@ impl EncoderModel {
 
     /// Accumulate layer `l`'s hidden state into `fused` when `layer_tap_weights[l]`
     /// is non-zero (strict binary32 multiply-then-add, `0-ULP` deterministic).
+    ///
+    /// Seeds `fused` lazily from the first non-zero tap (`w * v`) rather than
+    /// adding onto `+0.0`, preserving IEEE-754 signed zeros (`-0.0`) bit-for-bit
+    /// for one-hot final-layer tap weights (`[0, ..., 0, 1.0]`).
     fn accumulate_tap(&self, l: usize, x: &[f32], fused: &mut Option<Vec<f32>>) -> Result<()> {
-        let (Some(weights), Some(dst)) = (&self.layer_tap_weights, fused.as_mut()) else {
+        let Some(weights) = &self.layer_tap_weights else {
             return Ok(());
         };
         let w = *weights.get(l).ok_or(EncoderError::Shape)?;
         if w != 0.0 {
-            for (acc, &v) in dst.iter_mut().zip(x) {
-                *acc += w * v;
+            if let Some(dst) = fused.as_mut() {
+                for (acc, &v) in dst.iter_mut().zip(x) {
+                    *acc += w * v;
+                }
+            } else {
+                let mut seeded = Vec::new();
+                seeded
+                    .try_reserve_exact(x.len())
+                    .map_err(|_| EncoderError::Resource)?;
+                for &v in x {
+                    seeded.push(w * v);
+                }
+                *fused = Some(seeded);
             }
         }
         Ok(())
@@ -1491,11 +1506,7 @@ impl EncoderModel {
             self.norm_rows(&mut x, n, bias, k, lanes)?;
         }
         let rotary = self.rotary_tables(rotary_len, k, lanes)?;
-        let mut fused = if self.layer_tap_weights.is_some() {
-            Some(zeros(x.len())?)
-        } else {
-            None
-        };
+        let mut fused: Option<Vec<f32>> = None;
         if let Some(lc) = &self.loop_config {
             for l in 0..lc.loop_start {
                 self.run_layer(
@@ -3882,7 +3893,8 @@ mod v040_arch_tests {
             bits(&base_out)
         );
 
-        // One-hot final-layer tap weight matches baseline bit-for-bit.
+        // One-hot final-layer tap weight matches baseline bit-for-bit,
+        // including exact IEEE-754 `-0.0` sign-bit preservation.
         let one_hot = base
             .clone()
             .with_layer_tap_weights(vec![0.0, 0.0, 0.0, 1.0])
@@ -3890,6 +3902,16 @@ mod v040_arch_tests {
         assert_eq!(
             bits(&one_hot.forward_states(&toks).unwrap()),
             bits(&base_out)
+        );
+        let mut neg_zero_fused: Option<Vec<f32>> = None;
+        let neg_zero_in = [-0.0_f32, 0.0_f32, -1.5_f32, 2.25_f32];
+        one_hot
+            .accumulate_tap(3, &neg_zero_in, &mut neg_zero_fused)
+            .unwrap();
+        assert_eq!(
+            bits(neg_zero_fused.as_deref().unwrap()),
+            bits(&neg_zero_in),
+            "one-hot tap must preserve IEEE-754 -0.0 sign bit"
         );
 
         // All-zero or wrong-length tap weights are refused fail-closed.
