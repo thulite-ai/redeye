@@ -321,8 +321,8 @@ fn avx512vnni_matmat_reads_no_byte_past_operands() {
     }
     let k = Avx512VnniQ8::new().expect("AVX-512 VNNI admitted on VNNI-capable host");
     let mut d = Draw::new(0x0951_0507);
-    for seq in [1_usize, 3, 4, 5, 8] {
-        for rows in [1_usize, 3, 4, 5, 7] {
+    for seq in [1_usize, 3, 4, 5, 6, 7, 12, 13] {
+        for rows in [1_usize, 3, 4, 5, 7, 8, 9] {
             for cols in [1_usize, 63, 64, 65] {
                 let w = q8_bytes(&mut d, rows * cols);
                 let x = q8_bytes(&mut d, seq * cols);
@@ -330,13 +330,15 @@ fn avx512vnni_matmat_reads_no_byte_past_operands() {
                 let xq = Guarded::of(&x);
                 let mut acc = Guarded::of(&vec![i32::MIN; seq * rows]);
                 let m = Q8Matrix::from_parts(w.clone(), vec![1.0; rows], rows, cols).unwrap();
+                let sums = Guarded::of(m.row_sums_128());
                 let mut want = vec![0_i32; seq * rows];
                 ScalarQ8.q8_matmat_i32(&m, &x, seq, &mut want).unwrap();
                 // SAFETY: `k` was admitted via `Avx512VnniQ8::new()` above;
-                // `weights`, `xq`, and `acc` match `rows * cols`, `seq * cols`, `seq * rows`.
+                // `weights`, `sums`, `xq`, and `acc` match `rows * cols`, `rows`, `seq * cols`, `seq * rows`.
                 unsafe {
-                    q8_avx512_vnni::matmat_vnni(
+                    q8_avx512_vnni::matmat_vnni_with_sums(
                         weights.slice(),
+                        sums.slice(),
                         rows,
                         cols,
                         xq.slice(),

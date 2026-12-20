@@ -176,7 +176,22 @@ fn the_choice_never_fails_and_is_the_pure_decisions_on_this_host() {
             crate::dispatch::admit_vnni().is_ok()
         );
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_feature = "dotprod"
+    ))]
+    {
+        assert_eq!(crate::backends(), &["scalar", "neon", "neon-dotprod"]);
+        assert_eq!(best.name(), "neondot-q8");
+        assert_eq!(best.backend_name(), "neon-dotprod");
+        assert_eq!(BestQ8::neon_dotprod(), best);
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(target_feature = "dotprod")
+    ))]
     {
         assert_eq!(crate::backends(), &["scalar", "neon"]);
         assert_eq!(best.name(), "neon-q8");

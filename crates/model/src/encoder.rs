@@ -197,7 +197,9 @@ use crate::exec::{Executor, Inline, Lanes, Spread};
 use crate::head_primitives::{self, Fault};
 use crate::ops;
 use crate::prim;
-use crate::quant_i8::{LinearLayer, Q8Kernels, Q8Matrix, ScalarQ8};
+use crate::quant_i8::{
+    LinearLayer, PrequantBatch, Q8Kernels, Q8Matrix, ScalarQ8, quantize_batch_rows,
+};
 use crate::refusal::Refusal;
 use crate::safetensors::{Dtype, SafetensorsError, ShardSet};
 
@@ -471,18 +473,40 @@ impl Rotary {
 /// `src`, `rows` rows of `cols`, transposed: element `(r, c)` at
 /// `c * rows + r`, so that row `c` of the result is column `c` of `src`.
 fn transpose(src: &[f32], rows: usize, cols: usize) -> Result<Vec<f32>> {
-    let cells = mul(rows, cols)?;
-    if src.len() != cells || cols == 0 {
+    transpose_strided(src, rows, cols, cols, 0)
+}
+
+/// Transpose a `cols`-wide sub-block at `col_offset..col_offset + cols` from
+/// each `stride`-wide row of `src` into `[cols, rows]`.
+fn transpose_strided(
+    src: &[f32],
+    rows: usize,
+    cols: usize,
+    stride: usize,
+    col_offset: usize,
+) -> Result<Vec<f32>> {
+    let end = col_offset.checked_add(cols).ok_or(EncoderError::Bound)?;
+    if cols == 0 || end > stride || src.len() != mul(rows, stride)? {
         return Err(EncoderError::Shape);
     }
+    let cells = mul(rows, cols)?;
     let mut out = zeros(cells)?;
     for (c, column) in out.chunks_exact_mut(rows.max(1)).enumerate() {
-        for (dst, line) in column.iter_mut().zip(src.chunks_exact(cols)) {
-            *dst = *line.get(c).ok_or(EncoderError::Shape)?;
+        let idx = col_offset.checked_add(c).ok_or(EncoderError::Bound)?;
+        for (dst, line) in column.iter_mut().zip(src.chunks_exact(stride)) {
+            *dst = *line.get(idx).ok_or(EncoderError::Shape)?;
         }
     }
     Ok(out)
 }
+
+/// Elementwise micro-op threshold below which inline execution beats OS
+/// scoped-thread spawning while remaining 0-ULP bit-identical.
+const MICRO_OP_INLINE_FLOATS: usize = 131_072;
+
+/// Small-matrix weight byte ceiling below which token-fused layers stay L2-resident
+/// without needing weight-row partitioning.
+const FUSED_WEIGHT_BYTES_SMALL: usize = 524_288;
 
 /// The keys query `i` attends, as `first..past`: all of them (`None`), or
 /// every `j` with `|i - j| <= r` (`Some(r)`).
@@ -953,6 +977,14 @@ impl EncoderModel {
         lanes: &L,
     ) -> Result<()> {
         let h = self.config.hidden_size;
+        if lanes.width() == 1 || x.len() < MICRO_OP_INLINE_FLOATS {
+            let mut out = zeros(h)?;
+            for r in x.chunks_exact_mut(h) {
+                self.norm(r, weight, bias, &mut out)?;
+                r.copy_from_slice(&out);
+            }
+            return Ok(());
+        }
         lanes.run(k, x, h, |_, _, run| {
             let mut out = zeros(h)?;
             for r in run.chunks_exact_mut(h) {
@@ -997,11 +1029,11 @@ impl EncoderModel {
                 let half = inverse.len();
                 let mut cos = zeros(mul(seq, half)?)?;
                 let mut sin = zeros(mul(seq, half)?)?;
+                let inline_rotary = lanes.width() == 1 || mul(seq, half)? < 65_536;
                 for (table, use_cos) in [(&mut cos, true), (&mut sin, false)] {
-                    lanes.run(k, table, half.max(1), |_, first, run| {
-                        for (offset, out) in run.chunks_exact_mut(half.max(1)).enumerate() {
-                            let p =
-                                ops::count(first.checked_add(offset).ok_or(EncoderError::Bound)?);
+                    if inline_rotary {
+                        for (pos, out) in table.chunks_exact_mut(half.max(1)).enumerate() {
+                            let p = ops::count(pos);
                             for (slot, f) in out.iter_mut().zip(inverse) {
                                 let angle = p * f;
                                 *slot = if use_cos {
@@ -1012,8 +1044,25 @@ impl EncoderModel {
                                 .map_err(EncoderError::Primitive)?;
                             }
                         }
-                        Ok(())
-                    })?;
+                    } else {
+                        lanes.run(k, table, half.max(1), |_, first, run| {
+                            for (offset, out) in run.chunks_exact_mut(half.max(1)).enumerate() {
+                                let p = ops::count(
+                                    first.checked_add(offset).ok_or(EncoderError::Bound)?,
+                                );
+                                for (slot, f) in out.iter_mut().zip(inverse) {
+                                    let angle = p * f;
+                                    *slot = if use_cos {
+                                        prim::cos(angle)
+                                    } else {
+                                        prim::sin(angle)
+                                    }
+                                    .map_err(EncoderError::Primitive)?;
+                                }
+                            }
+                            Ok(())
+                        })?;
+                    }
                 }
                 tables.try_reserve(1).map_err(|_| EncoderError::Resource)?;
                 let source = of_layer.len();
@@ -1023,13 +1072,6 @@ impl EncoderModel {
             of_layer.push(at);
         }
         Ok(Rotary { tables, of_layer })
-    }
-
-    fn activation(&self, v: f32) -> Result<f32> {
-        match self.config.arch {
-            EncoderArch::UltraBert => prim::silu(v).map_err(EncoderError::Primitive),
-            EncoderArch::ModernBert | EncoderArch::RedeyeBaseV1 => gelu(v),
-        }
     }
 
     /// Every position's final states, `n` rows of `hidden_size`, after the
@@ -1340,22 +1382,49 @@ impl EncoderModel {
         let mut queries = zeros(cells)?;
         let mut keys = zeros(cells)?;
         let mut values = zeros(cells)?;
-        layer
-            .query
-            .forward_batch_lanes(k, normed, seq, &mut queries, lanes)?;
-        layer
-            .key
-            .forward_batch_lanes(k, normed, seq, &mut keys, lanes)?;
-        layer
-            .value
-            .forward_batch_lanes(k, normed, seq, &mut values, lanes)?;
-        if let Some((ll, scale)) = layer_lora {
-            let mut mid = zeros(mul(seq, ll.qkv_a.rows())?)?;
-            ll.qkv_a
-                .forward_batch_lanes(k, normed, seq, &mut mid, lanes)?;
-            Self::add_lora_from_mid(&mid, seq, &ll.query_b, scale, &mut queries, k, lanes)?;
-            Self::add_lora_from_mid(&mid, seq, &ll.key_b, scale, &mut keys, k, lanes)?;
-            Self::add_lora_from_mid(&mid, seq, &ll.value_b, scale, &mut values, k, lanes)?;
+        if layer.query.is_q8() && layer.key.is_q8() && layer.value.is_q8() {
+            k.enter()?;
+            let (xq, scales) = quantize_batch_rows(normed, seq, width)?;
+            let batch = PrequantBatch {
+                xq: &xq,
+                scales: &scales,
+                seq,
+            };
+            layer
+                .query
+                .forward_batch_prequant_lanes(k, &batch, normed, &mut queries, lanes)?;
+            layer
+                .key
+                .forward_batch_prequant_lanes(k, &batch, normed, &mut keys, lanes)?;
+            layer
+                .value
+                .forward_batch_prequant_lanes(k, &batch, normed, &mut values, lanes)?;
+            if let Some((ll, scale)) = layer_lora {
+                let mut mid = zeros(mul(seq, ll.qkv_a.rows())?)?;
+                ll.qkv_a
+                    .forward_batch_prequant_lanes(k, &batch, normed, &mut mid, lanes)?;
+                Self::add_lora_from_mid(&mid, seq, &ll.query_b, scale, &mut queries, k, lanes)?;
+                Self::add_lora_from_mid(&mid, seq, &ll.key_b, scale, &mut keys, k, lanes)?;
+                Self::add_lora_from_mid(&mid, seq, &ll.value_b, scale, &mut values, k, lanes)?;
+            }
+        } else {
+            layer
+                .query
+                .forward_batch_lanes(k, normed, seq, &mut queries, lanes)?;
+            layer
+                .key
+                .forward_batch_lanes(k, normed, seq, &mut keys, lanes)?;
+            layer
+                .value
+                .forward_batch_lanes(k, normed, seq, &mut values, lanes)?;
+            if let Some((ll, scale)) = layer_lora {
+                let mut mid = zeros(mul(seq, ll.qkv_a.rows())?)?;
+                ll.qkv_a
+                    .forward_batch_lanes(k, normed, seq, &mut mid, lanes)?;
+                Self::add_lora_from_mid(&mid, seq, &ll.query_b, scale, &mut queries, k, lanes)?;
+                Self::add_lora_from_mid(&mid, seq, &ll.key_b, scale, &mut keys, k, lanes)?;
+                Self::add_lora_from_mid(&mid, seq, &ll.value_b, scale, &mut values, k, lanes)?;
+            }
         }
         let (cos, sin) = rotary.of(index)?;
         let half = self.inverse.get(index).ok_or(EncoderError::Shape)?.len();
@@ -1364,6 +1433,7 @@ impl EncoderModel {
         // rotated; the other architectures rotate the projection as it is.
         let qk = self.layer_norms(index)?;
         let eps = self.config.norm_eps;
+        let inline_qk = lanes.width() == 1 || cells < MICRO_OP_INLINE_FLOATS;
         for (rotated, is_query) in [(&mut queries, true), (&mut keys, false)] {
             let affine = qk.map(|n| {
                 if is_query {
@@ -1372,31 +1442,318 @@ impl EncoderModel {
                     (n.k_norm_weight.as_slice(), n.k_norm_bias.as_slice())
                 }
             });
-            lanes.run(k, rotated, width, |_, first, run| {
-                let mut normed = match affine {
-                    Some(_) => zeros(head_dim)?,
-                    None => Vec::new(),
-                };
-                for (offset, position) in run.chunks_exact_mut(width).enumerate() {
-                    let i = first.checked_add(offset).ok_or(EncoderError::Bound)?;
-                    let rope_pos = match pos_ids {
-                        Some(pids) => *pids.get(i).ok_or(EncoderError::Shape)?,
-                        None => i,
-                    };
-                    let c = row(cos, rope_pos, half)?;
-                    let s = row(sin, rope_pos, half)?;
-                    for head in position.chunks_exact_mut(head_dim) {
-                        if let Some((w, b)) = affine {
-                            layer_norm(head, Some(w), Some(b), eps, &mut normed)?;
-                            head.copy_from_slice(&normed);
-                        }
-                        ops::rope(head, c, s);
-                    }
-                }
-                Ok(())
-            })?;
+            if inline_qk {
+                Self::apply_qk_norm_rope(
+                    rotated, 0, width, head_dim, affine, eps, pos_ids, cos, sin, half,
+                )?;
+            } else {
+                lanes.run(k, rotated, width, |_, first, run| {
+                    Self::apply_qk_norm_rope(
+                        run, first, width, head_dim, affine, eps, pos_ids, cos, sin, half,
+                    )
+                })?;
+            }
         }
         Ok([queries, keys, values])
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "per-head QK-Norm and RoPE over a contiguous token run"
+    )]
+    fn apply_qk_norm_rope(
+        run: &mut [f32],
+        first_tok: usize,
+        width: usize,
+        head_dim: usize,
+        affine: Option<(&[f32], &[f32])>,
+        eps: f32,
+        pos_ids: Option<&[usize]>,
+        cos: &[f32],
+        sin: &[f32],
+        half: usize,
+    ) -> Result<()> {
+        let mut normed = match affine {
+            Some(_) => zeros(head_dim)?,
+            None => Vec::new(),
+        };
+        for (offset, position) in run.chunks_exact_mut(width).enumerate() {
+            let i = first_tok.checked_add(offset).ok_or(EncoderError::Bound)?;
+            let rope_pos = match pos_ids {
+                Some(pids) => *pids.get(i).ok_or(EncoderError::Shape)?,
+                None => i,
+            };
+            let c = row(cos, rope_pos, half)?;
+            let s = row(sin, rope_pos, half)?;
+            for head in position.chunks_exact_mut(head_dim) {
+                if let Some((w, b)) = affine {
+                    layer_norm(head, Some(w), Some(b), eps, &mut normed)?;
+                    head.copy_from_slice(&normed);
+                }
+                ops::rope(head, c, s);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "single-(token, head) attention kernel shared by fused and standard paths"
+    )]
+    fn attend_one_head<K: Q8Kernels + ?Sized>(
+        k: &K,
+        i: usize,
+        seq: usize,
+        radius: Option<usize>,
+        layout: Option<&crate::decide_lora::SharedStateLayout>,
+        query_head: &[f32],
+        keys_head: &[f32],
+        values_head: &[f32],
+        values_stride: usize,
+        scale: f32,
+        scores: &mut [f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        if let Some(lay) = layout {
+            if i < lay.state_len {
+                let (first_key, past) = attended(i, lay.state_len, radius)?;
+                let span = past.checked_sub(first_key).ok_or(EncoderError::Shape)?;
+                let window = scores.get_mut(..span).ok_or(EncoderError::Shape)?;
+                k.attn_scores_head(query_head, keys_head, seq, first_key, scale, window)?;
+                k.softmax_slice(window)?;
+                k.attn_weighted_sum_head(window, values_head, values_stride, first_key, out)?;
+            } else {
+                let (seg_start, seg_end) = lay.question_segment(i).ok_or(EncoderError::Shape)?;
+                let q_len = seg_end.checked_sub(seg_start).ok_or(EncoderError::Shape)?;
+                let local_len = lay
+                    .state_len
+                    .checked_add(q_len)
+                    .ok_or(EncoderError::Bound)?;
+                let pos_i = lay
+                    .state_len
+                    .checked_add(i.checked_sub(seg_start).ok_or(EncoderError::Shape)?)
+                    .ok_or(EncoderError::Bound)?;
+                let (w_first, w_past) = attended(pos_i, local_len, radius)?;
+                let s_first = w_first.min(lay.state_len);
+                let s_past = w_past.min(lay.state_len);
+                let len1 = s_past.checked_sub(s_first).ok_or(EncoderError::Shape)?;
+                let q_rel_first = w_first.saturating_sub(lay.state_len);
+                let q_rel_past = w_past.saturating_sub(lay.state_len);
+                let q_first = seg_start
+                    .checked_add(q_rel_first)
+                    .ok_or(EncoderError::Bound)?;
+                let len2 = q_rel_past
+                    .checked_sub(q_rel_first)
+                    .ok_or(EncoderError::Shape)?;
+                let span = len1.checked_add(len2).ok_or(EncoderError::Bound)?;
+                let window = scores.get_mut(..span).ok_or(EncoderError::Shape)?;
+                let (s_scores, q_scores) = window.split_at_mut(len1);
+                if len1 > 0 {
+                    k.attn_scores_head(query_head, keys_head, seq, s_first, scale, s_scores)?;
+                }
+                if len2 > 0 {
+                    k.attn_scores_head(query_head, keys_head, seq, q_first, scale, q_scores)?;
+                }
+                k.softmax_slice(window)?;
+                let (s_weights, q_weights) = window.split_at(len1);
+                if len1 > 0 {
+                    k.attn_weighted_sum_head(s_weights, values_head, values_stride, s_first, out)?;
+                    if len2 > 0 {
+                        k.attn_weighted_sum_head_add(
+                            q_weights,
+                            values_head,
+                            values_stride,
+                            q_first,
+                            out,
+                        )?;
+                    }
+                } else {
+                    k.attn_weighted_sum_head(q_weights, values_head, values_stride, q_first, out)?;
+                }
+            }
+        } else {
+            let (first_key, past) = attended(i, seq, radius)?;
+            let span = past.checked_sub(first_key).ok_or(EncoderError::Shape)?;
+            let window = scores.get_mut(..span).ok_or(EncoderError::Shape)?;
+            k.attn_scores_head(query_head, keys_head, seq, first_key, scale, window)?;
+            k.softmax_slice(window)?;
+            k.attn_weighted_sum_head(window, values_head, values_stride, first_key, out)?;
+        }
+        Ok(())
+    }
+
+    /// Fused token-parallel attention sub-layer (`2` executor barriers total
+    /// instead of `8`):
+    ///
+    /// 1. `attn_norm + quant + Q/K/V + QK-Norm + RoPE` into contiguous `[seq, 3 * width]`.
+    /// 2. `Attn + Wo + residual add` directly into `x`.
+    ///
+    /// Every arithmetic operation executes in the exact serial sequence (`0-ULP`).
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "fused 2-barrier attention sub-layer eliminating 6 scoped-thread spawns per layer"
+    )]
+    fn attention_fused_tokens<K: Q8Kernels + ?Sized, L: Lanes<K>>(
+        &self,
+        index: usize,
+        layer: &EncoderLayer,
+        layout: Option<&crate::decide_lora::SharedStateLayout>,
+        pos_ids: Option<&[usize]>,
+        x: &mut [f32],
+        seq: usize,
+        rotary: &Rotary,
+        k: &K,
+        lanes: &L,
+    ) -> Result<()> {
+        let width = self.config.hidden_size;
+        let head_dim = self.config.head_dim;
+        let stride3 = mul(3, width)?;
+        let mut qkv = zeros(mul(seq, stride3)?)?;
+        let x_ro: &[f32] = x;
+        let pre_norm = layer.pre_attn_norm.as_deref();
+        let attn_bias = self
+            .layer_norms(index)?
+            .map(|n| n.attn_norm_bias.as_slice());
+        let qk = self.layer_norms(index)?;
+        let q_aff = qk.map(|n| (n.q_norm_weight.as_slice(), n.q_norm_bias.as_slice()));
+        let k_aff = qk.map(|n| (n.k_norm_weight.as_slice(), n.k_norm_bias.as_slice()));
+        let eps = self.config.norm_eps;
+        let (cos, sin) = rotary.of(index)?;
+        let half = self.inverse.get(index).ok_or(EncoderError::Shape)?.len();
+        let all_q8 = layer.query.is_q8() && layer.key.is_q8() && layer.value.is_q8();
+
+        lanes.run(k, &mut qkv, stride3, |k, first_tok, qkv_run| {
+            k.enter()?;
+            let tokens = qkv_run
+                .len()
+                .checked_div(stride3)
+                .ok_or(EncoderError::Shape)?;
+            let tok_cells = mul(tokens, width)?;
+            let x_start = mul(first_tok, width)?;
+            let x_end = x_start.checked_add(tok_cells).ok_or(EncoderError::Bound)?;
+            let x_slice = x_ro.get(x_start..x_end).ok_or(EncoderError::Shape)?;
+            let mut normed = zeros(tok_cells)?;
+            if let Some(nw) = pre_norm {
+                for (dst, src) in normed
+                    .chunks_exact_mut(width)
+                    .zip(x_slice.chunks_exact(width))
+                {
+                    self.norm(src, nw, attn_bias, dst)?;
+                }
+            } else {
+                normed.copy_from_slice(x_slice);
+            }
+            let mut q_buf = zeros(tok_cells)?;
+            let mut k_buf = zeros(tok_cells)?;
+            let mut v_buf = zeros(tok_cells)?;
+            if all_q8 {
+                let (xq, scales) = quantize_batch_rows(&normed, tokens, width)?;
+                let batch = PrequantBatch {
+                    xq: &xq,
+                    scales: &scales,
+                    seq: tokens,
+                };
+                layer
+                    .query
+                    .forward_batch_prequant_lanes(k, &batch, &normed, &mut q_buf, &Inline)?;
+                layer
+                    .key
+                    .forward_batch_prequant_lanes(k, &batch, &normed, &mut k_buf, &Inline)?;
+                layer
+                    .value
+                    .forward_batch_prequant_lanes(k, &batch, &normed, &mut v_buf, &Inline)?;
+            } else {
+                layer
+                    .query
+                    .forward_batch_lanes(k, &normed, tokens, &mut q_buf, &Inline)?;
+                layer
+                    .key
+                    .forward_batch_lanes(k, &normed, tokens, &mut k_buf, &Inline)?;
+                layer
+                    .value
+                    .forward_batch_lanes(k, &normed, tokens, &mut v_buf, &Inline)?;
+            }
+            Self::apply_qk_norm_rope(
+                &mut q_buf, first_tok, width, head_dim, q_aff, eps, pos_ids, cos, sin, half,
+            )?;
+            Self::apply_qk_norm_rope(
+                &mut k_buf, first_tok, width, head_dim, k_aff, eps, pos_ids, cos, sin, half,
+            )?;
+            let w2 = mul(2, width)?;
+            for (((dst, qr), kr), vr) in qkv_run
+                .chunks_exact_mut(stride3)
+                .zip(q_buf.chunks_exact(width))
+                .zip(k_buf.chunks_exact(width))
+                .zip(v_buf.chunks_exact(width))
+            {
+                dst.get_mut(..width)
+                    .ok_or(EncoderError::Shape)?
+                    .copy_from_slice(qr);
+                dst.get_mut(width..w2)
+                    .ok_or(EncoderError::Shape)?
+                    .copy_from_slice(kr);
+                dst.get_mut(w2..stride3)
+                    .ok_or(EncoderError::Shape)?
+                    .copy_from_slice(vr);
+            }
+            Ok(())
+        })?;
+
+        let keys_t = transpose_strided(&qkv, seq, width, stride3, width)?;
+        let head_block = mul(head_dim, seq)?;
+        let scale = 1.0 / prim::sqrt(ops::count(head_dim));
+        let radius = *self
+            .config
+            .layer_window_radii
+            .get(index)
+            .ok_or(EncoderError::Shape)?;
+        let v_base = mul(2, width)?;
+        let qkv_ro = qkv.as_slice();
+
+        lanes.run(k, x, width, |k, first_tok, x_run| {
+            k.enter()?;
+            let tokens = x_run.len().checked_div(width).ok_or(EncoderError::Shape)?;
+            let tok_cells = mul(tokens, width)?;
+            let mut mixed = zeros(tok_cells)?;
+            let mut scores = zeros(seq)?;
+            for (dt, tok_out) in mixed.chunks_exact_mut(width).enumerate() {
+                let i = first_tok.checked_add(dt).ok_or(EncoderError::Bound)?;
+                let q_row = row(qkv_ro, i, stride3)?
+                    .get(..width)
+                    .ok_or(EncoderError::Shape)?;
+                for (head, out) in tok_out.chunks_exact_mut(head_dim).enumerate() {
+                    let query_head = row(q_row, head, head_dim)?;
+                    let keys_head = row(&keys_t, head, head_block)?;
+                    let v_off = v_base
+                        .checked_add(mul(head, head_dim)?)
+                        .ok_or(EncoderError::Bound)?;
+                    let values_head = qkv_ro.get(v_off..).ok_or(EncoderError::Shape)?;
+                    Self::attend_one_head(
+                        k,
+                        i,
+                        seq,
+                        radius,
+                        layout,
+                        query_head,
+                        keys_head,
+                        values_head,
+                        stride3,
+                        scale,
+                        &mut scores,
+                        out,
+                    )?;
+                }
+            }
+            let mut projected = zeros(tok_cells)?;
+            layer
+                .output
+                .forward_batch_lanes(k, &mixed, tokens, &mut projected, &Inline)?;
+            for (stream, add) in x_run.iter_mut().zip(&projected) {
+                *stream += add;
+            }
+            Ok(())
+        })
     }
 
     #[allow(
@@ -1420,6 +1777,15 @@ impl EncoderModel {
         let width = self.config.hidden_size;
         let head_dim = self.config.head_dim;
         let heads = self.config.num_heads;
+        let weight_bytes = mul(width, width)?;
+        if lanes.width() > 1
+            && seq >= 2
+            && layer_lora.is_none()
+            && (seq >= lanes.width().saturating_mul(6) || weight_bytes < FUSED_WEIGHT_BYTES_SMALL)
+        {
+            return self
+                .attention_fused_tokens(index, layer, layout, pos_ids, x, seq, rotary, k, lanes);
+        }
         let mut normed = copy_of(x)?;
         if let Some(norm) = &layer.pre_attn_norm {
             let bias = self
@@ -1445,11 +1811,10 @@ impl EncoderModel {
         let mut projected_all = zeros(mul(seq, width)?)?;
         // One output block per `(query, head)`, `head_dim` wide, in the
         // order `mixed_all` stores them; each worker keeps its own scores.
-        lanes.run(k, &mut mixed_all, head_dim, |k, first, run| {
-            k.enter()?;
+        let inline_attn = lanes.width() == 1 || mul(seq, heads)? < 32;
+        if inline_attn {
             let mut scores = zeros(seq)?;
-            for (offset, out) in run.chunks_exact_mut(head_dim).enumerate() {
-                let unit = first.checked_add(offset).ok_or(EncoderError::Bound)?;
+            for (unit, out) in mixed_all.chunks_exact_mut(head_dim).enumerate() {
                 let i = unit.checked_div(heads).ok_or(EncoderError::Shape)?;
                 let head = unit.checked_rem(heads).ok_or(EncoderError::Shape)?;
                 let query = row(&queries, i, width)?;
@@ -1458,87 +1823,53 @@ impl EncoderModel {
                 let values_head = values
                     .get(mul(head, head_dim)?..)
                     .ok_or(EncoderError::Shape)?;
-                if let Some(lay) = layout {
-                    if i < lay.state_len {
-                        // Shared context `S`: attends ONLY to `[0..state_len)`.
-                        let (first_key, past) = attended(i, lay.state_len, radius)?;
-                        let span = past.checked_sub(first_key).ok_or(EncoderError::Shape)?;
-                        let window = scores.get_mut(..span).ok_or(EncoderError::Shape)?;
-                        k.attn_scores_head(query_head, keys_head, seq, first_key, scale, window)?;
-                        k.softmax_slice(window)?;
-                        k.attn_weighted_sum_head(window, values_head, width, first_key, out)?;
-                    } else {
-                        // Question `Q_m`: attends ONLY to `[0..state_len) ∪ [seg_start..seg_end)`
-                        // using logical positions `[0..state_len + q_len)` so results are
-                        // 0-ULP bit-identical to scoring `[S || Q_m]` alone.
-                        let (seg_start, seg_end) =
-                            lay.question_segment(i).ok_or(EncoderError::Shape)?;
-                        let q_len = seg_end.checked_sub(seg_start).ok_or(EncoderError::Shape)?;
-                        let local_len = lay
-                            .state_len
-                            .checked_add(q_len)
-                            .ok_or(EncoderError::Bound)?;
-                        let pos_i = lay
-                            .state_len
-                            .checked_add(i.checked_sub(seg_start).ok_or(EncoderError::Shape)?)
-                            .ok_or(EncoderError::Bound)?;
-                        let (w_first, w_past) = attended(pos_i, local_len, radius)?;
-                        let s_first = w_first.min(lay.state_len);
-                        let s_past = w_past.min(lay.state_len);
-                        let len1 = s_past.checked_sub(s_first).ok_or(EncoderError::Shape)?;
-                        let q_rel_first = w_first.saturating_sub(lay.state_len);
-                        let q_rel_past = w_past.saturating_sub(lay.state_len);
-                        let q_first = seg_start
-                            .checked_add(q_rel_first)
-                            .ok_or(EncoderError::Bound)?;
-                        let len2 = q_rel_past
-                            .checked_sub(q_rel_first)
-                            .ok_or(EncoderError::Shape)?;
-                        let span = len1.checked_add(len2).ok_or(EncoderError::Bound)?;
-                        let window = scores.get_mut(..span).ok_or(EncoderError::Shape)?;
-                        let (s_scores, q_scores) = window.split_at_mut(len1);
-                        if len1 > 0 {
-                            k.attn_scores_head(
-                                query_head, keys_head, seq, s_first, scale, s_scores,
-                            )?;
-                        }
-                        if len2 > 0 {
-                            k.attn_scores_head(
-                                query_head, keys_head, seq, q_first, scale, q_scores,
-                            )?;
-                        }
-                        k.softmax_slice(window)?;
-                        let (s_weights, q_weights) = window.split_at(len1);
-                        if len1 > 0 {
-                            k.attn_weighted_sum_head(s_weights, values_head, width, s_first, out)?;
-                            if len2 > 0 {
-                                k.attn_weighted_sum_head_add(
-                                    q_weights,
-                                    values_head,
-                                    width,
-                                    q_first,
-                                    out,
-                                )?;
-                            }
-                        } else {
-                            k.attn_weighted_sum_head(q_weights, values_head, width, q_first, out)?;
-                        }
-                    }
-                } else {
-                    let (first_key, past) = attended(i, seq, radius)?;
-                    let span = past.checked_sub(first_key).ok_or(EncoderError::Shape)?;
-                    let window = scores.get_mut(..span).ok_or(EncoderError::Shape)?;
-                    // `ops::dot(q, k_j) * scale` for each `j` in `first..past`,
-                    // and below `out[d] += p_j * v_j[d]` over ascending `j` from
-                    // +0: the backend's lanes hold keys, then coordinates, each
-                    // output's operations in this order (quant_i8, spec).
-                    k.attn_scores_head(query_head, keys_head, seq, first_key, scale, window)?;
-                    k.softmax_slice(window)?;
-                    k.attn_weighted_sum_head(window, values_head, width, first_key, out)?;
-                }
+                Self::attend_one_head(
+                    k,
+                    i,
+                    seq,
+                    radius,
+                    layout,
+                    query_head,
+                    keys_head,
+                    values_head,
+                    width,
+                    scale,
+                    &mut scores,
+                    out,
+                )?;
             }
-            Ok(())
-        })?;
+        } else {
+            lanes.run(k, &mut mixed_all, head_dim, |k, first, run| {
+                k.enter()?;
+                let mut scores = zeros(seq)?;
+                for (offset, out) in run.chunks_exact_mut(head_dim).enumerate() {
+                    let unit = first.checked_add(offset).ok_or(EncoderError::Bound)?;
+                    let i = unit.checked_div(heads).ok_or(EncoderError::Shape)?;
+                    let head = unit.checked_rem(heads).ok_or(EncoderError::Shape)?;
+                    let query = row(&queries, i, width)?;
+                    let query_head = row(query, head, head_dim)?;
+                    let keys_head = row(&keys_t, head, head_block)?;
+                    let values_head = values
+                        .get(mul(head, head_dim)?..)
+                        .ok_or(EncoderError::Shape)?;
+                    Self::attend_one_head(
+                        k,
+                        i,
+                        seq,
+                        radius,
+                        layout,
+                        query_head,
+                        keys_head,
+                        values_head,
+                        width,
+                        scale,
+                        &mut scores,
+                        out,
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
         layer
             .output
             .forward_batch_lanes(k, &mixed_all, seq, &mut projected_all, lanes)?;
@@ -1554,6 +1885,75 @@ impl EncoderModel {
         Ok(())
     }
 
+    /// Fused single-barrier FFN sub-layer (`mlp_norm + quant + gate + up +
+    /// GeGLU/SwiGLU + down + residual add`) per token slice: keeps all
+    /// intermediate buffers L2-resident and eliminates 4 scoped-thread spawns
+    /// per layer while staying 0-ULP bit-identical.
+    fn mlp_fused_tokens<K: Q8Kernels + ?Sized, L: Lanes<K>>(
+        &self,
+        index: usize,
+        layer: &EncoderLayer,
+        x: &mut [f32],
+        k: &K,
+        lanes: &L,
+    ) -> Result<()> {
+        let h = self.config.hidden_size;
+        let inter = self.config.intermediate_size;
+        let bias = self.layer_norms(index)?.map(|n| n.mlp_norm_bias.as_slice());
+        let both_q8 = layer.gate.is_q8() && layer.up.is_q8();
+        lanes.run(k, x, h, |k, _first_tok, x_run| {
+            k.enter()?;
+            let tokens = x_run.len().checked_div(h).ok_or(EncoderError::Shape)?;
+            let tok_h = mul(tokens, h)?;
+            let tok_inter = mul(tokens, inter)?;
+            let mut normed = zeros(tok_h)?;
+            for (dst, src) in normed.chunks_exact_mut(h).zip(x_run.chunks_exact(h)) {
+                self.norm(src, &layer.mlp_norm, bias, dst)?;
+            }
+            let mut gate = zeros(tok_inter)?;
+            let mut up = zeros(tok_inter)?;
+            if both_q8 {
+                let (xq, scales) = quantize_batch_rows(&normed, tokens, h)?;
+                let batch = PrequantBatch {
+                    xq: &xq,
+                    scales: &scales,
+                    seq: tokens,
+                };
+                layer
+                    .gate
+                    .forward_batch_prequant_lanes(k, &batch, &normed, &mut gate, &Inline)?;
+                layer
+                    .up
+                    .forward_batch_prequant_lanes(k, &batch, &normed, &mut up, &Inline)?;
+            } else {
+                layer
+                    .gate
+                    .forward_batch_lanes(k, &normed, tokens, &mut gate, &Inline)?;
+                layer
+                    .up
+                    .forward_batch_lanes(k, &normed, tokens, &mut up, &Inline)?;
+            }
+            match self.config.arch {
+                EncoderArch::UltraBert => {
+                    k.silu_mul_slice(&mut gate, &up)?;
+                }
+                EncoderArch::ModernBert | EncoderArch::RedeyeBaseV1 => {
+                    for (g, u) in gate.iter_mut().zip(&up) {
+                        *g = gelu(*g)? * u;
+                    }
+                }
+            }
+            let mut down = zeros(tok_h)?;
+            layer
+                .down
+                .forward_batch_lanes(k, &gate, tokens, &mut down, &Inline)?;
+            for (xv, p) in x_run.iter_mut().zip(&down) {
+                *xv += p;
+            }
+            Ok(())
+        })
+    }
+
     fn mlp<K: Q8Kernels + ?Sized, L: Lanes<K>>(
         &self,
         index: usize,
@@ -1566,38 +1966,86 @@ impl EncoderModel {
         let h = self.config.hidden_size;
         let inter = self.config.intermediate_size;
         let seq = x.len().checked_div(h).ok_or(EncoderError::Shape)?;
+        let weight_bytes = mul(h, inter)?;
+        if lanes.width() > 1
+            && seq >= 2
+            && layer_lora.is_none()
+            && (seq >= lanes.width().saturating_mul(6) || weight_bytes < FUSED_WEIGHT_BYTES_SMALL)
+        {
+            return self.mlp_fused_tokens(index, layer, x, k, lanes);
+        }
         let mut normed = copy_of(x)?;
         let bias = self.layer_norms(index)?.map(|n| n.mlp_norm_bias.as_slice());
         self.norm_rows(&mut normed, &layer.mlp_norm, bias, k, lanes)?;
         let mut gate = zeros(mul(seq, inter)?)?;
         let mut up = zeros(mul(seq, inter)?)?;
         let mut down = zeros(mul(seq, h)?)?;
-        layer
-            .gate
-            .forward_batch_lanes(k, &normed, seq, &mut gate, lanes)?;
-        layer
-            .up
-            .forward_batch_lanes(k, &normed, seq, &mut up, lanes)?;
-        if let Some((ll, scale)) = layer_lora {
-            let mut mid = zeros(mul(seq, ll.wi_a.rows())?)?;
-            ll.wi_a
-                .forward_batch_lanes(k, &normed, seq, &mut mid, lanes)?;
-            Self::add_lora_from_mid(&mid, seq, &ll.gate_b, scale, &mut gate, k, lanes)?;
-            Self::add_lora_from_mid(&mid, seq, &ll.up_b, scale, &mut up, k, lanes)?;
+        if layer.gate.is_q8() && layer.up.is_q8() {
+            k.enter()?;
+            let (xq, scales) = quantize_batch_rows(&normed, seq, h)?;
+            let batch = PrequantBatch {
+                xq: &xq,
+                scales: &scales,
+                seq,
+            };
+            layer
+                .gate
+                .forward_batch_prequant_lanes(k, &batch, &normed, &mut gate, lanes)?;
+            layer
+                .up
+                .forward_batch_prequant_lanes(k, &batch, &normed, &mut up, lanes)?;
+            if let Some((ll, scale)) = layer_lora {
+                let mut mid = zeros(mul(seq, ll.wi_a.rows())?)?;
+                ll.wi_a
+                    .forward_batch_prequant_lanes(k, &batch, &normed, &mut mid, lanes)?;
+                Self::add_lora_from_mid(&mid, seq, &ll.gate_b, scale, &mut gate, k, lanes)?;
+                Self::add_lora_from_mid(&mid, seq, &ll.up_b, scale, &mut up, k, lanes)?;
+            }
+        } else {
+            layer
+                .gate
+                .forward_batch_lanes(k, &normed, seq, &mut gate, lanes)?;
+            layer
+                .up
+                .forward_batch_lanes(k, &normed, seq, &mut up, lanes)?;
+            if let Some((ll, scale)) = layer_lora {
+                let mut mid = zeros(mul(seq, ll.wi_a.rows())?)?;
+                ll.wi_a
+                    .forward_batch_lanes(k, &normed, seq, &mut mid, lanes)?;
+                Self::add_lora_from_mid(&mid, seq, &ll.gate_b, scale, &mut gate, k, lanes)?;
+                Self::add_lora_from_mid(&mid, seq, &ll.up_b, scale, &mut up, k, lanes)?;
+            }
         }
+        let inline_act = lanes.width() == 1 || mul(seq, inter)? < MICRO_OP_INLINE_FLOATS;
         match self.config.arch {
             EncoderArch::UltraBert => {
-                // Elementwise, by token rows: each output is `silu(g) * u`.
-                let up = up.as_slice();
-                lanes.run(k, &mut gate, inter, |k, first, run| {
-                    let start = mul(first, inter)?;
-                    let end = start.checked_add(run.len()).ok_or(EncoderError::Bound)?;
-                    k.silu_mul_slice(run, up.get(start..end).ok_or(EncoderError::Shape)?)
-                })?;
+                if inline_act {
+                    k.silu_mul_slice(&mut gate, &up)?;
+                } else {
+                    let up = up.as_slice();
+                    lanes.run(k, &mut gate, inter, |k, first, run| {
+                        let start = mul(first, inter)?;
+                        let end = start.checked_add(run.len()).ok_or(EncoderError::Bound)?;
+                        k.silu_mul_slice(run, up.get(start..end).ok_or(EncoderError::Shape)?)
+                    })?;
+                }
             }
             EncoderArch::ModernBert | EncoderArch::RedeyeBaseV1 => {
-                for (g, u) in gate.iter_mut().zip(&up) {
-                    *g = self.activation(*g)? * u;
+                if inline_act {
+                    for (g, u) in gate.iter_mut().zip(&up) {
+                        *g = gelu(*g)? * u;
+                    }
+                } else {
+                    let up = up.as_slice();
+                    lanes.run(k, &mut gate, inter, |_k, first, run| {
+                        let start = mul(first, inter)?;
+                        let end = start.checked_add(run.len()).ok_or(EncoderError::Bound)?;
+                        let up_slice = up.get(start..end).ok_or(EncoderError::Shape)?;
+                        for (g, u) in run.iter_mut().zip(up_slice) {
+                            *g = gelu(*g)? * u;
+                        }
+                        Ok(())
+                    })?;
                 }
             }
         }

@@ -316,6 +316,60 @@ pub trait Q8Kernels: core::fmt::Debug {
         Ok(())
     }
 
+    /// Exact `i32` batched matrix-matrix products for a contiguous slice of
+    /// weight rows `row_start..row_start + row_count` against `seq` quantized
+    /// vectors (`xq` is `seq * m.cols()`, `acc` is `seq * row_count`,
+    /// token-major: `acc[t * row_count + r_off] = dot(xq_t, m.row(row_start + r_off))`).
+    ///
+    /// Hardware backends override this to stream only the worker's weight slice
+    /// across all `seq` tokens in full register tiles, eliminating redundant
+    /// cross-core weight bandwidth while staying bit-identical to [`ScalarQ8`].
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on dimension mismatch or out-of-range row slice, `Bound` past
+    /// `Q8_COLS_MAX` or on overflow.
+    fn q8_matmat_rows_i32(
+        &self,
+        m: &Q8Matrix,
+        row_start: usize,
+        row_count: usize,
+        xq: &[i8],
+        seq: usize,
+        acc: &mut [i32],
+    ) -> Result<(), EncoderError> {
+        let cols = m.cols();
+        let row_end = row_start
+            .checked_add(row_count)
+            .ok_or(EncoderError::Bound)?;
+        if row_end > m.rows() {
+            return Err(EncoderError::Shape);
+        }
+        let expected_x = seq.checked_mul(cols).ok_or(EncoderError::Bound)?;
+        let expected_y = seq.checked_mul(row_count).ok_or(EncoderError::Bound)?;
+        if xq.len() != expected_x || acc.len() != expected_y {
+            return Err(EncoderError::Shape);
+        }
+        if cols > Q8_COLS_MAX {
+            return Err(EncoderError::Bound);
+        }
+        if seq == 0 || row_count == 0 {
+            return Ok(());
+        }
+        let w_start = row_start.checked_mul(cols).ok_or(EncoderError::Bound)?;
+        let w_end = row_end.checked_mul(cols).ok_or(EncoderError::Bound)?;
+        let sub_w = m.weights().get(w_start..w_end).ok_or(EncoderError::Shape)?;
+        for (x_row, out_row) in xq
+            .chunks_exact(cols.max(1))
+            .zip(acc.chunks_exact_mut(row_count))
+        {
+            for (slot, w_row) in out_row.iter_mut().zip(sub_w.chunks_exact(cols.max(1))) {
+                *slot = self.q8_dot_i32(x_row, w_row)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Attention's scores of one query against `out.len()` keys of one head
     /// from key `first`: `out[t] = dot(q, k_{first + t}) * scale`, each
     /// score the sequence of the module's documentation ([`attn_scores`]),
@@ -596,13 +650,38 @@ impl Q8Kernels for ScalarQ8 {
     }
 }
 
-/// A row-major `i8` matrix with one scale per output row.
+/// A row-major `i8` matrix with one scale per output row and cached exact
+/// `128 * sum_k w[r, k]` row biases for unsigned-shift VNNI kernels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Q8Matrix {
     rows: usize,
     cols: usize,
     weights: Vec<i8>,
     scales: Vec<f32>,
+    row_sums_128: Vec<i32>,
+}
+
+/// Compute exact `128 * sum_k i32(w[r, k])` for every row of an admitted
+/// `Q8Matrix` (`w` in `[-127, 127]`, `cols <= Q8_COLS_MAX = 65_536`).
+///
+/// Bound: `65_536 * 127 * 128 = 1_065_353_216 < i32::MAX`, so the checked
+/// arithmetic never overflows for any admitted matrix.
+fn compute_row_sums_128(
+    weights: &[i8],
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<i32>, EncoderError> {
+    let mut sums = Vec::new();
+    sums.try_reserve_exact(rows)
+        .map_err(|_| EncoderError::Resource)?;
+    for row in weights.chunks_exact(cols) {
+        let mut s = 0_i32;
+        for &w in row {
+            s = s.checked_add(i32::from(w)).ok_or(EncoderError::Bound)?;
+        }
+        sums.push(s.checked_mul(128).ok_or(EncoderError::Bound)?);
+    }
+    Ok(sums)
 }
 
 fn check_dims(rows: usize, cols: usize) -> Result<usize, EncoderError> {
@@ -646,11 +725,13 @@ impl Q8Matrix {
         for row in weights.chunks_exact(cols) {
             scales.push(quantize_into(row, &mut q)?);
         }
+        let row_sums_128 = compute_row_sums_128(&q, rows, cols)?;
         Ok(Q8Matrix {
             rows,
             cols,
             weights: q,
             scales,
+            row_sums_128,
         })
     }
 
@@ -678,11 +759,13 @@ impl Q8Matrix {
         if !scales.iter().all(|s| s.is_finite() && *s > 0.0) {
             return Err(EncoderError::QuantScale);
         }
+        let row_sums_128 = compute_row_sums_128(&weights, rows, cols)?;
         Ok(Q8Matrix {
             rows,
             cols,
             weights,
             scales,
+            row_sums_128,
         })
     }
 
@@ -710,6 +793,13 @@ impl Q8Matrix {
         &self.scales
     }
 
+    /// Cached exact `128 * sum_k i32(weights[r, k])` per row, for
+    /// unsigned-shift VNNI kernels (`vpdpbusd`).
+    #[must_use]
+    pub fn row_sums_128(&self) -> &[i32] {
+        &self.row_sums_128
+    }
+
     /// The binary32 matrix these parts stand for, `w_q * scale` per element.
     ///
     /// # Errors
@@ -731,6 +821,7 @@ impl Q8Matrix {
             cols: self.cols,
             weights: copy_of(&self.weights)?,
             scales: copy_of(&self.scales)?,
+            row_sums_128: copy_of(&self.row_sums_128)?,
         })
     }
 }
@@ -871,6 +962,10 @@ fn tail(sum: i32, x_scale: f32, w_scale: f32, bias: Option<f32>) -> f32 {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "dispatches inline, single-token row-block, short-seq weight-row, and token-batched Q8 matmul"
+)]
 pub(crate) fn q8_linear_batch_lanes<K: Q8Kernels + ?Sized, L: Lanes<K>>(
     k: &K,
     m: &Q8Matrix,
@@ -900,8 +995,30 @@ pub(crate) fn q8_linear_batch_lanes<K: Q8Kernels + ?Sized, L: Lanes<K>>(
         bias.map(|b| b.get(r).copied().ok_or(EncoderError::Shape))
             .transpose()
     };
-    if seq == 1 && lanes.width() > 1 && m.rows >= ROW_BLOCK.saturating_mul(2) {
-        // One token, many workers: blocks of weight rows.
+    let total_macs = seq.saturating_mul(m.rows).saturating_mul(m.cols);
+    let weight_bytes = m.rows.saturating_mul(m.cols);
+    if lanes.width() == 1 || total_macs < MIN_PARALLEL_MACS {
+        let (xq, x_scales) = quantize_batch_rows(xs, seq, m.cols)?;
+        let mut acc = Vec::new();
+        acc.try_reserve_exact(expected_y)
+            .map_err(|_| EncoderError::Resource)?;
+        acc.resize(expected_y, 0_i32);
+        k.q8_matmat_i32(m, &xq, seq, &mut acc)?;
+        for ((out_row, acc_row), &x_scale) in out
+            .chunks_exact_mut(m.rows)
+            .zip(acc.chunks_exact(m.rows))
+            .zip(&x_scales)
+        {
+            for (r, (slot, (sum, w_scale))) in out_row
+                .iter_mut()
+                .zip(acc_row.iter().zip(&m.scales))
+                .enumerate()
+            {
+                *slot = tail(*sum, x_scale, *w_scale, bias_of(r)?);
+            }
+        }
+    } else if seq == 1 && m.rows >= ROW_BLOCK.saturating_mul(2) {
+        // One token, many workers: blocks of weight rows via batched 8-row matvec.
         let mut xq = Vec::new();
         xq.try_reserve_exact(m.cols)
             .map_err(|_| EncoderError::Resource)?;
@@ -910,20 +1027,34 @@ pub(crate) fn q8_linear_batch_lanes<K: Q8Kernels + ?Sized, L: Lanes<K>>(
         lanes.run(k, out, ROW_BLOCK, |k, first, run| {
             k.enter()?;
             let start = first.checked_mul(ROW_BLOCK).ok_or(EncoderError::Bound)?;
-            for (offset, slot) in run.iter_mut().enumerate() {
+            let count = run.len();
+            let end = start.checked_add(count).ok_or(EncoderError::Bound)?;
+            let mut acc = Vec::new();
+            acc.try_reserve_exact(count)
+                .map_err(|_| EncoderError::Resource)?;
+            acc.resize(count, 0_i32);
+            k.q8_matmat_rows_i32(m, start, count, xq, 1, &mut acc)?;
+            let w_scales = m.scales.get(start..end).ok_or(EncoderError::Shape)?;
+            for (offset, ((slot, &sum), &w_scale)) in
+                run.iter_mut().zip(&acc).zip(w_scales).enumerate()
+            {
                 let r = start.checked_add(offset).ok_or(EncoderError::Bound)?;
-                let row_start = r.checked_mul(m.cols).ok_or(EncoderError::Bound)?;
-                let row_end = row_start.checked_add(m.cols).ok_or(EncoderError::Bound)?;
-                let row = m
-                    .weights
-                    .get(row_start..row_end)
-                    .ok_or(EncoderError::Shape)?;
-                let sum = k.q8_dot_i32(xq, row)?;
-                let w_scale = *m.scales.get(r).ok_or(EncoderError::Shape)?;
                 *slot = tail(sum, x_scale, w_scale, bias_of(r)?);
             }
             Ok(())
         })?;
+    } else if seq > 1
+        && seq < lanes.width().saturating_mul(8)
+        && m.rows >= ROW_BLOCK.saturating_mul(2)
+        && weight_bytes >= ROW_SPLIT_WEIGHT_BYTES_MIN
+    {
+        let (xq, x_scales) = quantize_batch_rows(xs, seq, m.cols)?;
+        let batch = PrequantBatch {
+            xq: &xq,
+            scales: &x_scales,
+            seq,
+        };
+        q8_linear_batch_by_weight_rows(k, m, &batch, bias, out, lanes)?;
     } else {
         lanes.run(k, out, m.rows, |k, first, run| {
             k.enter()?;
@@ -951,6 +1082,280 @@ pub(crate) fn q8_linear_batch_lanes<K: Q8Kernels + ?Sized, L: Lanes<K>>(
                 .chunks_exact_mut(m.rows)
                 .zip(acc.chunks_exact(m.rows))
                 .zip(&x_scales)
+            {
+                for (r, (slot, (sum, w_scale))) in out_row
+                    .iter_mut()
+                    .zip(acc_row.iter().zip(&m.scales))
+                    .enumerate()
+                {
+                    *slot = tail(*sum, x_scale, *w_scale, bias_of(r)?);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    if !all_finite(out) {
+        return Err(EncoderError::Nonfinite);
+    }
+    Ok(())
+}
+
+/// Quantize `seq` input rows (`xs` is `seq * cols`) once so multiple Q8
+/// projections sharing the same input (such as Q/K/V or gate/up) reuse the
+/// exact quantized activations and per-token scales.
+pub(crate) fn quantize_batch_rows(
+    xs: &[f32],
+    seq: usize,
+    cols: usize,
+) -> Result<(Vec<i8>, Vec<f32>), EncoderError> {
+    if cols == 0 {
+        return Err(EncoderError::Shape);
+    }
+    if cols > Q8_COLS_MAX {
+        return Err(EncoderError::Bound);
+    }
+    let expected_x = seq.checked_mul(cols).ok_or(EncoderError::Bound)?;
+    if xs.len() != expected_x {
+        return Err(EncoderError::Shape);
+    }
+    if seq == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if !all_finite(xs) {
+        return Err(EncoderError::Nonfinite);
+    }
+    let mut xq = Vec::new();
+    xq.try_reserve_exact(expected_x)
+        .map_err(|_| EncoderError::Resource)?;
+    let mut scales = Vec::new();
+    scales
+        .try_reserve_exact(seq)
+        .map_err(|_| EncoderError::Resource)?;
+    for row in xs.chunks_exact(cols) {
+        scales.push(quantize_into(row, &mut xq)?);
+    }
+    Ok((xq, scales))
+}
+
+/// Pre-quantized batch of `seq` activation rows and their per-row scales,
+/// shared across multiple Q8 projections consuming the same input tensor.
+pub(crate) struct PrequantBatch<'a> {
+    pub(crate) xq: &'a [i8],
+    pub(crate) scales: &'a [f32],
+    pub(crate) seq: usize,
+}
+
+/// Minimum total integer multiply-accumulates (`seq * rows * cols`) required
+/// before spawning worker threads; below this threshold a single core finishes
+/// faster than OS thread creation (`0-ULP` identical).
+const MIN_PARALLEL_MACS: usize = 262_144;
+
+/// Minimum weight matrix size (`rows * cols` bytes) where partitioning weight
+/// rows across cores beats token partitioning for short sequences by avoiding
+/// redundant DRAM weight reads while keeping full `6x4` register tiling.
+const ROW_SPLIT_WEIGHT_BYTES_MIN: usize = 524_288;
+
+/// Execute `out = W X [+ b]` partitioned by disjoint weight-row slabs across
+/// `lanes`, producing literal 0-ULP identical results to token-row execution.
+fn q8_linear_batch_by_weight_rows<K: Q8Kernels + ?Sized, L: Lanes<K>>(
+    k: &K,
+    m: &Q8Matrix,
+    batch: &PrequantBatch<'_>,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    lanes: &L,
+) -> Result<(), EncoderError> {
+    const STRIP: usize = 8;
+    let (xq, x_scales, seq) = (batch.xq, batch.scales, batch.seq);
+    let expected_y = seq.checked_mul(m.rows).ok_or(EncoderError::Bound)?;
+    let mut row_major = zeros_f32(expected_y)?;
+    let rows_per_chunk: usize = if m.rows.is_multiple_of(4) { 4 } else { 1 };
+    let chunk_len = rows_per_chunk.checked_mul(seq).ok_or(EncoderError::Bound)?;
+    lanes.run(k, &mut row_major, chunk_len, |k, first_chunk, run| {
+        k.enter()?;
+        let row_start = first_chunk
+            .checked_mul(rows_per_chunk)
+            .ok_or(EncoderError::Bound)?;
+        let row_count = run.len().checked_div(seq).ok_or(EncoderError::Shape)?;
+        let row_end = row_start
+            .checked_add(row_count)
+            .ok_or(EncoderError::Bound)?;
+        let mut acc = Vec::new();
+        acc.try_reserve_exact(run.len())
+            .map_err(|_| EncoderError::Resource)?;
+        acc.resize(run.len(), 0_i32);
+        k.q8_matmat_rows_i32(m, row_start, row_count, xq, seq, &mut acc)?;
+        let w_scales = m
+            .scales
+            .get(row_start..row_end)
+            .ok_or(EncoderError::Shape)?;
+        let b_slice = match bias {
+            Some(b) => Some(b.get(row_start..row_end).ok_or(EncoderError::Shape)?),
+            None => None,
+        };
+        for (t, (acc_row, &x_scale)) in acc.chunks_exact(row_count).zip(x_scales).enumerate() {
+            for (r_off, (sum, w_scale)) in acc_row.iter().zip(w_scales).enumerate() {
+                let add = match b_slice {
+                    Some(bs) => Some(*bs.get(r_off).ok_or(EncoderError::Shape)?),
+                    None => None,
+                };
+                let dst_idx = r_off
+                    .checked_mul(seq)
+                    .and_then(|v| v.checked_add(t))
+                    .ok_or(EncoderError::Bound)?;
+                let slot = run.get_mut(dst_idx).ok_or(EncoderError::Shape)?;
+                *slot = tail(*sum, x_scale, *w_scale, add);
+            }
+        }
+        Ok(())
+    })?;
+    // Cache-blocked scatter from deterministic `[m.rows, seq]` into `[seq, m.rows]`
+    // in strips of 8 tokens so every destination row is written sequentially.
+    let strip_out_len = STRIP.checked_mul(m.rows).ok_or(EncoderError::Bound)?;
+    let mut t_base = 0_usize;
+    let mut out_strips = out.chunks_exact_mut(strip_out_len);
+    for strip in &mut out_strips {
+        let mut t_rows = strip.chunks_exact_mut(m.rows);
+        let (Some(y0), Some(y1), Some(y2), Some(y3), Some(y4), Some(y5), Some(y6), Some(y7)) = (
+            t_rows.next(),
+            t_rows.next(),
+            t_rows.next(),
+            t_rows.next(),
+            t_rows.next(),
+            t_rows.next(),
+            t_rows.next(),
+            t_rows.next(),
+        ) else {
+            return Err(EncoderError::Shape);
+        };
+        let t_end = t_base.checked_add(STRIP).ok_or(EncoderError::Bound)?;
+        for (r, src_row) in row_major.chunks_exact(seq).enumerate() {
+            let src = src_row.get(t_base..t_end).ok_or(EncoderError::Shape)?;
+            let &[v0, v1, v2, v3, v4, v5, v6, v7] =
+                src.first_chunk::<STRIP>().ok_or(EncoderError::Shape)?;
+            *y0.get_mut(r).ok_or(EncoderError::Shape)? = v0;
+            *y1.get_mut(r).ok_or(EncoderError::Shape)? = v1;
+            *y2.get_mut(r).ok_or(EncoderError::Shape)? = v2;
+            *y3.get_mut(r).ok_or(EncoderError::Shape)? = v3;
+            *y4.get_mut(r).ok_or(EncoderError::Shape)? = v4;
+            *y5.get_mut(r).ok_or(EncoderError::Shape)? = v5;
+            *y6.get_mut(r).ok_or(EncoderError::Shape)? = v6;
+            *y7.get_mut(r).ok_or(EncoderError::Shape)? = v7;
+        }
+        t_base = t_end;
+    }
+    for (dt, out_row) in out_strips
+        .into_remainder()
+        .chunks_exact_mut(m.rows)
+        .enumerate()
+    {
+        let t = t_base.checked_add(dt).ok_or(EncoderError::Bound)?;
+        for (slot, src_row) in out_row.iter_mut().zip(row_major.chunks_exact(seq)) {
+            *slot = *src_row.get(t).ok_or(EncoderError::Shape)?;
+        }
+    }
+    Ok(())
+}
+
+/// Apply one Q8 matrix to a pre-quantized batch spread across `lanes`,
+/// producing bit-identical results to [`q8_linear_batch_lanes`].
+#[allow(
+    clippy::too_many_lines,
+    reason = "dispatches inline, single-token row-block, short-seq weight-row, and token-batched Q8 matmul"
+)]
+pub(crate) fn q8_linear_batch_prequant_lanes<K: Q8Kernels + ?Sized, L: Lanes<K>>(
+    k: &K,
+    m: &Q8Matrix,
+    batch: &PrequantBatch<'_>,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    lanes: &L,
+) -> Result<(), EncoderError> {
+    let (xq, x_scales, seq) = (batch.xq, batch.scales, batch.seq);
+    k.enter()?;
+    let expected_x = seq.checked_mul(m.cols).ok_or(EncoderError::Bound)?;
+    let expected_y = seq.checked_mul(m.rows).ok_or(EncoderError::Bound)?;
+    if xq.len() != expected_x || x_scales.len() != seq || out.len() != expected_y {
+        return Err(EncoderError::Shape);
+    }
+    check_bias(bias, m.rows)?;
+    if seq == 0 {
+        return Ok(());
+    }
+    if m.cols > Q8_COLS_MAX {
+        return Err(EncoderError::Bound);
+    }
+    let bias_of = |r: usize| -> Result<Option<f32>, EncoderError> {
+        bias.map(|b| b.get(r).copied().ok_or(EncoderError::Shape))
+            .transpose()
+    };
+    let total_macs = seq.saturating_mul(m.rows).saturating_mul(m.cols);
+    let weight_bytes = m.rows.saturating_mul(m.cols);
+    if lanes.width() == 1 || total_macs < MIN_PARALLEL_MACS {
+        let mut acc = Vec::new();
+        acc.try_reserve_exact(expected_y)
+            .map_err(|_| EncoderError::Resource)?;
+        acc.resize(expected_y, 0_i32);
+        k.q8_matmat_i32(m, xq, seq, &mut acc)?;
+        for ((out_row, acc_row), &x_scale) in out
+            .chunks_exact_mut(m.rows)
+            .zip(acc.chunks_exact(m.rows))
+            .zip(x_scales)
+        {
+            for (r, (slot, (sum, w_scale))) in out_row
+                .iter_mut()
+                .zip(acc_row.iter().zip(&m.scales))
+                .enumerate()
+            {
+                *slot = tail(*sum, x_scale, *w_scale, bias_of(r)?);
+            }
+        }
+    } else if seq == 1 && m.rows >= ROW_BLOCK.saturating_mul(2) {
+        let x_scale = *x_scales.first().ok_or(EncoderError::Shape)?;
+        lanes.run(k, out, ROW_BLOCK, |k, first, run| {
+            k.enter()?;
+            let start = first.checked_mul(ROW_BLOCK).ok_or(EncoderError::Bound)?;
+            let count = run.len();
+            let end = start.checked_add(count).ok_or(EncoderError::Bound)?;
+            let mut acc = Vec::new();
+            acc.try_reserve_exact(count)
+                .map_err(|_| EncoderError::Resource)?;
+            acc.resize(count, 0_i32);
+            k.q8_matmat_rows_i32(m, start, count, xq, 1, &mut acc)?;
+            let w_scales = m.scales.get(start..end).ok_or(EncoderError::Shape)?;
+            for (offset, ((slot, &sum), &w_scale)) in
+                run.iter_mut().zip(&acc).zip(w_scales).enumerate()
+            {
+                let r = start.checked_add(offset).ok_or(EncoderError::Bound)?;
+                *slot = tail(sum, x_scale, w_scale, bias_of(r)?);
+            }
+            Ok(())
+        })?;
+    } else if seq > 1
+        && seq < lanes.width().saturating_mul(8)
+        && m.rows >= ROW_BLOCK.saturating_mul(2)
+        && weight_bytes >= ROW_SPLIT_WEIGHT_BYTES_MIN
+    {
+        q8_linear_batch_by_weight_rows(k, m, batch, bias, out, lanes)?;
+    } else {
+        lanes.run(k, out, m.rows, |k, first, run| {
+            k.enter()?;
+            let tokens = run.len().checked_div(m.rows).ok_or(EncoderError::Shape)?;
+            let x_start = first.checked_mul(m.cols).ok_or(EncoderError::Bound)?;
+            let x_len = tokens.checked_mul(m.cols).ok_or(EncoderError::Bound)?;
+            let x_end = x_start.checked_add(x_len).ok_or(EncoderError::Bound)?;
+            let run_xq = xq.get(x_start..x_end).ok_or(EncoderError::Shape)?;
+            let s_end = first.checked_add(tokens).ok_or(EncoderError::Bound)?;
+            let run_scales = x_scales.get(first..s_end).ok_or(EncoderError::Shape)?;
+            let mut acc = Vec::new();
+            acc.try_reserve_exact(run.len())
+                .map_err(|_| EncoderError::Resource)?;
+            acc.resize(run.len(), 0_i32);
+            k.q8_matmat_i32(m, run_xq, tokens, &mut acc)?;
+            for ((out_row, acc_row), &x_scale) in run
+                .chunks_exact_mut(m.rows)
+                .zip(acc.chunks_exact(m.rows))
+                .zip(run_scales)
             {
                 for (r, (slot, (sum, w_scale))) in out_row
                     .iter_mut()
@@ -1320,6 +1725,24 @@ impl LinearLayer {
         exec: &E,
     ) -> Result<(), EncoderError> {
         self.forward_batch_lanes(k, xs, seq, out, &Spread(exec))
+    }
+
+    pub(crate) fn forward_batch_prequant_lanes<K: Q8Kernels + ?Sized, L: Lanes<K>>(
+        &self,
+        k: &K,
+        batch: &PrequantBatch<'_>,
+        fallback_xs: &[f32],
+        out: &mut [f32],
+        lanes: &L,
+    ) -> Result<(), EncoderError> {
+        match self {
+            LinearLayer::Q8 { matrix, bias } => {
+                q8_linear_batch_prequant_lanes(k, matrix, batch, bias.as_deref(), out, lanes)
+            }
+            LinearLayer::F32 { .. } => {
+                self.forward_batch_lanes(k, fallback_xs, batch.seq, out, lanes)
+            }
+        }
     }
 
     pub(crate) fn forward_batch_lanes<K: Q8Kernels + ?Sized, L: Lanes<K>>(

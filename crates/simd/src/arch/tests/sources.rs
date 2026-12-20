@@ -166,3 +166,33 @@ fn the_neon_kernels_are_compiled_with_neon_alone_and_name_only_baseline_integer_
     assert!(attention.contains("fn store4(c: &mut [f32; LANES], v: float32x4_t)"));
     assert!(!code.contains(".chunks(CHUNK)"));
 }
+
+#[test]
+fn the_neon_dotprod_kernels_are_compiled_with_neon_dotprod_and_name_only_sdot_integer_instructions()
+{
+    let source = include_str!("../q8_neon_dotprod.rs");
+    let code = code(source);
+    assert_eq!(
+        code.matches("#[target_feature(enable = \"neon,dotprod\")]")
+            .count(),
+        1,
+        "one macro carries the exact neon,dotprod feature pair"
+    );
+    assert_eq!(code.matches("target_feature").count(), 1);
+    for banned in [
+        "i8mm", "mmla", "usdot", "_f64", "vcvt", "vfma", "vfms", "vmla", "vmls", "fmla", "f64",
+        "_f32",
+    ] {
+        assert!(!code.contains(banned), "q8_neon_dotprod.rs names {banned}");
+    }
+    for needed in [
+        "sdot {acc:v}.4s, {x:v}.16b, {w:v}.16b",
+        "vld1q_s8",
+        "vaddvq_s32",
+    ] {
+        assert!(code.contains(needed), "q8_neon_dotprod.rs lacks {needed}");
+    }
+    assert_eq!(code.matches("vld1q_s8(").count(), 1);
+    assert_eq!(code.matches(".as_ptr()").count(), 1);
+    assert!(!code.contains(".chunks(CHUNK)"));
+}

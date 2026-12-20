@@ -793,6 +793,41 @@ impl Q8Kernels for Avx512Q8 {
         Ok(())
     }
 
+    fn q8_matmat_rows_i32(
+        &self,
+        m: &Q8Matrix,
+        row_start: usize,
+        row_count: usize,
+        xq: &[i8],
+        seq: usize,
+        acc: &mut [i32],
+    ) -> Result<(), EncoderError> {
+        let cols = m.cols();
+        let row_end = row_start
+            .checked_add(row_count)
+            .ok_or(EncoderError::Bound)?;
+        if row_end > m.rows() {
+            return Err(EncoderError::Shape);
+        }
+        let expected_x = seq.checked_mul(cols).ok_or(EncoderError::Bound)?;
+        let expected_y = seq.checked_mul(row_count).ok_or(EncoderError::Bound)?;
+        if xq.len() != expected_x || acc.len() != expected_y {
+            return Err(EncoderError::Shape);
+        }
+        if cols > Q8_COLS_MAX {
+            return Err(EncoderError::Bound);
+        }
+        if seq == 0 || row_count == 0 {
+            return Ok(());
+        }
+        let w_start = row_start.checked_mul(cols).ok_or(EncoderError::Bound)?;
+        let w_end = row_end.checked_mul(cols).ok_or(EncoderError::Bound)?;
+        let sub_w = m.weights().get(w_start..w_end).ok_or(EncoderError::Shape)?;
+        // SAFETY: admitted (see above); row range, sub-slice length, and bounds checked.
+        unsafe { matmat_bw(sub_w, row_count, cols, xq, seq, acc) };
+        Ok(())
+    }
+
     fn attn_scores_head(
         &self,
         q: &[f32],

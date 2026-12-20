@@ -17,6 +17,12 @@ use redeye_model::quant_i8::{Q8Kernels, Q8Matrix, ScalarQ8};
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use redeye_model::refusal::Refusal;
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_feature = "dotprod"
+))]
+use crate::NeonDotProdQ8;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use crate::NeonQ8;
 use crate::dispatch::{self, CpuWords};
@@ -35,6 +41,13 @@ pub enum BestQ8 {
     /// AVX2 without AVX-512 ([`dispatch::AVX2_REQUIREMENTS`]).
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Avx2(Avx2Q8),
+    /// Arm64 NEON + `FEAT_DotProd` (`sdot`), from the target itself.
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_feature = "dotprod"
+    ))]
+    NeonDotProd(NeonDotProdQ8),
     /// Baseline arm64 NEON, from the target itself.
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     Neon(NeonQ8),
@@ -99,6 +112,17 @@ impl BestQ8 {
         Avx512VnniQ8::new().map(BestQ8::Avx512Vnni)
     }
 
+    /// Construct the arm64 NEON + `FEAT_DotProd` (`sdot`) backend.
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_feature = "dotprod"
+    ))]
+    #[must_use]
+    pub const fn neon_dotprod() -> BestQ8 {
+        BestQ8::NeonDotProd(NeonDotProdQ8::new())
+    }
+
     /// Construct the baseline arm64 NEON backend.
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     #[must_use]
@@ -107,7 +131,7 @@ impl BestQ8 {
     }
 
     /// The short canonical name of this backend (`"avx512-vnni"`, `"avx512"`,
-    /// `"avx2"`, `"neon"`, or `"scalar"`), matching [`crate::backends`].
+    /// `"avx2"`, `"neon-dotprod"`, `"neon"`, or `"scalar"`), matching [`crate::backends`].
     #[must_use]
     pub const fn backend_name(&self) -> &'static str {
         match self {
@@ -117,15 +141,36 @@ impl BestQ8 {
             BestQ8::Avx512(_) => "avx512",
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             BestQ8::Avx2(_) => "avx2",
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_feature = "dotprod"
+            ))]
+            BestQ8::NeonDotProd(_) => "neon-dotprod",
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             BestQ8::Neon(_) => "neon",
             BestQ8::Scalar(_) => "scalar",
         }
     }
 
+    /// The backend when no x86 SIMD backend is admitted: NEON `dotprod` when
+    /// the target baseline has it, else baseline NEON.
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_feature = "dotprod"
+    ))]
+    fn baseline() -> BestQ8 {
+        BestQ8::NeonDotProd(NeonDotProdQ8::new())
+    }
+
     /// The backend when no x86 SIMD backend is admitted: NEON where the
     /// target has it.
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(target_feature = "dotprod")
+    ))]
     fn baseline() -> BestQ8 {
         BestQ8::Neon(NeonQ8::new())
     }
@@ -163,6 +208,12 @@ impl BestQ8 {
             BestQ8::Avx512(k) => k,
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             BestQ8::Avx2(k) => k,
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_feature = "dotprod"
+            ))]
+            BestQ8::NeonDotProd(k) => k,
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             BestQ8::Neon(k) => k,
             BestQ8::Scalar(k) => k,
@@ -188,6 +239,12 @@ impl Q8Kernels for BestQ8 {
             BestQ8::Avx512(k) => k.enter(),
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             BestQ8::Avx2(k) => k.enter(),
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_feature = "dotprod"
+            ))]
+            BestQ8::NeonDotProd(k) => k.enter(),
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             BestQ8::Neon(k) => k.enter(),
         }
@@ -234,6 +291,19 @@ impl Q8Kernels for BestQ8 {
         acc: &mut [i32],
     ) -> Result<(), EncoderError> {
         self.kernels().q8_matmat_i32(m, xq, seq, acc)
+    }
+
+    fn q8_matmat_rows_i32(
+        &self,
+        m: &Q8Matrix,
+        row_start: usize,
+        row_count: usize,
+        xq: &[i8],
+        seq: usize,
+        acc: &mut [i32],
+    ) -> Result<(), EncoderError> {
+        self.kernels()
+            .q8_matmat_rows_i32(m, row_start, row_count, xq, seq, acc)
     }
 
     fn silu_mul_slice(&self, gate: &mut [f32], up: &[f32]) -> Result<(), EncoderError> {

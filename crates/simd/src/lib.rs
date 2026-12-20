@@ -19,6 +19,12 @@ mod q8_auto;
 
 use redeye_model::quant_i8::Q8Kernels;
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_feature = "dotprod"
+))]
+pub use arch::NeonDotProdQ8;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub use arch::NeonQ8;
 pub use arch::dispatch;

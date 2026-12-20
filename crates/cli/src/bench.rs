@@ -44,6 +44,8 @@ pub(crate) fn available_backends() -> Vec<BestQ8> {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         out.push(BestQ8::neon());
+        #[cfg(target_feature = "dotprod")]
+        out.push(BestQ8::neon_dotprod());
     }
     out
 }
@@ -92,6 +94,12 @@ pub(crate) fn select_backend(name: &str) -> Result<BestQ8, String> {
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         "neon" | "neon-q8" => Ok(BestQ8::neon()),
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_feature = "dotprod"
+        ))]
+        "neon-dotprod" | "neondot-q8" => Ok(BestQ8::neon_dotprod()),
         other if BACKEND_SPELLINGS.contains(&other) => Err(format!(
             "backend `{other}` is not built for this target ({})",
             std::env::consts::ARCH

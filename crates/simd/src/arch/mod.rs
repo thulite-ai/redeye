@@ -22,6 +22,12 @@ pub(crate) mod q8_avx512_elem;
 pub(crate) mod q8_avx512_vnni;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) mod q8_neon;
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_feature = "dotprod"
+))]
+pub(crate) mod q8_neon_dotprod;
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub use q8_avx2::Avx2Q8;
@@ -31,6 +37,12 @@ pub use q8_avx512::Avx512Q8;
 pub use q8_avx512_vnni::Avx512VnniQ8;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub use q8_neon::NeonQ8;
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_feature = "dotprod"
+))]
+pub use q8_neon_dotprod::NeonDotProdQ8;
 
 #[cfg(test)]
 mod tests;
@@ -40,7 +52,19 @@ mod tests;
 pub const NAMES: &[&str] = &["scalar", "avx2", "avx512", "avx512-vnni"];
 
 /// Every backend name this build carries, the scalar first.
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_feature = "dotprod"
+))]
+pub const NAMES: &[&str] = &["scalar", "neon", "neon-dotprod"];
+
+/// Every backend name this build carries, the scalar first.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    not(target_feature = "dotprod")
+))]
 pub const NAMES: &[&str] = &["scalar", "neon"];
 
 /// Every backend name this build carries, the scalar first.
@@ -59,8 +83,18 @@ const TAG_AVX2: u8 = 2;
 const TAG_AVX512: u8 = 3;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 const TAG_AVX512_VNNI: u8 = 4;
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    not(target_feature = "dotprod")
+))]
 const TAG_NEON: u8 = 5;
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_feature = "dotprod"
+))]
+const TAG_NEON_DOTPROD: u8 = 6;
 
 static DETECTED: AtomicU8 = AtomicU8::new(TAG_UNINIT);
 
@@ -77,7 +111,19 @@ fn probe_tag() -> u8 {
             return TAG_AVX2;
         }
     }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_feature = "dotprod"
+    ))]
+    {
+        TAG_NEON_DOTPROD
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(target_feature = "dotprod")
+    ))]
     {
         TAG_NEON
     }
@@ -131,7 +177,20 @@ pub(crate) fn select() -> &'static dyn Q8Kernels {
                 Avx2Q8::from_admitted(unsafe { dispatch::AdmittedAvx2::assume_admitted() });
             &BACKEND
         }
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_feature = "dotprod"
+        ))]
+        TAG_NEON_DOTPROD => {
+            static BACKEND: NeonDotProdQ8 = NeonDotProdQ8::new();
+            &BACKEND
+        }
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(target_feature = "dotprod")
+        ))]
         TAG_NEON => {
             static BACKEND: NeonQ8 = NeonQ8::new();
             &BACKEND
@@ -151,7 +210,17 @@ pub(crate) fn active_backend_name() -> &'static str {
         TAG_AVX512 => "avx512",
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         TAG_AVX2 => "avx2",
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_feature = "dotprod"
+        ))]
+        TAG_NEON_DOTPROD => "neon-dotprod",
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(target_feature = "dotprod")
+        ))]
         TAG_NEON => "neon",
         _ => "scalar",
     }

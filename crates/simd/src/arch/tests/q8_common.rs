@@ -135,6 +135,23 @@ pub(super) fn check_refusals<K: Q8Kernels + ?Sized>(k: &K) {
         Err(EncoderError::Shape)
     );
     assert_eq!(k.q8_matmat_i32(&m, &[1; 14], 2, &mut ok_out), Ok(()));
+    // Row-sliced batched matrix-matrix refusals.
+    assert_eq!(
+        k.q8_matmat_rows_i32(&m, 4, 2, &[1; 14], 2, &mut [0; 4]),
+        Err(EncoderError::Shape)
+    );
+    assert_eq!(
+        k.q8_matmat_rows_i32(&m, 1, 3, &[1; 14], 2, &mut [0; 5]),
+        Err(EncoderError::Shape)
+    );
+    assert_eq!(
+        k.q8_matmat_rows_i32(&m, 1, 3, &[1; 13], 2, &mut [0; 6]),
+        Err(EncoderError::Shape)
+    );
+    assert_eq!(
+        k.q8_matmat_rows_i32(&m, 1, 3, &[1; 14], 2, &mut [0; 6]),
+        Ok(())
+    );
 }
 
 /// `k`'s matrix-vector sums and its whole Q8 layer are the scalar's over
@@ -197,7 +214,7 @@ pub(super) fn check_matvec<K: Q8Kernels + ?Sized>(k: &K, seed: u64, row_counts: 
 /// against `ScalarQ8` across every 4x4 tile remainder and chunk tail.
 pub(super) fn check_matmat<K: Q8Kernels + ?Sized>(k: &K, seed: u64) {
     let mut d = Draw::new(seed);
-    for seq in [0_usize, 1, 2, 3, 4, 5, 7, 8, 9] {
+    for seq in [0_usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16] {
         for rows in [1_usize, 2, 3, 4, 5, 7, 9] {
             for cols in [1_usize, 15, 63, 64, 65, 127, 128, 129] {
                 let w = q8_bytes(&mut d, rows * cols);
@@ -209,6 +226,31 @@ pub(super) fn check_matmat<K: Q8Kernels + ?Sized>(k: &K, seed: u64) {
                 k.q8_matmat_i32(&m, &xq, seq, &mut got).unwrap();
                 ScalarQ8.q8_matmat_i32(&m, &xq, seq, &mut want).unwrap();
                 assert_eq!(got, want, "seq={seq} rows={rows} cols={cols}");
+            }
+        }
+    }
+    // Row-sliced `q8_matmat_rows_i32` across aligned/unaligned starts, counts, and 6x4/4x4/4x1 tails.
+    for (rows, cols) in [(17_usize, 65_usize), (32, 129)] {
+        let w = q8_bytes(&mut d, rows * cols);
+        let scales = vec![0.02_f32; rows];
+        let m = Q8Matrix::from_parts(w, scales, rows, cols).unwrap();
+        for seq in [0_usize, 1, 4, 5, 6, 10, 16] {
+            let xq = q8_bytes(&mut d, seq * cols);
+            for (row_start, row_count) in [(0, 0), (0, 4), (4, 8), (3, 7), (rows - 1, 1)] {
+                if row_start + row_count > rows {
+                    continue;
+                }
+                let mut got = vec![i32::MIN; seq * row_count];
+                let mut want = vec![i32::MIN; seq * row_count];
+                k.q8_matmat_rows_i32(&m, row_start, row_count, &xq, seq, &mut got)
+                    .unwrap();
+                ScalarQ8
+                    .q8_matmat_rows_i32(&m, row_start, row_count, &xq, seq, &mut want)
+                    .unwrap();
+                assert_eq!(
+                    got, want,
+                    "matmat_rows seq={seq} start={row_start} count={row_count} cols={cols}"
+                );
             }
         }
     }
@@ -290,5 +332,19 @@ impl<K: Q8Kernels> Q8Kernels for Counted<K> {
     ) -> Result<(), EncoderError> {
         self.calls.set(self.calls.get() + 1);
         self.inner.q8_matmat_i32(m, xq, seq, acc)
+    }
+
+    fn q8_matmat_rows_i32(
+        &self,
+        m: &Q8Matrix,
+        row_start: usize,
+        row_count: usize,
+        xq: &[i8],
+        seq: usize,
+        acc: &mut [i32],
+    ) -> Result<(), EncoderError> {
+        self.calls.set(self.calls.get() + 1);
+        self.inner
+            .q8_matmat_rows_i32(m, row_start, row_count, xq, seq, acc)
     }
 }

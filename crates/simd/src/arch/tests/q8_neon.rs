@@ -49,6 +49,15 @@ fn neon_matvec_and_q8_linear_are_the_scalars_over_every_tile_remainder() {
     let rows: Vec<usize> = (1..=17).chain([64, 768]).collect();
     check_matvec(&NeonQ8::new(), 0x0956_0002, &rows);
     check_matmat(&NeonQ8::new(), 0x0956_0006);
+    #[cfg(target_feature = "dotprod")]
+    {
+        let dot_k = crate::NeonDotProdQ8::new();
+        assert_eq!(dot_k.name(), "neondot-q8");
+        check_dot(&dot_k, 0x0956_0101);
+        check_refusals(&dot_k);
+        check_matvec(&dot_k, 0x0956_0102, &rows);
+        check_matmat(&dot_k, 0x0956_0106);
+    }
 }
 
 #[test]

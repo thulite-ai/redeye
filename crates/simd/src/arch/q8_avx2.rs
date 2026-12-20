@@ -89,6 +89,9 @@ pub(crate) const CHUNK: usize = 32;
 /// Rows of the weight matrix multiplied against one pass over `xq`.
 pub(crate) const TILE: usize = 4;
 
+/// Token tile size for 4x2 register-tiled AVX2 `matmat` (8 YMM accumulators).
+const TOK_TILE: usize = 2;
+
 /// The one feature every kernel is compiled with; dispatch checks it (and
 /// what Rust implies by it) before any kernel is called.
 macro_rules! kernel {
@@ -245,6 +248,154 @@ kernel! {
         }
         for (slot, row) in left_acc.iter_mut().zip(left_rows) {
             *slot = dot(xq, row);
+        }
+    }
+}
+
+kernel! {
+    /// Multiply four weight rows against two input tokens (8 YMM accumulators,
+    /// zero spills in 16 YMMs), widening each 32-byte weight chunk once for
+    /// both tokens.
+    fn matmat_tile4x2(
+        w_rows: [&[i8]; TILE],
+        toks: [&[i8]; TOK_TILE],
+        out_rows: [&mut [i32]; TOK_TILE],
+    ) {
+        let [r0, r1, r2, r3] = w_rows;
+        let [t0, t1] = toks;
+        let [o0, o1] = out_rows;
+
+        let wc0 = r0.chunks_exact(CHUNK);
+        let wc1 = r1.chunks_exact(CHUNK);
+        let wc2 = r2.chunks_exact(CHUNK);
+        let wc3 = r3.chunks_exact(CHUNK);
+        let tc0 = t0.chunks_exact(CHUNK);
+        let tc1 = t1.chunks_exact(CHUNK);
+
+        let wr = [
+            wc0.remainder(),
+            wc1.remainder(),
+            wc2.remainder(),
+            wc3.remainder(),
+        ];
+        let tr = [tc0.remainder(), tc1.remainder()];
+
+        let mut a0 = [_mm256_setzero_si256(); TILE];
+        let mut a1 = [_mm256_setzero_si256(); TILE];
+
+        let w_iter = wc0.zip(wc1).zip(wc2).zip(wc3);
+        let t_iter = tc0.zip(tc1);
+        for ((((c0, c1), c2), c3), (k0, k1)) in w_iter.zip(t_iter) {
+            // SAFETY: every iterator is `chunks_exact(CHUNK)` so every slice is 32 bytes.
+            let (x0, x1) = unsafe { (widen(load(k0)), widen(load(k1))) };
+            for (ri, wc) in [c0, c1, c2, c3].into_iter().enumerate() {
+                // SAFETY: `wc` is 32 bytes from `chunks_exact(CHUNK)`.
+                let (w_lo, w_hi) = widen(unsafe { load(wc) });
+                if let Some(acc) = a0.get_mut(ri) {
+                    let lo = _mm256_madd_epi16(x0.0, w_lo);
+                    let hi = _mm256_madd_epi16(x0.1, w_hi);
+                    *acc = _mm256_add_epi32(_mm256_add_epi32(*acc, lo), hi);
+                }
+                if let Some(acc) = a1.get_mut(ri) {
+                    let lo = _mm256_madd_epi16(x1.0, w_lo);
+                    let hi = _mm256_madd_epi16(x1.1, w_hi);
+                    *acc = _mm256_add_epi32(_mm256_add_epi32(*acc, lo), hi);
+                }
+            }
+        }
+
+        for ((dst, acc), xt) in [(o0, a0), (o1, a1)].into_iter().zip(tr) {
+            if let Some(quad) = dst.first_chunk_mut::<TILE>() {
+                *quad = [
+                    hsum8(acc[0]).wrapping_add(tail(xt, wr[0])),
+                    hsum8(acc[1]).wrapping_add(tail(xt, wr[1])),
+                    hsum8(acc[2]).wrapping_add(tail(xt, wr[2])),
+                    hsum8(acc[3]).wrapping_add(tail(xt, wr[3])),
+                ];
+            }
+        }
+    }
+}
+
+kernel! {
+    /// 4x2 register-tiled AVX2 batched GEMM streaming each 4-row weight tile
+    /// once across all `seq` tokens in pairs.
+    pub(crate) fn matmat(
+        weights: &[i8],
+        rows: usize,
+        cols: usize,
+        xq: &[i8],
+        seq: usize,
+        acc: &mut [i32],
+    ) {
+        if seq == 0 || rows == 0 || cols == 0 {
+            return;
+        }
+        if seq == 1 {
+            matvec(weights, cols, xq, acc);
+            return;
+        }
+        let Some(tile_len) = cols.checked_mul(TILE) else {
+            return;
+        };
+        let Some(tok_in_tile) = cols.checked_mul(TOK_TILE) else {
+            return;
+        };
+        let Some(tok_out_tile) = rows.checked_mul(TOK_TILE) else {
+            return;
+        };
+        let blocks = weights.chunks_exact(tile_len);
+        let rem_rows = blocks.remainder();
+        let mut r_base = 0_usize;
+
+        for block in blocks {
+            let mut four = block.chunks_exact(cols);
+            let (Some(r0), Some(r1), Some(r2), Some(r3)) =
+                (four.next(), four.next(), four.next(), four.next())
+            else {
+                continue;
+            };
+            let w_rows = [r0, r1, r2, r3];
+
+            let mut x_tiles = xq.chunks_exact(tok_in_tile);
+            let mut y_tiles = acc.chunks_exact_mut(tok_out_tile);
+            for (x_pair, y_pair) in (&mut x_tiles).zip(&mut y_tiles) {
+                let mut xt = x_pair.chunks_exact(cols);
+                let mut yt = y_pair.chunks_exact_mut(rows);
+                let (Some(t0), Some(t1)) = (xt.next(), xt.next()) else {
+                    continue;
+                };
+                let (Some(y0), Some(y1)) = (yt.next(), yt.next()) else {
+                    continue;
+                };
+                let (Some(o0), Some(o1)) = (y0.get_mut(r_base..), y1.get_mut(r_base..)) else {
+                    continue;
+                };
+                matmat_tile4x2(w_rows, [t0, t1], [o0, o1]);
+            }
+
+            for (tok, y_row) in x_tiles
+                .remainder()
+                .chunks_exact(cols)
+                .zip(y_tiles.into_remainder().chunks_exact_mut(rows))
+            {
+                if let Some(quad) = y_row
+                    .get_mut(r_base..)
+                    .and_then(<[i32]>::first_chunk_mut::<TILE>)
+                {
+                    *quad = dot4(tok, w_rows);
+                }
+            }
+            r_base = r_base.saturating_add(TILE);
+        }
+
+        for row in rem_rows.chunks_exact(cols) {
+            for (tok, y_row) in xq.chunks_exact(cols).zip(acc.chunks_exact_mut(rows)) {
+                if let Some(slot) = y_row.get_mut(r_base) {
+                    *slot = dot(tok, row);
+                }
+            }
+            r_base = r_base.saturating_add(1);
         }
     }
 }
@@ -517,6 +668,67 @@ impl Q8Kernels for Avx2Q8 {
         // SAFETY: admitted (see above); `xq` is `cols <= Q8_COLS_MAX` long,
         // `weights` is `rows * cols` and `acc` is `rows`, all checked.
         unsafe { matvec(m.weights(), m.cols(), xq, acc) };
+        Ok(())
+    }
+
+    fn q8_matmat_i32(
+        &self,
+        m: &Q8Matrix,
+        xq: &[i8],
+        seq: usize,
+        acc: &mut [i32],
+    ) -> Result<(), EncoderError> {
+        let cols = m.cols();
+        let rows = m.rows();
+        let expected_x = seq.checked_mul(cols).ok_or(EncoderError::Bound)?;
+        let expected_y = seq.checked_mul(rows).ok_or(EncoderError::Bound)?;
+        if xq.len() != expected_x || acc.len() != expected_y {
+            return Err(EncoderError::Shape);
+        }
+        if cols > Q8_COLS_MAX {
+            return Err(EncoderError::Bound);
+        }
+        if Some(m.weights().len()) != rows.checked_mul(cols) {
+            return Err(EncoderError::Shape);
+        }
+        // SAFETY: admitted (see above); all shapes, multiplication bounds,
+        // and Q8_COLS_MAX checked above.
+        unsafe { matmat(m.weights(), rows, cols, xq, seq, acc) };
+        Ok(())
+    }
+
+    fn q8_matmat_rows_i32(
+        &self,
+        m: &Q8Matrix,
+        row_start: usize,
+        row_count: usize,
+        xq: &[i8],
+        seq: usize,
+        acc: &mut [i32],
+    ) -> Result<(), EncoderError> {
+        let cols = m.cols();
+        let row_end = row_start
+            .checked_add(row_count)
+            .ok_or(EncoderError::Bound)?;
+        if row_end > m.rows() {
+            return Err(EncoderError::Shape);
+        }
+        let expected_x = seq.checked_mul(cols).ok_or(EncoderError::Bound)?;
+        let expected_y = seq.checked_mul(row_count).ok_or(EncoderError::Bound)?;
+        if xq.len() != expected_x || acc.len() != expected_y {
+            return Err(EncoderError::Shape);
+        }
+        if cols > Q8_COLS_MAX {
+            return Err(EncoderError::Bound);
+        }
+        if seq == 0 || row_count == 0 {
+            return Ok(());
+        }
+        let w_start = row_start.checked_mul(cols).ok_or(EncoderError::Bound)?;
+        let w_end = row_end.checked_mul(cols).ok_or(EncoderError::Bound)?;
+        let sub_w = m.weights().get(w_start..w_end).ok_or(EncoderError::Shape)?;
+        // SAFETY: admitted (see above); row range, sub-slice length, and bounds checked.
+        unsafe { matmat(sub_w, row_count, cols, xq, seq, acc) };
         Ok(())
     }
 
