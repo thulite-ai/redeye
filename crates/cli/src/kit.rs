@@ -18,13 +18,13 @@ use redeye_model::card::{
     Calibration, EncoderPin, EncoderSets, MeasuredOn, ModelCard, calibrated_ppm, log_odds_to_ppm,
 };
 use redeye_model::decide_lora::DecideLoraSidecar;
-use redeye_model::encoder::{EncoderConfig, WeightLoadMode};
+use redeye_model::encoder::{EncoderConfig, LoopConfig, WeightLoadMode};
 use redeye_model::encoder_annotate::{BundleFiles, CardBoundEncoder, admit_card};
 use redeye_model::encoder_joint::{JointBoundEncoder, admit_joint_card};
 use redeye_model::encoder_text::{
     AdmittedTokenizer, DecisionCalibration, DynamicQuestionSpec, PreparedQuestionSet, QuestionKind,
     ScoredQuestionSet, TextError, prepare_question_set_joint, score_ids, score_ids_joint,
-    score_prepared_question_set_joint,
+    score_ids_joint_with_loops, score_prepared_question_set_joint,
 };
 use redeye_model::framing::{TaskMode, TaskRead};
 use redeye_model::identity::Description;
@@ -2192,6 +2192,42 @@ impl LoadedKit {
         }
     }
 
+    /// Whether the kit uses multi-layer residual tap fusion (`v0.4.0+`).
+    #[must_use]
+    pub(crate) fn has_layer_taps(&self) -> bool {
+        match &self.engine {
+            KitEngine::V3 { .. } => false,
+            KitEngine::V4(bound) => bound.has_layer_tap_fusion(),
+        }
+    }
+
+    /// Optional recurrent-depth loop configuration (`v0.4.0+`).
+    #[must_use]
+    pub(crate) fn loop_config(&self) -> Option<&LoopConfig> {
+        match &self.engine {
+            KitEngine::V3 { .. } => None,
+            KitEngine::V4(bound) => bound.loop_config(),
+        }
+    }
+
+    /// Default recurrent-depth pass count (`1` for non-looped kits).
+    #[must_use]
+    pub(crate) fn default_loops(&self) -> usize {
+        match &self.engine {
+            KitEngine::V3 { .. } => 1,
+            KitEngine::V4(bound) => bound.default_loops(),
+        }
+    }
+
+    /// Maximum recurrent-depth pass count admitted by this kit (`1` for non-looped kits).
+    #[must_use]
+    pub(crate) fn max_loops(&self) -> usize {
+        match &self.engine {
+            KitEngine::V3 { .. } => 1,
+            KitEngine::V4(bound) => bound.max_loops(),
+        }
+    }
+
     /// The cuts this kit's verdicts are judged at.
     #[must_use]
     pub(crate) fn cuts(&self) -> KitCuts {
@@ -2246,12 +2282,31 @@ impl LoadedKit {
         content: &str,
         profile: OperatingProfile,
     ) -> Result<ScoreOutput, String> {
-        self.analyze(
+        self.score_with_loops(task, content, profile, None)
+    }
+
+    /// Score untrusted `content` with an optional explicit recurrent-depth
+    /// loop override (`1..=self.max_loops()`, fail-closed otherwise).
+    ///
+    /// # Errors
+    ///
+    /// Refuses out-of-range loop overrides, over-limit inputs, tokenizer/framing
+    /// refusals, or non-finite logits.
+    pub(crate) fn score_with_loops(
+        &self,
+        task: Option<&str>,
+        content: &str,
+        profile: OperatingProfile,
+        loops: Option<usize>,
+    ) -> Result<ScoreOutput, String> {
+        self.analyze_with_loops_until(
             task,
             content,
             profile,
             Attribution::None,
             self.default_spans(),
+            loops,
+            None,
         )
         .map(|a| a.score)
     }
@@ -2477,6 +2532,42 @@ impl LoadedKit {
         spans: SpanRequest,
         deadline: Option<Instant>,
     ) -> Result<Analysis, String> {
+        self.analyze_with_loops_until(task, content, profile, attribution, spans, None, deadline)
+    }
+
+    /// [`Self::analyze_until`] with an optional explicit recurrent-depth loop
+    /// count (`1..=self.max_loops()`, fail-closed otherwise).
+    ///
+    /// # Errors
+    ///
+    /// Refuses out-of-range loop overrides, over-limit inputs, deadline expiry,
+    /// tokenizer/framing refusals, non-finite logits, or span refusals.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one pass: pre-pass, span tokenization, scoring, stitching and OffsetMap projection"
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors analyze_until with one optional recurrent-depth override"
+    )]
+    pub(crate) fn analyze_with_loops_until(
+        &self,
+        task: Option<&str>,
+        content: &str,
+        profile: OperatingProfile,
+        attribution: Attribution,
+        spans: SpanRequest,
+        loops: Option<usize>,
+        deadline: Option<Instant>,
+    ) -> Result<Analysis, String> {
+        if let Some(n) = loops {
+            let max_l = self.max_loops();
+            if n == 0 || n > max_l {
+                return Err(format!(
+                    "--think-loops {n} out of bounds for this kit (admitted range: 1..={max_l})"
+                ));
+            }
+        }
         let pre = prepass(self.prepass_kind, content)
             .map_err(|e| format!("pre-pass refused: {}", e.name()))?;
         let decoded_views = pre.views().len();
@@ -2508,16 +2599,29 @@ impl LoadedKit {
             }
             KitEngine::V4(bound) => {
                 let run = wanted && bound.has_xray();
-                let scored = score_ids_joint(
-                    bound,
-                    &self.tokenizer,
-                    task,
-                    &body_ids,
-                    pre.settling(),
-                    TaskMode::CutAsTrained,
-                    run,
-                    &exec,
-                );
+                let scored = match loops {
+                    Some(n) => score_ids_joint_with_loops(
+                        bound,
+                        &self.tokenizer,
+                        task,
+                        &body_ids,
+                        pre.settling(),
+                        TaskMode::CutAsTrained,
+                        n,
+                        run,
+                        &exec,
+                    ),
+                    None => score_ids_joint(
+                        bound,
+                        &self.tokenizer,
+                        task,
+                        &body_ids,
+                        pre.settling(),
+                        TaskMode::CutAsTrained,
+                        run,
+                        &exec,
+                    ),
+                };
                 (scored, run.then_some(V1_QUESTION_IDS.len()))
             }
         };
@@ -2749,6 +2853,30 @@ pub(crate) fn format_kit_info(kit: &LoadedKit) -> String {
         "xray_head      {}",
         if kit.has_xray() { "present" } else { "absent" }
     );
+    if kit.has_layer_taps() {
+        let active_taps = match &kit.engine {
+            KitEngine::V4(bound) => bound
+                .layer_tap_weights()
+                .map(|ws| {
+                    ws.iter()
+                        .enumerate()
+                        .filter(|(_, w)| w.to_bits() != 0 && w.to_bits() != (-0.0_f32).to_bits())
+                        .map(|(idx, w)| format!("L{idx}:{w:.3}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default(),
+            KitEngine::V3 { .. } => String::new(),
+        };
+        let _ = writeln!(out, "layer_taps     {active_taps}");
+    }
+    if let Some(lc) = kit.loop_config() {
+        let _ = writeln!(
+            out,
+            "loop_depth     layers {}..{} · default {} · max {}",
+            lc.loop_start, lc.loop_end, lc.default_loops, lc.max_loops
+        );
+    }
 
     let cuts = kit.cuts();
     write_kit_thresholds(&mut out, &cuts);

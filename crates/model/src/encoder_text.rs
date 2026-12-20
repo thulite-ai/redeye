@@ -1654,6 +1654,210 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
     })
 }
 
+/// Per-question order-invariance diagnostic produced by [`merge_order_verified_decisions`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrderCheck {
+    /// Whether forward and reversed option orderings agreed on the winning option.
+    pub order_consistent: bool,
+    /// Maximum absolute probability shift across options between forward and reversed passes.
+    pub max_prob_delta: f32,
+}
+
+/// Merge a forward-ordered [`ScoredQuestionSet`] and its reversed-option-order
+/// counterpart into a symmetric, position-debiased [`ScoredQuestionSet`].
+///
+/// For each question with `K` options, option `i` receives the exact binary32
+/// midpoint `0.5 * (fwd_logit[i] + rev_logit[K - 1 - i])`, re-normalized via
+/// certified `#![no_std]` softmax at `cal.temperature`. Whenever forward and
+/// reversed argmax winners disagree (`!order_consistent`), the question fails
+/// closed with [`DecisionVerdict::Abstain`] and
+/// `abstain_reason = Some("order_inconsistent")`.
+///
+/// # Errors
+///
+/// `TextError::Shape` on mismatched question/option counts or invalid
+/// calibration (`temperature < 1.0`, non-finite thresholds); `TextError::Encoder`
+/// on non-finite logits or allocation failure.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single certified binary32 symmetric merge and recalibration pass"
+)]
+pub fn merge_order_verified_decisions(
+    fwd: &ScoredQuestionSet,
+    rev: &ScoredQuestionSet,
+    specs: &[DynamicQuestionSpec<'_>],
+    cal: DecisionCalibration,
+) -> Result<(ScoredQuestionSet, Vec<OrderCheck>), TextError> {
+    if !cal.temperature.is_finite() || cal.temperature < 1.0 {
+        return Err(TextError::Shape);
+    }
+    if let Some(thr) = cal.abstain_below
+        && (!thr.is_finite() || !(0.0..=1.0).contains(&thr))
+    {
+        return Err(TextError::Shape);
+    }
+    if let Some(thr) = cal.min_margin
+        && (!thr.is_finite() || !(0.0..=1.0).contains(&thr))
+    {
+        return Err(TextError::Shape);
+    }
+    if fwd.decisions.len() != rev.decisions.len() || fwd.decisions.len() != specs.len() {
+        return Err(TextError::Shape);
+    }
+
+    let settling = if fwd.settling == Settling::Unsettled || rev.settling == Settling::Unsettled {
+        Settling::Unsettled
+    } else {
+        Settling::Settled
+    };
+
+    let mut decisions = Vec::new();
+    decisions
+        .try_reserve_exact(specs.len())
+        .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+    let mut checks = Vec::new();
+    checks
+        .try_reserve_exact(specs.len())
+        .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+    let mut any_abstained = false;
+
+    for ((fd, rd), spec) in fwd.decisions.iter().zip(&rev.decisions).zip(specs) {
+        let k = spec.options.len();
+        if fd.logits.len() != k
+            || rd.logits.len() != k
+            || fd.probabilities.len() != k
+            || rd.probabilities.len() != k
+            || k < 2
+        {
+            return Err(TextError::Shape);
+        }
+
+        let mapped_rev_winner = k.saturating_sub(1).saturating_sub(rd.winner);
+        let order_consistent = fd.winner == mapped_rev_winner;
+        let mut max_prob_delta = 0.0_f32;
+        let mut logits = Vec::new();
+        logits
+            .try_reserve_exact(k)
+            .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+        let mut calibrated_logits = Vec::new();
+        calibrated_logits
+            .try_reserve_exact(k)
+            .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+
+        for i in 0..k {
+            let ri = k.saturating_sub(1).saturating_sub(i);
+            let fl = fd.logits.get(i).copied().ok_or(TextError::Shape)?;
+            let rl = rd.logits.get(ri).copied().ok_or(TextError::Shape)?;
+            let fp = fd.probabilities.get(i).copied().ok_or(TextError::Shape)?;
+            let rp = rd.probabilities.get(ri).copied().ok_or(TextError::Shape)?;
+            let delta = (fp - rp).abs();
+            if !delta.is_finite() {
+                return Err(TextError::Encoder(EncoderError::Nonfinite));
+            }
+            if delta > max_prob_delta {
+                max_prob_delta = delta;
+            }
+            let sym = f32::midpoint(fl, rl);
+            let cal_l = sym / cal.temperature;
+            if !sym.is_finite() || !cal_l.is_finite() {
+                return Err(TextError::Encoder(EncoderError::Nonfinite));
+            }
+            logits.push(sym);
+            calibrated_logits.push(cal_l);
+        }
+
+        let mut probabilities = Vec::new();
+        probabilities
+            .try_reserve_exact(k)
+            .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+        probabilities.extend_from_slice(&calibrated_logits);
+        ops::softmax(&mut probabilities)
+            .map_err(|_| TextError::Encoder(EncoderError::Nonfinite))?;
+
+        let mut winner = 0_usize;
+        let mut top1 = probabilities.first().copied().ok_or(TextError::Shape)?;
+        let mut top2 = 0.0_f32;
+        for (idx, &p) in probabilities.iter().enumerate().skip(1) {
+            if p > top1 {
+                top2 = top1;
+                top1 = p;
+                winner = idx;
+            } else if p > top2 {
+                top2 = p;
+            }
+        }
+        let margin = (top1 - top2).max(0.0_f32);
+        let entropy = shannon_entropy_nats(&probabilities)?;
+        let expected_score = if spec.kind == QuestionKind::Rubric {
+            let mut acc = 0.0_f32;
+            for (idx, &p) in probabilities.iter().enumerate() {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    reason = "idx < DECIDE_OPTIONS_MAX (64), exact in f32"
+                )]
+                let level_val = spec
+                    .rubric_scores
+                    .and_then(|s| s.get(idx).copied())
+                    .unwrap_or(idx as f32);
+                acc += p * level_val;
+            }
+            if !acc.is_finite() {
+                return Err(TextError::Encoder(EncoderError::Nonfinite));
+            }
+            Some(acc)
+        } else {
+            None
+        };
+
+        let abstain_reason = if settling == Settling::Unsettled {
+            Some("unsettled_input")
+        } else if !order_consistent {
+            Some("order_inconsistent")
+        } else if cal.abstain_below.is_some_and(|thr| top1 < thr) {
+            Some("confidence_below_threshold")
+        } else if cal.min_margin.is_some_and(|thr| margin < thr) {
+            Some("margin_below_threshold")
+        } else {
+            None
+        };
+        let verdict = if abstain_reason.is_some() {
+            any_abstained = true;
+            DecisionVerdict::Abstain
+        } else {
+            DecisionVerdict::Decided
+        };
+
+        decisions.push(QuestionDecision {
+            kind: spec.kind,
+            logits,
+            calibrated_logits,
+            probabilities,
+            winner,
+            confidence: top1,
+            margin,
+            entropy,
+            expected_score,
+            verdict,
+            abstain_reason,
+        });
+        checks.push(OrderCheck {
+            order_consistent,
+            max_prob_delta,
+        });
+    }
+
+    Ok((
+        ScoredQuestionSet {
+            windows: fwd.windows.max(rev.windows),
+            decisions,
+            any_abstained,
+            settling,
+            task: fwd.task,
+        },
+        checks,
+    ))
+}
+
 /// Score `1..=DECIDE_QUESTIONS_MAX` typed dynamic policy questions (`YesNo`,
 /// `Choice`, `Rubric`) over a shared `content` (with optional `task`), encoding
 /// each document window through the backbone **exactly once** and applying
@@ -1866,5 +2070,111 @@ mod tests {
             check_ids(&[&[1], &[20]], special, outside),
             Err(TextError::OutOfVocabulary)
         );
+    }
+
+    #[test]
+    fn merge_order_verified_decisions_averages_symmetric_logits_and_abstains_on_flip()
+    -> Result<(), TextError> {
+        use super::{
+            DecisionCalibration, DecisionVerdict, DynamicQuestionSpec, QuestionDecision,
+            QuestionKind, ScoredQuestionSet, Settling, TaskRead, merge_order_verified_decisions,
+        };
+        let cal = DecisionCalibration {
+            temperature: 1.0,
+            abstain_below: None,
+            min_margin: None,
+        };
+        let spec = DynamicQuestionSpec {
+            kind: QuestionKind::Rubric,
+            question: "Rate risk",
+            options: &["low", "med", "high"],
+            rubric_scores: Some(&[0.0, 1.0, 2.0]),
+        };
+        let make_set = |logits: alloc::vec::Vec<f32>,
+                        probs: alloc::vec::Vec<f32>,
+                        winner: usize,
+                        settling: Settling| ScoredQuestionSet {
+            windows: 1,
+            decisions: alloc::vec![QuestionDecision {
+                kind: QuestionKind::Rubric,
+                calibrated_logits: logits.clone(),
+                logits,
+                probabilities: probs,
+                winner,
+                confidence: 0.9,
+                margin: 0.8,
+                entropy: 0.3,
+                expected_score: Some(1.0),
+                verdict: DecisionVerdict::Decided,
+                abstain_reason: None,
+            }],
+            any_abstained: false,
+            settling,
+            task: TaskRead::None,
+        };
+
+        let fwd_ok = make_set(
+            alloc::vec![-2.0, 0.0, 3.0],
+            alloc::vec![0.0064, 0.0471, 0.9465],
+            2,
+            Settling::Settled,
+        );
+        let rev_ok = make_set(
+            alloc::vec![2.6, 0.2, -1.8],
+            alloc::vec![0.906, 0.082, 0.012],
+            0,
+            Settling::Settled,
+        );
+        let (merged, checks) = merge_order_verified_decisions(&fwd_ok, &rev_ok, &[spec], cal)?;
+        assert!(!merged.any_abstained);
+        assert!(checks.first().is_some_and(|c| c.order_consistent));
+        let m0 = merged.decisions.first().ok_or(TextError::Shape)?;
+        assert_eq!(m0.winner, 2);
+        assert_eq!(m0.verdict, DecisionVerdict::Decided);
+        assert_eq!(m0.logits.get(2).copied(), Some(f32::midpoint(3.0, 2.6)));
+        assert!(m0.expected_score.is_some_and(|s| s > 1.8));
+
+        let rev_flip = make_set(
+            alloc::vec![-1.0, 0.0, 2.0],
+            alloc::vec![0.04, 0.11, 0.85],
+            2,
+            Settling::Settled,
+        );
+        let (flipped, flip_checks) =
+            merge_order_verified_decisions(&fwd_ok, &rev_flip, &[spec], cal)?;
+        assert!(flipped.any_abstained);
+        assert!(flip_checks.first().is_some_and(|c| !c.order_consistent));
+        assert!(flip_checks.first().is_some_and(|c| c.max_prob_delta > 0.8));
+        assert_eq!(
+            flipped.decisions.first().map(|d| d.verdict),
+            Some(DecisionVerdict::Abstain)
+        );
+        assert_eq!(
+            flipped.decisions.first().and_then(|d| d.abstain_reason),
+            Some("order_inconsistent")
+        );
+
+        let rev_unsettled = make_set(
+            alloc::vec![2.6, 0.2, -1.8],
+            alloc::vec![0.906, 0.082, 0.012],
+            0,
+            Settling::Unsettled,
+        );
+        let (unsettled, _) = merge_order_verified_decisions(&fwd_ok, &rev_unsettled, &[spec], cal)?;
+        assert!(unsettled.any_abstained);
+        assert_eq!(
+            unsettled.decisions.first().and_then(|d| d.abstain_reason),
+            Some("unsettled_input")
+        );
+
+        let bad_cal = DecisionCalibration {
+            temperature: 0.5,
+            ..cal
+        };
+        assert_eq!(
+            merge_order_verified_decisions(&fwd_ok, &rev_ok, &[spec], bad_cal),
+            Err(TextError::Shape)
+        );
+        Ok(())
     }
 }

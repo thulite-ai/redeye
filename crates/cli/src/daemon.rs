@@ -1500,14 +1500,65 @@ impl Scorer {
         content: &str,
         profile: OperatingProfile,
     ) -> Result<ScoreOutput, String> {
-        self.analyze(
-            task,
-            content,
-            profile,
-            Attribution::None,
-            self.default_spans(),
-        )
-        .map(|a| a.score)
+        self.score_with_loops(task, content, profile, None)
+    }
+
+    /// Score with an optional explicit recurrent-depth loop override (`1..=max_loops`).
+    ///
+    /// # Errors
+    ///
+    /// Refuses explicit loop overrides over a resident daemon (fail closed) or
+    /// any inference/bounds refusal.
+    pub(crate) fn score_with_loops(
+        &self,
+        task: Option<&str>,
+        content: &str,
+        profile: OperatingProfile,
+        loops: Option<usize>,
+    ) -> Result<ScoreOutput, String> {
+        match (self, loops) {
+            (_, None) => self
+                .analyze(
+                    task,
+                    content,
+                    profile,
+                    Attribution::None,
+                    self.default_spans(),
+                )
+                .map(|a| a.score),
+            (Self::Local(kit), Some(n)) => kit.score_with_loops(task, content, profile, Some(n)),
+            (Self::Remote(_), Some(_)) => Err(
+                "--think-loops and --auto-think require local execution (--daemon off); resident daemon scores at the kit's pinned default loop depth"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    /// Default recurrent-depth loop count (`1` for non-looped kits or remote daemons).
+    #[must_use]
+    pub(crate) fn default_loops(&self) -> usize {
+        match self {
+            Self::Local(k) => k.default_loops(),
+            Self::Remote(_) => 1,
+        }
+    }
+
+    /// Maximum recurrent-depth loop count admitted locally (`1` for non-looped kits or remote daemons).
+    #[must_use]
+    pub(crate) fn max_loops(&self) -> usize {
+        match self {
+            Self::Local(k) => k.max_loops(),
+            Self::Remote(_) => 1,
+        }
+    }
+
+    /// Card near threshold for `V1.instructions`, if present.
+    #[must_use]
+    pub(crate) fn near_cut_ppm(&self) -> Option<u32> {
+        match self {
+            Self::Local(k) => k.near_cut_ppm(),
+            Self::Remote(r) => r.facts.cuts.near,
+        }
     }
 
     /// The card's display name.

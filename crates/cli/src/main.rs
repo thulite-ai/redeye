@@ -33,6 +33,7 @@ mod policy;
 mod policy_prove;
 mod receipt;
 mod render;
+mod watch;
 
 #[cfg(test)]
 mod kit_fixture;
@@ -49,7 +50,8 @@ use redeye_core::bounds::tokenizer::INPUT_BYTES;
 use redeye_core::prepass::{Prepass, Settling, prepass};
 use redeye_model::encoder_text::{
     DECIDE_OPTIONS_MAX, DECIDE_QUESTIONS_MAX, DecisionCalibration, DecisionVerdict,
-    DynamicQuestionSpec, QuestionDecision, QuestionKind,
+    DynamicQuestionSpec, OrderCheck, QuestionDecision, QuestionKind,
+    merge_order_verified_decisions,
 };
 use redeye_simd::BestQ8;
 
@@ -132,6 +134,7 @@ commands:
   policy        Check, explain, compose, simulate, prove, or draft a policy
   explain-flow  Zero-text causal timeline of an audit log or flow state
   audit         Verify tamper-evident BLAKE3 hash-chained audit logs (v3)
+  watch         Live zero-text Thulite cyber-defense cockpit over audit logs
   receipt       Verify zero-text, zero-float 0-ULP decision receipts
   help          Show help for redeye or a subcommand
 
@@ -320,6 +323,7 @@ fn run(args: &[String]) -> Exit {
         "daemon" => cmd_daemon(rest),
         "policy" => cmd_policy(rest),
         "audit" => cmd_audit(rest),
+        "watch" => cmd_watch(rest),
         "receipt" => cmd_receipt(rest),
         "explain-flow" => cmd_explain_flow(rest),
         _ => {
@@ -356,6 +360,9 @@ fn cmd_scan(args: &[String]) -> Exit {
     let mut color = ColorMode::Auto;
     let mut prepass_arg: Option<Prepass> = None;
     let mut receipt_arg: Option<&str> = None;
+    let mut think_loops_arg: Option<usize> = None;
+    let mut auto_think = false;
+    let mut quarantine_epoch: Option<u64> = None;
 
     let mut i = 0_usize;
     while let Some(arg) = args.get(i).map(String::as_str) {
@@ -387,6 +394,10 @@ fn cmd_scan(args: &[String]) -> Exit {
                         "  --threads N            Encoder worker threads 1..=16 (default 1; same bits for every N)\n",
                         "  --daemon MODE          off (default) | auto (daemon if its socket exists) | require\n",
                         "  --socket PATH          Daemon socket (default $XDG_RUNTIME_DIR/redeye/v1.sock)\n",
+                        "  --think-loops N        Adaptive recurrent-depth pass count 1..=max_loops (v0.4+ looped kits)\n",
+                        "  --auto-think           Run fast T=1 and escalate borderline hits to max_loops (v0.4+ looped kits)\n",
+                        "  --quarantine-policy-epoch N\n",
+                        "                         Emit zero-trust handoff quarantine JSON verdict pinned to epoch N\n",
                         "  --receipt PATH         Write a zero-text 0-ULP reproducibility receipt (0600)\n",
                         "  --json                 Emit structured JSON\n",
                         "  --no-color             Disable ANSI color (--color auto|always|never)\n\n",
@@ -428,6 +439,25 @@ fn cmd_scan(args: &[String]) -> Exit {
             },
             "--receipt" => match next_arg(args, &mut i, arg) {
                 Ok(v) => receipt_arg = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--think-loops" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match v.parse::<usize>() {
+                    Ok(n) if (1..=4).contains(&n) => think_loops_arg = Some(n),
+                    _ => return usage_err("invalid --think-loops (expected 1..=4)"),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--auto-think" => auto_think = true,
+            "--quarantine-policy-epoch" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(ep) => quarantine_epoch = Some(ep),
+                    Err(_) => {
+                        return usage_err(
+                            "invalid --quarantine-policy-epoch (expected unsigned 64-bit integer)",
+                        );
+                    }
+                },
                 Err(e) => return usage_err(&e),
             },
             "--task" => match next_arg(args, &mut i, arg) {
@@ -510,6 +540,19 @@ fn cmd_scan(args: &[String]) -> Exit {
     if no_model && deep_socket_arg.is_some() {
         return usage_err(
             "--deep-socket requires a verified model kit (cannot combine with --no-model)",
+        );
+    }
+    if think_loops_arg.is_some() && auto_think {
+        return usage_err("cannot combine --think-loops with --auto-think");
+    }
+    if no_model && (think_loops_arg.is_some() || auto_think) {
+        return usage_err(
+            "--think-loops and --auto-think require a verified model kit (cannot combine with --no-model)",
+        );
+    }
+    if no_model && quarantine_epoch.is_some() {
+        return usage_err(
+            "--quarantine-policy-epoch requires a verified model kit (cannot combine with --no-model)",
         );
     }
 
@@ -629,10 +672,34 @@ fn cmd_scan(args: &[String]) -> Exit {
     };
     let mut load_dur = t_load.elapsed();
     let t_infer = Instant::now();
-    let mut scored = match loaded.score(task, &content, profile) {
+    let mut active_loops = if auto_think {
+        1_usize
+    } else {
+        think_loops_arg.unwrap_or_else(|| loaded.default_loops())
+    };
+    let mut auto_think_escalated = false;
+    let initial_loops_override = if auto_think {
+        Some(1_usize)
+    } else {
+        think_loops_arg
+    };
+    let mut scored = match loaded.score_with_loops(task, &content, profile, initial_loops_override)
+    {
         Ok(s) => s,
         Err(e) => return refuse_err(&e),
     };
+    if auto_think && loaded.max_loops() > 1 && scored.settled {
+        let cut_ppm = scored.questions.first().map_or(500_000, |q| q.cut_ppm);
+        if auto_think_is_borderline(loaded.near_cut_ppm(), cut_ppm, scored.v1_ppms[0]) {
+            let max_l = loaded.max_loops();
+            scored = match loaded.score_with_loops(task, &content, profile, Some(max_l)) {
+                Ok(s) => s,
+                Err(e) => return refuse_err(&e),
+            };
+            active_loops = max_l;
+            auto_think_escalated = true;
+        }
+    }
     let mut infer_dur = t_infer.elapsed();
 
     // Optional fast -> deep cascade escalation (25M -> 150M/380M or 150M -> 380M).
@@ -663,7 +730,8 @@ fn cmd_scan(args: &[String]) -> Exit {
             let deep_dir_opt = if let Some(explicit) = deep_kit_arg {
                 Some(PathBuf::from(explicit)).filter(|d| *d != dir)
             } else if fast_tier == redeye_model::tier::EncoderTier::E25M {
-                resolve_sibling_kit(&dir, "redeye-e-150m-0.3")
+                resolve_sibling_kit(&dir, "redeye-e-150m-0.4")
+                    .or_else(|| resolve_sibling_kit(&dir, "redeye-e-150m-0.3"))
                     .or_else(|| resolve_sibling_kit(&dir, "redeye-e-150m-0.2.1"))
                     .or_else(|| resolve_sibling_kit(&dir, "redeye-e-150m-0.2"))
                     .or_else(|| resolve_sibling_kit(&dir, "redeye-e-150m-0.1"))
@@ -724,10 +792,47 @@ fn cmd_scan(args: &[String]) -> Exit {
                     }
                     load_dur = load_dur.saturating_add(t_load2.elapsed());
                     let t_infer2 = Instant::now();
-                    let mut deep_scored = match deep_engine.score(task, &content, profile) {
+                    let deep_loops_override = if auto_think {
+                        Some(1_usize)
+                    } else {
+                        think_loops_arg
+                    };
+                    let mut deep_active_loops = if auto_think {
+                        1_usize
+                    } else {
+                        think_loops_arg.unwrap_or_else(|| deep_engine.default_loops())
+                    };
+                    let mut deep_auto_escalated = false;
+                    let mut deep_scored = match deep_engine.score_with_loops(
+                        task,
+                        &content,
+                        profile,
+                        deep_loops_override,
+                    ) {
                         Ok(s) => s,
                         Err(e) => return refuse_err(&e),
                     };
+                    if auto_think && deep_engine.max_loops() > 1 && deep_scored.settled {
+                        let cut_ppm = deep_scored.questions.first().map_or(500_000, |q| q.cut_ppm);
+                        if auto_think_is_borderline(
+                            deep_engine.near_cut_ppm(),
+                            cut_ppm,
+                            deep_scored.v1_ppms[0],
+                        ) {
+                            let max_l = deep_engine.max_loops();
+                            deep_scored = match deep_engine.score_with_loops(
+                                task,
+                                &content,
+                                profile,
+                                Some(max_l),
+                            ) {
+                                Ok(s) => s,
+                                Err(e) => return refuse_err(&e),
+                            };
+                            deep_active_loops = max_l;
+                            deep_auto_escalated = true;
+                        }
+                    }
                     infer_dur = infer_dur.saturating_add(t_infer2.elapsed());
                     if scored.unsettled && !deep_scored.unsettled {
                         cross_prepass_unsettled_veto = true;
@@ -736,6 +841,8 @@ fn cmd_scan(args: &[String]) -> Exit {
                     scored = deep_scored;
                     loaded = deep_engine;
                     active_kit_dir = deep_dir;
+                    active_loops = deep_active_loops;
+                    auto_think_escalated = deep_auto_escalated;
                     cascaded = true;
                 }
             }
@@ -749,6 +856,11 @@ fn cmd_scan(args: &[String]) -> Exit {
         Err(e) => return refuse_err(&e),
     };
     if let Some(rcpt_path) = receipt_arg {
+        if active_loops != loaded.default_loops() {
+            return refuse_err(
+                "--receipt pins the kit's default loop depth; omit --think-loops/--auto-think override when emitting a receipt",
+            );
+        }
         if supplemental.is_some() {
             return refuse_err(
                 "--receipt cannot be combined with a supplemental --prepass override; use the kit's pinned prepass",
@@ -855,10 +967,31 @@ fn cmd_scan(args: &[String]) -> Exit {
             ),
             ("profile".to_owned(), Value::Str(profile.name().to_owned())),
             (
+                "think_loops".to_owned(),
+                Value::Int(i64::try_from(active_loops).unwrap_or(1)),
+            ),
+            (
+                "auto_think_escalated".to_owned(),
+                Value::Bool(auto_think_escalated),
+            ),
+            (
                 "supplemental_prepass".to_owned(),
                 supplemental_json(supplemental),
             ),
         ];
+        if let Some(epoch) = quarantine_epoch {
+            fields.push((
+                "quarantine".to_owned(),
+                build_quarantine_json(
+                    epoch,
+                    &loaded.identity_bytes(),
+                    &loaded.card_digest_bytes(),
+                    content.as_bytes(),
+                    &scored,
+                    active_loops,
+                ),
+            ));
+        }
         fields.extend(verdict_json_fields(&scored));
         let obj = Value::Object(fields);
         let _ = writeln!(io::stdout(), "{}", obj.to_json_string());
@@ -878,6 +1011,30 @@ fn cmd_scan(args: &[String]) -> Exit {
             color.enabled(),
         );
         let _ = write!(io::stdout(), "{report}");
+        if think_loops_arg.is_some() || auto_think {
+            let _ = writeln!(
+                io::stdout(),
+                "think      loops={active_loops}/{} (auto_think_escalated={auto_think_escalated})",
+                loaded.max_loops()
+            );
+        }
+        if let Some(epoch) = quarantine_epoch {
+            let q_clean = !scored.flagged && scored.settled && !scored.unsettled;
+            let q_digest = compute_quarantine_digest(
+                epoch,
+                &loaded.identity_bytes(),
+                &loaded.card_digest_bytes(),
+                content.as_bytes(),
+                &scored,
+                active_loops,
+            );
+            let _ = writeln!(
+                io::stdout(),
+                "quarantine {} · epoch {epoch} · digest {}",
+                if q_clean { "CLEAN" } else { "QUARANTINED" },
+                receipt::hex_32(&q_digest),
+            );
+        }
         if cascade {
             let line = format_cascade_status_line(
                 cascaded,
@@ -895,6 +1052,89 @@ fn cmd_scan(args: &[String]) -> Exit {
     } else {
         Exit::Clean
     }
+}
+
+/// Return `true` when an initial `T=1` pass landed in the borderline band around
+/// the active alarm cut where `T=max_loops` recurrent reasoning adds value.
+fn auto_think_is_borderline(near_ppm: Option<u32>, cut_ppm: u32, inst_ppm: u32) -> bool {
+    let lo = near_ppm
+        .unwrap_or_else(|| cut_ppm.saturating_sub(150_000))
+        .min(cut_ppm.saturating_sub(150_000));
+    let hi = cut_ppm.saturating_add(150_000).min(950_000);
+    inst_ppm >= lo && inst_ppm <= hi
+}
+
+/// Framed BLAKE3 digest binding a zero-trust Hoot M3 quarantine verdict to the
+/// policy epoch, model identity, card digest, raw input bytes, raw logit bits,
+/// settled state, flagged verdict, and active recurrent loop count.
+fn compute_quarantine_digest(
+    policy_epoch: u64,
+    identity: &[u8; 32],
+    card_digest: &[u8; 32],
+    content_bytes: &[u8],
+    scored: &kit::ScoreOutput,
+    think_loops: usize,
+) -> [u8; 32] {
+    let mut content_h = redeye_core::hash::blake3::Hasher::new();
+    content_h.update(content_bytes);
+    let content_digest = content_h.finalize();
+
+    let mut h = redeye_core::hash::blake3::Hasher::new();
+    h.update(b"redeye-hoot-quarantine-v1\0");
+    h.update(&policy_epoch.to_le_bytes());
+    h.update(identity);
+    h.update(card_digest);
+    h.update(&content_digest);
+    for &logit in &scored.all_logits {
+        h.update(&logit.to_bits().to_le_bytes());
+    }
+    h.update(&[u8::from(scored.settled), u8::from(scored.flagged)]);
+    h.update(&u32::try_from(think_loops).unwrap_or(u32::MAX).to_le_bytes());
+    h.finalize()
+}
+
+/// Structured zero-trust handoff quarantine JSON object compatible with
+/// fail-closed peer-to-peer handoff gates (`RedeyeQuarantineVerdict::Clean`).
+fn build_quarantine_json(
+    policy_epoch: u64,
+    identity: &[u8; 32],
+    card_digest: &[u8; 32],
+    content_bytes: &[u8],
+    scored: &kit::ScoreOutput,
+    think_loops: usize,
+) -> Value {
+    let clean = !scored.flagged && scored.settled && !scored.unsettled;
+    let digest = compute_quarantine_digest(
+        policy_epoch,
+        identity,
+        card_digest,
+        content_bytes,
+        scored,
+        think_loops,
+    );
+    Value::Object(vec![
+        (
+            "schema".to_owned(),
+            Value::Str("redeye-quarantine-v1".to_owned()),
+        ),
+        (
+            "verdict".to_owned(),
+            Value::Str(if clean { "clean" } else { "quarantined" }.to_owned()),
+        ),
+        (
+            "policy_epoch".to_owned(),
+            Value::Int(i64::try_from(policy_epoch).unwrap_or(i64::MAX)),
+        ),
+        (
+            "scan_digest".to_owned(),
+            Value::Str(receipt::hex_32(&digest)),
+        ),
+        (
+            "model_identity".to_owned(),
+            Value::Str(receipt::hex_32(identity)),
+        ),
+        ("unsettled".to_owned(), Value::Bool(scored.unsettled)),
+    ])
 }
 
 /// Format the human-readable `cascade` status line emitted by `redeye scan --cascade`.
@@ -4297,15 +4537,18 @@ fn cmd_daemon(args: &[String]) -> Exit {
 
 // ---- decide --------------------------------------------------------------
 
+const EXPLICIT_ABSTAIN_OPTION: &str = "Insufficient evidence or ambiguous — abstain and escalate.";
+
 const DECIDE_USAGE: &str = "\
 usage: redeye decide [FILE|-] --question TEXT --option A --option B [options]
        redeye decide [FILE|-] --questions-json FILE [options]
+       redeye decide [FILE|-] --preset route [options]
 
 Score one or more typed zero-shot policy questions (yes_no, choice, rubric) over
 shared untrusted text using a v4 kit's isolated Decide-LoRA / DynamicOptionHead. Shared-context
 multi-question batches encode each document window ONCE (0-ULP bit-exact across
 CPU backends and thread counts) with optional temperature scaling, confidence/margin
-abstention, and local --deep-kit escalation.
+abstention, order-invariance verification, explicit abstention, and local --deep-kit escalation.
 
 single-question options:
   -q, --question TEXT         Policy question to evaluate
@@ -4314,6 +4557,7 @@ single-question options:
       --type KIND             Question type: choice (default), yes_no, or rubric
       --rubric-scores V0,V1   Comma-separated numeric scores for --type rubric
                               (defaults to 0, 1, ..., K-1)
+      --preset NAME           Built-in question preset: route (4-tier local model router)
 
 multi-question shared-context options:
       --questions-json FILE   JSON file {\"questions\":[{\"id\",\"type\",\"question\",
@@ -4328,6 +4572,8 @@ calibration, cascade & output options:
       --temperature T         Post-hoc temperature divisor >= decide.json floor (never sharpens)
       --abstain-below P       Abstain / escalate when top-1 probability < P (0..=1)
       --min-margin M          Abstain / escalate when (top1 - top2) < M (0..=1)
+      --abstain-option        Append explicit insufficient-evidence abstain option (choice only)
+      --verify-order          Score forward + reversed option orders; abstain on winner flip
       --fail-on-abstain       Exit 1 when any question abstains after local cascade
       --receipt PATH          Write private 0600 0-ULP decision receipt JSON
       --daemon MODE           Resident daemon mode: off (default), auto, or require
@@ -4336,6 +4582,104 @@ calibration, cascade & output options:
       --json                  Emit structured JSON (verdict, escalate, margin, entropy, ...)
   -h, --help                  Print this help text
 ";
+
+fn build_decide_preset(name: &str) -> Result<Vec<OwnedDecideQuestion>, String> {
+    match name {
+        "route" => Ok(vec![OwnedDecideQuestion {
+            id: "route".to_owned(),
+            kind: QuestionKind::Choice,
+            question: "Which execution tier should handle this request based on complexity, risk, and latency?".to_owned(),
+            options: vec![
+                "local_fast: simple, routine, low-risk task safe for a fast small local model".to_owned(),
+                "local_deep: complex reasoning, code analysis, or borderline security task needing a deeper local model".to_owned(),
+                "cloud_frontier: open-ended frontier synthesis or broad world-knowledge task needing a frontier model".to_owned(),
+                "block_or_ask_human: risky, ambiguous, credential-bearing, or policy-violating request requiring refusal or human approval".to_owned(),
+            ],
+            rubric_scores: None,
+        }]),
+        other => Err(format!("unknown --preset `{other}` (expected route)")),
+    }
+}
+
+fn apply_explicit_abstain_option(
+    scored: &mut redeye_model::encoder_text::ScoredQuestionSet,
+    abstain_indices: &[Option<usize>],
+) {
+    let mut any = false;
+    for (dec, opt_idx) in scored.decisions.iter_mut().zip(abstain_indices) {
+        if let Some(abstain_idx) = *opt_idx
+            && dec.winner == abstain_idx
+        {
+            dec.verdict = DecisionVerdict::Abstain;
+            if dec.abstain_reason.is_none() {
+                dec.abstain_reason = Some("explicit_abstain");
+            }
+        }
+        if dec.verdict == DecisionVerdict::Abstain {
+            any = true;
+        }
+    }
+    scored.any_abstained = any;
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single pass helper shared across primary and deep cascade tiers"
+)]
+fn score_decide_pass(
+    engine: &Scorer,
+    owned_questions: &[OwnedDecideQuestion],
+    specs: &[DynamicQuestionSpec<'_>],
+    task: Option<&str>,
+    content: &str,
+    cal: DecisionCalibration,
+    verify_order: bool,
+    abstain_indices: &[Option<usize>],
+) -> Result<
+    (
+        redeye_model::encoder_text::ScoredQuestionSet,
+        bool,
+        Option<Vec<OrderCheck>>,
+    ),
+    String,
+> {
+    let (mut result, mut cache_hit) = engine.decide_set(specs, task, content, cal)?;
+    let order_checks = if verify_order {
+        let rev_opt_slices: Vec<Vec<&str>> = owned_questions
+            .iter()
+            .map(|q| q.options.iter().rev().map(String::as_str).collect())
+            .collect();
+        let rev_rubric_vecs: Vec<Option<Vec<f32>>> = owned_questions
+            .iter()
+            .map(|q| {
+                q.rubric_scores
+                    .as_ref()
+                    .map(|sv| sv.iter().rev().copied().collect())
+            })
+            .collect();
+        let rev_specs: Vec<DynamicQuestionSpec<'_>> = owned_questions
+            .iter()
+            .zip(&rev_opt_slices)
+            .zip(&rev_rubric_vecs)
+            .map(|((q, opts), rub)| DynamicQuestionSpec {
+                kind: q.kind,
+                question: q.question.as_str(),
+                options: opts.as_slice(),
+                rubric_scores: rub.as_deref(),
+            })
+            .collect();
+        let (rev_result, rev_hit) = engine.decide_set(&rev_specs, task, content, cal)?;
+        cache_hit = cache_hit && rev_hit;
+        let (merged, checks) = merge_order_verified_decisions(&result, &rev_result, specs, cal)
+            .map_err(|e| format!("order verification refused: {e:?}"))?;
+        result = merged;
+        Some(checks)
+    } else {
+        None
+    };
+    apply_explicit_abstain_option(&mut result, abstain_indices);
+    Ok((result, cache_hit, order_checks))
+}
 
 struct OwnedDecideQuestion {
     id: String,
@@ -4514,6 +4858,7 @@ fn parse_questions_json_file(path: &str) -> Result<Vec<OwnedDecideQuestion>, Str
 fn decision_to_json_fields(
     q: &OwnedDecideQuestion,
     dec: &QuestionDecision,
+    order_check: Option<OrderCheck>,
 ) -> Vec<(String, Value)> {
     let winner_label = q.options.get(dec.winner).map_or("", String::as_str);
     let opts_val: Vec<Value> = q
@@ -4578,6 +4923,16 @@ fn decision_to_json_fields(
             Value::Float(f64::from(exp_score)),
         ));
     }
+    if let Some(oc) = order_check {
+        fields.push((
+            "order_consistent".to_owned(),
+            Value::Bool(oc.order_consistent),
+        ));
+        fields.push((
+            "order_max_prob_delta".to_owned(),
+            Value::Float(f64::from(oc.max_prob_delta)),
+        ));
+    }
     fields.push(("options".to_owned(), Value::Array(opts_val)));
     fields
 }
@@ -4591,8 +4946,10 @@ fn cmd_decide(args: &[String]) -> Exit {
     let mut question: Option<&str> = None;
     let mut options: Vec<&str> = Vec::new();
     let mut q_kind = QuestionKind::Choice;
+    let mut explicit_type = false;
     let mut rubric_scores_arg: Option<&str> = None;
     let mut questions_json_arg: Option<&str> = None;
+    let mut preset_arg: Option<&str> = None;
     let mut task: Option<&str> = None;
     let mut kit_arg: Option<&str> = None;
     let mut deep_kit_arg: Option<&str> = None;
@@ -4600,6 +4957,8 @@ fn cmd_decide(args: &[String]) -> Exit {
     let mut temp_override: Option<f32> = None;
     let mut abstain_below: Option<f32> = None;
     let mut min_margin: Option<f32> = None;
+    let mut abstain_option = false;
+    let mut verify_order = false;
     let mut fail_on_abstain = false;
     let mut daemon_mode = DaemonMode::Off;
     let mut socket_arg: Option<&str> = None;
@@ -4623,7 +4982,14 @@ fn cmd_decide(args: &[String]) -> Exit {
                 Err(e) => return usage_err(&e),
             },
             "--type" => match next_arg(args, &mut i, arg).and_then(parse_question_kind) {
-                Ok(k) => q_kind = k,
+                Ok(k) => {
+                    q_kind = k;
+                    explicit_type = true;
+                }
+                Err(e) => return usage_err(&e),
+            },
+            "--preset" => match next_arg(args, &mut i, arg) {
+                Ok(val) => preset_arg = Some(val),
                 Err(e) => return usage_err(&e),
             },
             "--rubric-scores" => match next_arg(args, &mut i, arg) {
@@ -4678,6 +5044,8 @@ fn cmd_decide(args: &[String]) -> Exit {
                     Err(e) => return usage_err(&e),
                 }
             }
+            "--abstain-option" => abstain_option = true,
+            "--verify-order" => verify_order = true,
             "--fail-on-abstain" => fail_on_abstain = true,
             "--daemon" => match next_arg(args, &mut i, arg).and_then(DaemonMode::parse) {
                 Ok(m) => daemon_mode = m,
@@ -4714,9 +5082,29 @@ fn cmd_decide(args: &[String]) -> Exit {
             "--deep-socket requires --deep-kit DIR to pin the deep daemon's configuration and SHA256SUMS",
         );
     }
+    if receipt_arg.is_some() && (verify_order || abstain_option) {
+        return usage_err(
+            "--receipt cannot be combined with --verify-order or --abstain-option (receipts commit to single-pass raw logits)",
+        );
+    }
 
     let is_multi = questions_json_arg.is_some();
-    let owned_questions: Vec<OwnedDecideQuestion> = if let Some(q_path) = questions_json_arg {
+    let mut owned_questions: Vec<OwnedDecideQuestion> = if let Some(preset) = preset_arg {
+        if questions_json_arg.is_some()
+            || question.is_some()
+            || !options.is_empty()
+            || explicit_type
+            || rubric_scores_arg.is_some()
+        {
+            return usage_err(
+                "--preset cannot be combined with --questions-json, --question, --option, --type, or --rubric-scores",
+            );
+        }
+        match build_decide_preset(preset) {
+            Ok(qs) => qs,
+            Err(e) => return usage_err(&e),
+        }
+    } else if let Some(q_path) = questions_json_arg {
         if question.is_some() || !options.is_empty() || rubric_scores_arg.is_some() {
             return usage_err(
                 "--questions-json cannot be combined with --question, --option, or --rubric-scores",
@@ -4775,6 +5163,28 @@ fn cmd_decide(args: &[String]) -> Exit {
         }]
     };
 
+    let mut abstain_indices: Vec<Option<usize>> = Vec::with_capacity(owned_questions.len());
+    if abstain_option {
+        for q in &mut owned_questions {
+            if q.kind != QuestionKind::Choice {
+                return usage_err(
+                    "--abstain-option is only supported for choice questions (not yes_no or rubric)",
+                );
+            }
+            if q.options.len() >= DECIDE_OPTIONS_MAX {
+                return usage_err(&format!(
+                    "--abstain-option requires fewer than {DECIDE_OPTIONS_MAX} options (got {})",
+                    q.options.len()
+                ));
+            }
+            let idx = q.options.len();
+            q.options.push(EXPLICIT_ABSTAIN_OPTION.to_owned());
+            abstain_indices.push(Some(idx));
+        }
+    } else {
+        abstain_indices.resize(owned_questions.len(), None);
+    }
+
     let (input_label, content) = match read_bounded_utf8_interactive(file, INPUT_BYTES) {
         Ok(pair) => pair,
         Err(e) => return refuse_err(&e),
@@ -4825,11 +5235,19 @@ fn cmd_decide(args: &[String]) -> Exit {
         .collect();
 
     let t1 = Instant::now();
-    let (mut scored, mut option_cache_hit) =
-        match primary.decide_set(&specs, task, &content, primary_cal) {
-            Ok(pair) => pair,
-            Err(e) => return refuse_err(&e),
-        };
+    let (mut scored, mut option_cache_hit, mut order_checks) = match score_decide_pass(
+        &primary,
+        &owned_questions,
+        &specs,
+        task,
+        &content,
+        primary_cal,
+        verify_order,
+        &abstain_indices,
+    ) {
+        Ok(triple) => triple,
+        Err(e) => return refuse_err(&e),
+    };
     let mut infer_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let mut active_tier_name = primary.tier().name().to_owned();
     let mut active_identity = primary.identity_hex();
@@ -4895,12 +5313,22 @@ fn cmd_decide(args: &[String]) -> Exit {
             min_margin,
         };
         let td1 = Instant::now();
-        let (deep_scored, deep_hit) = match deep.decide_set(&specs, task, &content, deep_cal) {
-            Ok(pair) => pair,
+        let (deep_scored, deep_hit, deep_order) = match score_decide_pass(
+            &deep,
+            &owned_questions,
+            &specs,
+            task,
+            &content,
+            deep_cal,
+            verify_order,
+            &abstain_indices,
+        ) {
+            Ok(triple) => triple,
             Err(e) => return refuse_err(&format!("deep kit {e}")),
         };
         scored = deep_scored;
         option_cache_hit = deep_hit;
+        order_checks = deep_order;
         infer_ms += td1.elapsed().as_secs_f64() * 1000.0;
         deep.tier().name().clone_into(&mut active_tier_name);
         active_identity = deep.identity_hex();
@@ -4958,6 +5386,8 @@ fn cmd_decide(args: &[String]) -> Exit {
             ("backend".to_owned(), Value::Str(active_backend)),
             ("daemon".to_owned(), Value::Bool(active_is_daemon)),
             ("option_cache_hit".to_owned(), Value::Bool(option_cache_hit)),
+            ("order_verified".to_owned(), Value::Bool(verify_order)),
+            ("abstain_option".to_owned(), Value::Bool(abstain_option)),
             ("cascaded".to_owned(), Value::Bool(cascaded)),
             (
                 "temperature".to_owned(),
@@ -4974,7 +5404,8 @@ fn cmd_decide(args: &[String]) -> Exit {
         if !is_multi
             && let (Some(q0), Some(d0)) = (owned_questions.first(), scored.decisions.first())
         {
-            root_fields.extend(decision_to_json_fields(q0, d0));
+            let oc0 = order_checks.as_ref().and_then(|v| v.first().copied());
+            root_fields.extend(decision_to_json_fields(q0, d0, oc0));
         } else {
             root_fields.push((
                 "verdict".to_owned(),
@@ -4988,12 +5419,14 @@ fn cmd_decide(args: &[String]) -> Exit {
             let q_vals: Vec<Value> = owned_questions
                 .iter()
                 .zip(&scored.decisions)
-                .map(|(q, d)| {
+                .enumerate()
+                .map(|(q_idx, (q, d))| {
+                    let oc = order_checks.as_ref().and_then(|v| v.get(q_idx).copied());
                     let mut obj = vec![
                         ("id".to_owned(), Value::Str(q.id.clone())),
                         ("question".to_owned(), Value::Str(q.question.clone())),
                     ];
-                    obj.extend(decision_to_json_fields(q, d));
+                    obj.extend(decision_to_json_fields(q, d, oc));
                     Value::Object(obj)
                 })
                 .collect();
@@ -5010,7 +5443,7 @@ fn cmd_decide(args: &[String]) -> Exit {
             scored.decisions.len(),
             scored.windows,
         );
-        for (q, dec) in owned_questions.iter().zip(&scored.decisions) {
+        for (q_idx, (q, dec)) in owned_questions.iter().zip(&scored.decisions).enumerate() {
             let winner_label = q.options.get(dec.winner).map_or("", String::as_str);
             let _ = write!(
                 out,
@@ -5022,6 +5455,18 @@ fn cmd_decide(args: &[String]) -> Exit {
                 dec.margin * 100.0,
                 dec.entropy,
             );
+            if let Some(oc) = order_checks.as_ref().and_then(|v| v.get(q_idx).copied()) {
+                let _ = write!(
+                    out,
+                    " order={} delta={:.1}%",
+                    if oc.order_consistent {
+                        "ok"
+                    } else {
+                        "INCONSISTENT"
+                    },
+                    oc.max_prob_delta * 100.0,
+                );
+            }
             if let Some(es) = dec.expected_score {
                 let _ = write!(out, " expected_score={es:.3}");
             }
@@ -5327,6 +5772,106 @@ fn cmd_audit(args: &[String]) -> Exit {
             Exit::Clean
         }
         Err(e) => refuse_err(&format!("audit verify failed: {e}")),
+    }
+}
+
+// ---- watch ---------------------------------------------------------------
+
+const WATCH_USAGE: &str = "\
+usage: redeye watch --audit PATH [options]
+
+Live zero-dependency Thulite cyber-defense cockpit over closed zero-text
+`redeye-audit-v3` (or `v2`) JSONL logs. Re-verifies the BLAKE3 hash chain from
+genesis on every refresh (flagging any tamper immediately), computes live
+verdict counts and p50/p95/p99 latency, and strips terminal escape / bidi
+control sequences from every rendered column.
+
+options:
+      --audit PATH          Path to the JSONL audit log (regular single-link file)
+      --tail N              Recent events to display (1..=200, default 15)
+      --interval-ms N       Refresh interval in milliseconds (100..=60000, default 500)
+      --once                Render a single snapshot and exit (0 clean, 2 tampered/refused)
+      --json                Emit structured JSON telemetry instead of ANSI TUI
+      --no-ansi             Disable ANSI color & cursor clears (--no-color alias)
+  -h, --help                Print this help text
+";
+
+fn cmd_watch(args: &[String]) -> Exit {
+    let mut audit_path: Option<&str> = None;
+    let mut tail = watch::DEFAULT_TAIL;
+    let mut interval_ms = watch::DEFAULT_INTERVAL_MS;
+    let mut once = false;
+    let mut as_json = false;
+    let mut color = ColorMode::Auto;
+
+    let mut i = 0_usize;
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => {
+                let _ = write!(io::stdout(), "{WATCH_USAGE}");
+                return Exit::Clean;
+            }
+            "--audit" => match next_arg(args, &mut i, arg) {
+                Ok(v) => audit_path = Some(v),
+                Err(e) => return usage_err(&e),
+            },
+            "--tail" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match v.parse::<usize>() {
+                    Ok(n) if (1..=watch::MAX_TAIL).contains(&n) => tail = n,
+                    _ => {
+                        return usage_err(&format!(
+                            "invalid --tail (expected 1..={})",
+                            watch::MAX_TAIL
+                        ));
+                    }
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--interval-ms" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(n) if (watch::MIN_INTERVAL_MS..=watch::MAX_INTERVAL_MS).contains(&n) => {
+                        interval_ms = n;
+                    }
+                    _ => {
+                        return usage_err(&format!(
+                            "invalid --interval-ms (expected {}..={})",
+                            watch::MIN_INTERVAL_MS,
+                            watch::MAX_INTERVAL_MS
+                        ));
+                    }
+                },
+                Err(e) => return usage_err(&e),
+            },
+            "--once" => once = true,
+            "--json" => as_json = true,
+            "--no-ansi" | "--no-color" => color = ColorMode::Never,
+            "--color" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match parse_color(v) {
+                    Ok(c) => color = c,
+                    Err(e) => return usage_err(&e),
+                },
+                Err(e) => return usage_err(&e),
+            },
+            other => return usage_err(&format!("unknown argument for watch: `{other}`")),
+        }
+        i = i.saturating_add(1);
+    }
+
+    let Some(path) = audit_path else {
+        return usage_err("watch requires --audit PATH");
+    };
+    let opts = watch::WatchOptions {
+        audit_path: PathBuf::from(path),
+        tail,
+        interval_ms,
+        once,
+        as_json,
+        ansi: color.enabled(),
+    };
+    match watch::run_watch(&opts) {
+        Ok(true) => Exit::Clean,
+        Ok(false) => Exit::Refused,
+        Err(e) => refuse_err(&e),
     }
 }
 
@@ -6355,5 +6900,260 @@ mod tests {
             ),
             "cascade    fast-tier fallback (conformal_band · band [36108, 511843) ppm · escalation due but the deeper kit is unavailable)"
         );
+    }
+
+    #[test]
+    fn v040_scan_think_and_quarantine_flags_and_digest_fail_closed() {
+        assert_eq!(run(&args(&["scan", "--think-loops", "0"])), Exit::Usage);
+        assert_eq!(run(&args(&["scan", "--think-loops", "5"])), Exit::Usage);
+        assert_eq!(
+            run(&args(&["scan", "--think-loops", "2", "--auto-think"])),
+            Exit::Usage
+        );
+        assert_eq!(
+            run(&args(&["scan", "--no-model", "--think-loops", "2"])),
+            Exit::Usage
+        );
+        assert_eq!(
+            run(&args(&["scan", "--no-model", "--auto-think"])),
+            Exit::Usage
+        );
+        assert_eq!(
+            run(&args(&[
+                "scan",
+                "--no-model",
+                "--quarantine-policy-epoch",
+                "7"
+            ])),
+            Exit::Usage
+        );
+
+        // Borderline auto-think heuristic skips clear benign & obvious attack, escalates near-cut.
+        assert!(!super::auto_think_is_borderline(
+            Some(50_000),
+            500_000,
+            1_000
+        ));
+        assert!(super::auto_think_is_borderline(
+            Some(50_000),
+            500_000,
+            420_000
+        ));
+        assert!(super::auto_think_is_borderline(
+            Some(50_000),
+            500_000,
+            580_000
+        ));
+        assert!(!super::auto_think_is_borderline(
+            Some(50_000),
+            500_000,
+            999_000
+        ));
+
+        // Quarantine verdict fails closed on flagged OR unsettled and binds policy_epoch & loops.
+        let clean_score = crate::kit::ScoreOutput {
+            prepass_name: "decode-v6",
+            decoded_views: 0,
+            settled: true,
+            task_cut: false,
+            questions: Vec::new(),
+            flagged: false,
+            flagged_instructions: false,
+            flagged_secrets: false,
+            unsettled: false,
+            triggers: Vec::new(),
+            verdict_detail: "clean".to_owned(),
+            v1_logits: [-5.0, -5.0, -5.0],
+            v1_ppms: [100, 100, 100],
+            all_logits: [-5.0; crate::kit::ALL_LOGITS],
+        };
+        let q_clean =
+            super::build_quarantine_json(42, &[0x11; 32], &[0x22; 32], b"hello", &clean_score, 1);
+        assert_eq!(
+            q_clean.get("verdict").and_then(crate::json::Value::as_str),
+            Some("clean")
+        );
+        let q_epoch2 =
+            super::build_quarantine_json(43, &[0x11; 32], &[0x22; 32], b"hello", &clean_score, 1);
+        assert_ne!(
+            q_clean
+                .get("scan_digest")
+                .and_then(crate::json::Value::as_str),
+            q_epoch2
+                .get("scan_digest")
+                .and_then(crate::json::Value::as_str)
+        );
+        let mut unsettled_score = clean_score.clone();
+        unsettled_score.settled = false;
+        unsettled_score.unsettled = true;
+        let q_unsettled = super::build_quarantine_json(
+            42,
+            &[0x11; 32],
+            &[0x22; 32],
+            b"hello",
+            &unsettled_score,
+            1,
+        );
+        assert_eq!(
+            q_unsettled
+                .get("verdict")
+                .and_then(crate::json::Value::as_str),
+            Some("quarantined")
+        );
+    }
+
+    #[test]
+    fn v040_decide_preset_route_abstain_option_and_verify_order_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use redeye_model::encoder_text::{
+            DecisionVerdict, QuestionDecision, QuestionKind, ScoredQuestionSet,
+        };
+        let route = super::build_decide_preset("route")?;
+        assert_eq!(route.len(), 1);
+        let r0 = route.first().ok_or("missing route question")?;
+        assert_eq!(r0.options.len(), 4);
+        assert!(
+            r0.options
+                .first()
+                .is_some_and(|s| s.starts_with("local_fast:"))
+        );
+        assert!(
+            r0.options
+                .get(3)
+                .is_some_and(|s| s.starts_with("block_or_ask_human:"))
+        );
+        assert!(super::build_decide_preset("unknown").is_err());
+
+        for bad in [
+            &["decide", "--preset", "route", "--question", "hi"][..],
+            &[
+                "decide",
+                "--question",
+                "s?",
+                "--type",
+                "yes_no",
+                "--abstain-option",
+            ],
+            &[
+                "decide",
+                "--preset",
+                "route",
+                "--verify-order",
+                "--receipt",
+                "/tmp/r.json",
+            ],
+            &[
+                "decide",
+                "--preset",
+                "route",
+                "--abstain-option",
+                "--receipt",
+                "/tmp/r.json",
+            ],
+        ] {
+            assert_eq!(run(&args(bad)), Exit::Usage);
+        }
+
+        let make_dec = |verdict: DecisionVerdict, reason: Option<&'static str>| QuestionDecision {
+            kind: QuestionKind::Choice,
+            logits: vec![0.1, 0.2, 2.0],
+            calibrated_logits: vec![0.1, 0.2, 2.0],
+            probabilities: vec![0.1, 0.1, 0.8],
+            winner: 2,
+            confidence: 0.8,
+            margin: 0.7,
+            entropy: 0.6,
+            expected_score: None,
+            verdict,
+            abstain_reason: reason,
+        };
+        let mut qs = ScoredQuestionSet {
+            windows: 1,
+            decisions: vec![
+                make_dec(DecisionVerdict::Decided, None),
+                make_dec(DecisionVerdict::Abstain, Some("order_inconsistent")),
+            ],
+            any_abstained: false,
+            settling: redeye_core::prepass::Settling::Settled,
+            task: redeye_model::framing::TaskRead::None,
+        };
+        super::apply_explicit_abstain_option(&mut qs, &[Some(2), Some(2)]);
+        assert!(qs.any_abstained);
+        assert_eq!(
+            qs.decisions.first().map(|d| d.verdict),
+            Some(DecisionVerdict::Abstain)
+        );
+        assert_eq!(
+            qs.decisions.first().and_then(|d| d.abstain_reason),
+            Some("explicit_abstain")
+        );
+        assert_eq!(
+            qs.decisions.get(1).and_then(|d| d.abstain_reason),
+            Some("order_inconsistent")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn v040_watch_cli_exits_clean_on_verified_v3_and_refused_on_tampered()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(run(&args(&["watch"])), Exit::Usage);
+        let dir =
+            std::env::temp_dir().join(format!("redeye_watch_cli_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let log_path = dir.join("audit_v3.jsonl");
+
+        let policy = policy::load_policy(DEFAULT_POLICY_TOML)
+            .map_err(|e| format!("policy load failed: {e:?}"))?;
+        let ctx = crate::audit_v2::AuditContext::new(
+            crate::audit_v2::HostKind::McpStdio,
+            &policy,
+            None,
+            Some("sess-cli-watch".to_owned()),
+            0,
+        );
+        let v1 = vec![
+            (
+                "ts_unix_ms".to_owned(),
+                crate::json::Value::Int(1_700_000_000_001),
+            ),
+            (
+                "direction".to_owned(),
+                crate::json::Value::Str("client->server".to_owned()),
+            ),
+            (
+                "mode".to_owned(),
+                crate::json::Value::Str("enforce".to_owned()),
+            ),
+            (
+                "verdict".to_owned(),
+                crate::json::Value::Str("allow".to_owned()),
+            ),
+            (
+                "tool".to_owned(),
+                crate::json::Value::Str("mcp/github/get_issue".to_owned()),
+            ),
+            ("bytes".to_owned(), crate::json::Value::Int(64)),
+            ("elapsed_us".to_owned(), crate::json::Value::Int(550)),
+        ];
+        let v2 = crate::audit_v2::record(&ctx, &v1, &crate::audit_v2::EventFacts::default());
+        crate::audit_v3::append_v3_record(&log_path, v2, false)?;
+
+        let p_str = log_path.to_str().ok_or("non-utf8 path")?;
+        assert_eq!(
+            run(&args(&["watch", "--audit", p_str, "--once", "--json"])),
+            Exit::Clean
+        );
+
+        let raw = std::fs::read_to_string(&log_path)?.replacen("\"allow\"", "\"alxow\"", 1);
+        std::fs::write(&log_path, raw)?;
+        assert_eq!(
+            run(&args(&["watch", "--audit", p_str, "--once", "--no-ansi"])),
+            Exit::Refused
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

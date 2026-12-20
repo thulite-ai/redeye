@@ -370,6 +370,18 @@ impl<K: Q8Kernels> JointBoundEncoder<K> {
         self.encoder.layer_tap_weights().is_some()
     }
 
+    /// Optional multi-layer residual tap weights (`[num_layers]`).
+    #[must_use]
+    pub fn layer_tap_weights(&self) -> Option<&[f32]> {
+        self.encoder.layer_tap_weights()
+    }
+
+    /// Optional recurrent-depth loop configuration.
+    #[must_use]
+    pub fn loop_config(&self) -> Option<&crate::encoder::LoopConfig> {
+        self.encoder.loop_config()
+    }
+
     /// One window's fixed logits (`V1`'s, then `A2`'s) and, when `xray` is
     /// asked for and the encoder has the `FiLM` head, every token's three
     /// X-Ray scores, from one backbone pass and one joint pass, every part
