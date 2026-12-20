@@ -352,6 +352,24 @@ impl<K: Q8Kernels> JointBoundEncoder<K> {
         [V1_FIELDS, A2_FIELDS]
     }
 
+    /// Default recurrent-depth passes (`1` for non-looped backbones).
+    #[must_use]
+    pub fn default_loops(&self) -> usize {
+        self.encoder.default_loops()
+    }
+
+    /// Maximum recurrent-depth passes admitted (`1` for non-looped backbones).
+    #[must_use]
+    pub fn max_loops(&self) -> usize {
+        self.encoder.max_loops()
+    }
+
+    /// Whether the backbone uses multi-layer residual tap fusion.
+    #[must_use]
+    pub fn has_layer_tap_fusion(&self) -> bool {
+        self.encoder.layer_tap_weights().is_some()
+    }
+
     /// One window's fixed logits (`V1`'s, then `A2`'s) and, when `xray` is
     /// asked for and the encoder has the `FiLM` head, every token's three
     /// X-Ray scores, from one backbone pass and one joint pass, every part
@@ -370,9 +388,29 @@ impl<K: Q8Kernels> JointBoundEncoder<K> {
     where
         K: Sync,
     {
+        self.score_window_with_loops(token_ids, self.encoder.default_loops(), xray, exec)
+    }
+
+    /// [`Self::score_window`] running an explicit recurrent-depth count `loops`
+    /// (`1..=self.max_loops()`).
+    ///
+    /// # Errors
+    ///
+    /// `Bound` if `loops == 0` or `loops > self.max_loops()`; then as
+    /// [`Self::score_window`].
+    pub fn score_window_with_loops<E: Executor + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        loops: usize,
+        xray: bool,
+        exec: &E,
+    ) -> Result<JointWindow, EncoderError>
+    where
+        K: Sync,
+    {
         let states = self
             .encoder
-            .forward_states_with_exec(token_ids, &self.k, exec)?;
+            .forward_states_with_loops_exec(token_ids, loops, &self.k, exec)?;
         let meter = ScratchMeter::with_budget(JOINT_SCRATCH_BUDGET);
         let pass = self
             .joint

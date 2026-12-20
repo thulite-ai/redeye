@@ -604,6 +604,41 @@ pub fn score_ids_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
     xray: bool,
     exec: &E,
 ) -> Result<ScoredIds, TextError> {
+    score_ids_joint_with_loops(
+        bound,
+        tok,
+        task,
+        body,
+        body_settling,
+        mode,
+        bound.default_loops(),
+        xray,
+        exec,
+    )
+}
+
+/// [`score_ids_joint`] running an explicit recurrent-depth count `loops`
+/// (`1..=bound.max_loops()`).
+///
+/// # Errors
+///
+/// As [`score_ids_joint`], plus `Encoder(EncoderError::Bound)` when `loops`
+/// is zero or exceeds `bound.max_loops()`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "score_ids_joint twin with explicit recurrent-depth loop count"
+)]
+pub fn score_ids_joint_with_loops<K: Q8Kernels + Sync, E: Executor + ?Sized>(
+    bound: &JointBoundEncoder<K>,
+    tok: &AdmittedTokenizer,
+    task: Option<&str>,
+    body: &[u32],
+    body_settling: Settling,
+    mode: TaskMode,
+    loops: usize,
+    xray: bool,
+    exec: &E,
+) -> Result<ScoredIds, TextError> {
     let trained = bound.trained();
     if tok.digest != trained.tokenizer {
         return Err(TextError::TokenizerDigest);
@@ -628,7 +663,7 @@ pub fn score_ids_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
         body,
         body_settling,
         mode,
-        |window| bound.score_window(window, xray, exec),
+        |window| bound.score_window_with_loops(window, loops, xray, exec),
     )
 }
 

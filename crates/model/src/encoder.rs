@@ -760,6 +760,58 @@ impl RedeyeBaseNorms {
     }
 }
 
+/// Optional adaptive recurrent-depth looping parameters (`Looped-Redeye`,
+/// `arXiv:2612.21644`), stored inside `encoder.safetensors` as exact `F32`
+/// tensors (`loop_spec`, `loop_step_emb`, `loop_anchor_gate`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoopConfig {
+    /// First layer index (inclusive) in the recurrent reasoning block.
+    pub loop_start: usize,
+    /// End layer index (exclusive) of the recurrent reasoning block.
+    pub loop_end: usize,
+    /// Default number of recurrent passes (`1..=max_loops`).
+    pub default_loops: usize,
+    /// Maximum admitted recurrent passes (`1..=4`).
+    pub max_loops: usize,
+    /// Per-step residual embedding `[max_loops, hidden_size]` added before
+    /// each recurrent pass.
+    pub step_emb: Vec<f32>,
+    /// Input-injection residual gate `[hidden_size]` applied on `step > 0`
+    /// (`x += anchor_gate * x_entry`) to prevent representation collapse.
+    pub anchor_gate: Vec<f32>,
+}
+
+/// Hard ceiling on recurrent reasoning passes admitted by `LoopConfig`.
+pub const MAX_RECURRENT_LOOPS: usize = 4;
+
+impl LoopConfig {
+    fn check(&self, num_layers: usize, hidden: usize) -> Result<()> {
+        if self.loop_start >= self.loop_end
+            || self.loop_end > num_layers
+            || self.max_loops == 0
+            || self.max_loops > MAX_RECURRENT_LOOPS
+            || self.default_loops == 0
+            || self.default_loops > self.max_loops
+        {
+            return Err(EncoderError::Shape);
+        }
+        check_param(&self.step_emb, mul(self.max_loops, hidden)?)?;
+        check_param(&self.anchor_gate, hidden)?;
+        Ok(())
+    }
+
+    fn try_clone(&self) -> Result<LoopConfig> {
+        Ok(LoopConfig {
+            loop_start: self.loop_start,
+            loop_end: self.loop_end,
+            default_loops: self.default_loops,
+            max_loops: self.max_loops,
+            step_emb: copy_of(&self.step_emb)?,
+            anchor_gate: copy_of(&self.anchor_gate)?,
+        })
+    }
+}
+
 /// An encoder: a checked configuration and its parameters.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EncoderModel {
@@ -767,6 +819,8 @@ pub struct EncoderModel {
     weights: EncoderWeights,
     inverse: Vec<Vec<f32>>,
     redeye: Option<RedeyeBaseNorms>,
+    layer_tap_weights: Option<Vec<f32>>,
+    loop_config: Option<LoopConfig>,
 }
 
 impl EncoderModel {
@@ -866,7 +920,64 @@ impl EncoderModel {
             weights,
             inverse,
             redeye,
+            layer_tap_weights: None,
+            loop_config: None,
         })
+    }
+
+    /// Attach validated multi-layer residual tap fusion weights (`[num_layers]`,
+    /// finite, at least one non-zero). Exact `0.0` entries skip untouched layers;
+    /// non-zero entries accumulate `fused += w[l] * x_l` in strict ascending
+    /// layer order before `final_norm` (`0-ULP` deterministic).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` if `weights.len() != num_layers` or every weight is zero,
+    /// `NonfiniteWeight` if any weight is NaN or infinite.
+    pub fn with_layer_tap_weights(mut self, weights: Vec<f32>) -> Result<EncoderModel> {
+        check_param(&weights, self.config.num_layers)?;
+        if weights.iter().all(|&w| w == 0.0) {
+            return Err(EncoderError::Shape);
+        }
+        self.layer_tap_weights = Some(weights);
+        Ok(self)
+    }
+
+    /// Attach validated adaptive recurrent-depth looping parameters
+    /// (`Looped-Redeye`, `arXiv:2612.21644`).
+    ///
+    /// # Errors
+    ///
+    /// `Shape` on invalid loop bounds or tensor sizes, `NonfiniteWeight` if
+    /// any embedding or gate parameter is NaN or infinite.
+    pub fn with_loop_config(mut self, cfg: LoopConfig) -> Result<EncoderModel> {
+        cfg.check(self.config.num_layers, self.config.hidden_size)?;
+        self.loop_config = Some(cfg);
+        Ok(self)
+    }
+
+    /// Optional multi-layer residual tap fusion weights (`[num_layers]`).
+    #[must_use]
+    pub fn layer_tap_weights(&self) -> Option<&[f32]> {
+        self.layer_tap_weights.as_deref()
+    }
+
+    /// Optional adaptive recurrent-depth looping configuration.
+    #[must_use]
+    pub fn loop_config(&self) -> Option<&LoopConfig> {
+        self.loop_config.as_ref()
+    }
+
+    /// Default number of recurrent passes (`1` for non-looped backbones).
+    #[must_use]
+    pub fn default_loops(&self) -> usize {
+        self.loop_config.as_ref().map_or(1, |c| c.default_loops)
+    }
+
+    /// Maximum admitted recurrent passes (`1` for non-looped backbones).
+    #[must_use]
+    pub fn max_loops(&self) -> usize {
+        self.loop_config.as_ref().map_or(1, |c| c.max_loops)
     }
 
     /// Its configuration.
@@ -930,6 +1041,12 @@ impl EncoderModel {
                 .redeye
                 .as_ref()
                 .map(RedeyeBaseNorms::try_clone)
+                .transpose()?,
+            layer_tap_weights: copy_option(self.layer_tap_weights.as_ref())?,
+            loop_config: self
+                .loop_config
+                .as_ref()
+                .map(LoopConfig::try_clone)
                 .transpose()?,
         })
     }
@@ -1141,6 +1258,48 @@ impl EncoderModel {
     ///
     /// `Shape` when `lora` does not match this encoder's layer count or
     /// dimensions; then as [`EncoderModel::forward_states_with_exec`].
+    /// [`EncoderModel::forward_states_with_exec`] running an explicit
+    /// recurrent-depth count `loops` (`1..=self.max_loops()`).
+    ///
+    /// # Errors
+    ///
+    /// `Bound` if `loops == 0` or `loops > self.max_loops()`; then as
+    /// [`EncoderModel::forward_states_with_exec`].
+    pub fn forward_states_with_loops_exec<K: Q8Kernels + Sync + ?Sized, E: Executor + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        loops: usize,
+        k: &K,
+        exec: &E,
+    ) -> Result<Vec<f32>> {
+        self.forward_states_lanes_opt(token_ids, None, None, Some(loops), k, &Spread(exec))
+    }
+
+    /// [`EncoderModel::forward_states_with_loops_exec`] running inline on the
+    /// caller thread.
+    ///
+    /// # Errors
+    ///
+    /// As [`EncoderModel::forward_states_with_loops_exec`].
+    pub fn forward_states_with_loops_q8<K: Q8Kernels + ?Sized>(
+        &self,
+        token_ids: &[u32],
+        loops: usize,
+        k: &K,
+    ) -> Result<Vec<f32>> {
+        self.forward_states_lanes_opt(token_ids, None, None, Some(loops), k, &Inline)
+    }
+
+    /// [`EncoderModel::forward_states_with_exec`] with an isolated low-rank
+    /// `LoRA` adapter applied on top of the frozen backbone projections (used
+    /// exclusively by `redeye decide` when a kit provides a pinned
+    /// `decide_lora.safetensors` sidecar). Base `scan`, `xray`, and `mcp-proxy`
+    /// paths never pass a `LoRA` adapter, guaranteeing 0-ULP isolation.
+    ///
+    /// # Errors
+    ///
+    /// `Shape` when `lora` does not match this encoder's layer count or
+    /// dimensions; then as [`EncoderModel::forward_states_with_exec`].
     pub fn forward_states_with_lora_exec<K: Q8Kernels + Sync + ?Sized, E: Executor + ?Sized>(
         &self,
         token_ids: &[u32],
@@ -1148,7 +1307,7 @@ impl EncoderModel {
         k: &K,
         exec: &E,
     ) -> Result<Vec<f32>> {
-        self.forward_states_lanes_opt(token_ids, Some(lora), None, k, &Spread(exec))
+        self.forward_states_lanes_opt(token_ids, Some(lora), None, None, k, &Spread(exec))
     }
 
     /// [`EncoderModel::forward_states_with_lora_exec`] running inline on the
@@ -1163,7 +1322,7 @@ impl EncoderModel {
         lora: &crate::decide_lora::EncoderLora,
         k: &K,
     ) -> Result<Vec<f32>> {
-        self.forward_states_lanes_opt(token_ids, Some(lora), None, k, &Inline)
+        self.forward_states_lanes_opt(token_ids, Some(lora), None, None, k, &Inline)
     }
 
     /// Run ONE block-sparse `state_sees_no_questions` shared-state pass over
@@ -1189,7 +1348,7 @@ impl EncoderModel {
         k: &K,
         exec: &E,
     ) -> Result<Vec<f32>> {
-        self.forward_states_lanes_opt(token_ids, Some(lora), Some(layout), k, &Spread(exec))
+        self.forward_states_lanes_opt(token_ids, Some(lora), Some(layout), None, k, &Spread(exec))
     }
 
     /// [`EncoderModel::forward_states_with_lora_layout_exec`] running inline on
@@ -1205,7 +1364,7 @@ impl EncoderModel {
         layout: &crate::decide_lora::SharedStateLayout,
         k: &K,
     ) -> Result<Vec<f32>> {
-        self.forward_states_lanes_opt(token_ids, Some(lora), Some(layout), k, &Inline)
+        self.forward_states_lanes_opt(token_ids, Some(lora), Some(layout), None, k, &Inline)
     }
 
     pub(crate) fn forward_states_lanes<K: Q8Kernels + ?Sized, L: Lanes<K>>(
@@ -1214,7 +1373,7 @@ impl EncoderModel {
         k: &K,
         lanes: &L,
     ) -> Result<Vec<f32>> {
-        self.forward_states_lanes_opt(token_ids, None, None, k, lanes)
+        self.forward_states_lanes_opt(token_ids, None, None, None, k, lanes)
     }
 
     fn admit_layout(
@@ -1237,17 +1396,78 @@ impl EncoderModel {
         Ok((token_ids.len(), max_pos))
     }
 
+    /// Accumulate layer `l`'s hidden state into `fused` when `layer_tap_weights[l]`
+    /// is non-zero (strict binary32 multiply-then-add, `0-ULP` deterministic).
+    fn accumulate_tap(&self, l: usize, x: &[f32], fused: &mut Option<Vec<f32>>) -> Result<()> {
+        let (Some(weights), Some(dst)) = (&self.layer_tap_weights, fused.as_mut()) else {
+            return Ok(());
+        };
+        let w = *weights.get(l).ok_or(EncoderError::Shape)?;
+        if w != 0.0 {
+            for (acc, &v) in dst.iter_mut().zip(x) {
+                *acc += w * v;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "runs one transformer layer (attention + mlp) and optional residual tap accumulation"
+    )]
+    fn run_layer<K: Q8Kernels + ?Sized, L: Lanes<K>>(
+        &self,
+        l: usize,
+        lora: Option<&crate::decide_lora::EncoderLora>,
+        layout: Option<&crate::decide_lora::SharedStateLayout>,
+        pos_ids: Option<&[usize]>,
+        x: &mut [f32],
+        seq: usize,
+        rotary: &Rotary,
+        record_tap: bool,
+        fused: &mut Option<Vec<f32>>,
+        k: &K,
+        lanes: &L,
+    ) -> Result<()> {
+        let layer = self.weights.layers.get(l).ok_or(EncoderError::Shape)?;
+        let layer_lora = match lora {
+            Some(adapter) => Some((
+                adapter.layers.get(l).ok_or(EncoderError::Shape)?,
+                adapter.scale,
+            )),
+            None => None,
+        };
+        self.attention(
+            l, layer, layer_lora, layout, pos_ids, x, seq, rotary, k, lanes,
+        )?;
+        self.mlp(l, layer, layer_lora, x, k, lanes)?;
+        if record_tap {
+            self.accumulate_tap(l, x, fused)?;
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "orchestrates embedding, optional looped recurrent block, optional multi-layer tap fusion, and final norm"
+    )]
     fn forward_states_lanes_opt<K: Q8Kernels + ?Sized, L: Lanes<K>>(
         &self,
         token_ids: &[u32],
         lora: Option<&crate::decide_lora::EncoderLora>,
         layout: Option<&crate::decide_lora::SharedStateLayout>,
+        loops_override: Option<usize>,
         k: &K,
         lanes: &L,
     ) -> Result<Vec<f32>> {
         k.enter()?;
         if let Some(adapter) = lora {
             adapter.check_for_config(&self.config)?;
+        }
+        let max_loops = self.max_loops();
+        let active_loops = loops_override.unwrap_or_else(|| self.default_loops());
+        if active_loops == 0 || active_loops > max_loops {
+            return Err(EncoderError::Bound);
         }
         let (seq, rotary_len, pos_ids) = if let Some(lay) = layout {
             let (s, max_pos) = self.admit_layout(token_ids, lay)?;
@@ -1271,27 +1491,93 @@ impl EncoderModel {
             self.norm_rows(&mut x, n, bias, k, lanes)?;
         }
         let rotary = self.rotary_tables(rotary_len, k, lanes)?;
-        for (l, layer) in self.weights.layers.iter().enumerate() {
-            let layer_lora = match lora {
-                Some(adapter) => Some((
-                    adapter.layers.get(l).ok_or(EncoderError::Shape)?,
-                    adapter.scale,
-                )),
-                None => None,
-            };
-            self.attention(
-                l,
-                layer,
-                layer_lora,
-                layout,
-                pos_ids.as_deref(),
-                &mut x,
-                seq,
-                &rotary,
-                k,
-                lanes,
-            )?;
-            self.mlp(l, layer, layer_lora, &mut x, k, lanes)?;
+        let mut fused = if self.layer_tap_weights.is_some() {
+            Some(zeros(x.len())?)
+        } else {
+            None
+        };
+        if let Some(lc) = &self.loop_config {
+            for l in 0..lc.loop_start {
+                self.run_layer(
+                    l,
+                    lora,
+                    layout,
+                    pos_ids.as_deref(),
+                    &mut x,
+                    seq,
+                    &rotary,
+                    true,
+                    &mut fused,
+                    k,
+                    lanes,
+                )?;
+            }
+            let x_entry = copy_of(&x)?;
+            for step in 0..active_loops {
+                let emb = row(&lc.step_emb, step, h)?;
+                for tok in x.chunks_exact_mut(h) {
+                    for (v, &e) in tok.iter_mut().zip(emb) {
+                        *v += e;
+                    }
+                }
+                if step > 0 {
+                    for (tok, entry) in x.chunks_exact_mut(h).zip(x_entry.chunks_exact(h)) {
+                        for ((v, &e), &g) in tok.iter_mut().zip(entry).zip(&lc.anchor_gate) {
+                            *v += g * e;
+                        }
+                    }
+                }
+                let is_final_pass = step.saturating_add(1) == active_loops;
+                for l in lc.loop_start..lc.loop_end {
+                    self.run_layer(
+                        l,
+                        lora,
+                        layout,
+                        pos_ids.as_deref(),
+                        &mut x,
+                        seq,
+                        &rotary,
+                        is_final_pass,
+                        &mut fused,
+                        k,
+                        lanes,
+                    )?;
+                }
+            }
+            for l in lc.loop_end..self.weights.layers.len() {
+                self.run_layer(
+                    l,
+                    lora,
+                    layout,
+                    pos_ids.as_deref(),
+                    &mut x,
+                    seq,
+                    &rotary,
+                    true,
+                    &mut fused,
+                    k,
+                    lanes,
+                )?;
+            }
+        } else {
+            for l in 0..self.weights.layers.len() {
+                self.run_layer(
+                    l,
+                    lora,
+                    layout,
+                    pos_ids.as_deref(),
+                    &mut x,
+                    seq,
+                    &rotary,
+                    true,
+                    &mut fused,
+                    k,
+                    lanes,
+                )?;
+            }
+        }
+        if let Some(acc) = fused {
+            x = acc;
         }
         let bias = self.redeye.as_ref().map(|r| r.final_norm_bias.as_slice());
         self.norm_rows(&mut x, &self.weights.final_norm, bias, k, lanes)?;
@@ -3434,4 +3720,245 @@ pub fn check_q8_pairs(shards: &ShardSet<'_>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "test module builds synthetic weights and asserts exact bit equality"
+)]
+mod v040_arch_tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::{
+        EncoderArch, EncoderConfig, EncoderError, EncoderLayer, EncoderModel, EncoderWeights,
+        LoopConfig, RedeyeBaseLayerNorms, RedeyeBaseNorms,
+    };
+    use crate::exec::Executor;
+    use crate::quant_i8::{LinearLayer, ScalarQ8};
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "deterministic synthetic test weights only"
+    )]
+    fn det_vec(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let u = ((s >> 40) as f32) / 16_777_216.0_f32;
+                (u * 2.0 - 1.0) * scale
+            })
+            .collect()
+    }
+
+    fn micro_redeye_4l() -> EncoderModel {
+        let h = 16;
+        let inter = 32;
+        let vocab = 32;
+        let cfg = EncoderConfig {
+            arch: EncoderArch::RedeyeBaseV1,
+            vocab_size: vocab,
+            hidden_size: h,
+            num_layers: 4,
+            num_heads: 2,
+            head_dim: 8,
+            intermediate_size: inter,
+            norm_eps: 1e-5,
+            layer_window_radii: vec![None, Some(4), Some(4), Some(4)],
+            layer_rope_theta: vec![160_000.0, 10_000.0, 10_000.0, 10_000.0],
+            max_seq_len: 64,
+        };
+        let mut layers = Vec::new();
+        let mut layer_norms = Vec::new();
+        for l in 0..4_u64 {
+            let b = 100 + l * 17;
+            layers.push(EncoderLayer {
+                pre_attn_norm: Some(vec![1.0; h]),
+                query: LinearLayer::f32(det_vec(h * h, b, 0.25), None, h, h)
+                    .unwrap()
+                    .to_q8()
+                    .unwrap(),
+                key: LinearLayer::f32(det_vec(h * h, b + 1, 0.25), None, h, h)
+                    .unwrap()
+                    .to_q8()
+                    .unwrap(),
+                value: LinearLayer::f32(det_vec(h * h, b + 2, 0.25), None, h, h)
+                    .unwrap()
+                    .to_q8()
+                    .unwrap(),
+                output: LinearLayer::f32(det_vec(h * h, b + 3, 0.25), None, h, h)
+                    .unwrap()
+                    .to_q8()
+                    .unwrap(),
+                mlp_norm: vec![1.0; h],
+                gate: LinearLayer::f32(det_vec(inter * h, b + 4, 0.25), None, inter, h)
+                    .unwrap()
+                    .to_q8()
+                    .unwrap(),
+                up: LinearLayer::f32(det_vec(inter * h, b + 5, 0.25), None, inter, h)
+                    .unwrap()
+                    .to_q8()
+                    .unwrap(),
+                down: LinearLayer::f32(det_vec(h * inter, b + 6, 0.25), None, h, inter)
+                    .unwrap()
+                    .to_q8()
+                    .unwrap(),
+            });
+            layer_norms.push(RedeyeBaseLayerNorms {
+                attn_norm_bias: vec![0.0; h],
+                mlp_norm_bias: vec![0.0; h],
+                q_norm_weight: vec![1.0; 8],
+                q_norm_bias: vec![0.0; 8],
+                k_norm_weight: vec![1.0; 8],
+                k_norm_bias: vec![0.0; 8],
+            });
+        }
+        let weights = EncoderWeights {
+            embeddings: det_vec(vocab * h, 7, 0.5),
+            embedding_norm: Some(vec![1.0; h]),
+            layers,
+            final_norm: vec![1.0; h],
+        };
+        let norms = RedeyeBaseNorms {
+            embedding_norm_bias: vec![0.0; h],
+            layers: layer_norms,
+            final_norm_bias: vec![0.0; h],
+        };
+        EncoderModel::new_redeye_base(cfg, weights, norms).unwrap()
+    }
+
+    struct FourChunkExec;
+
+    impl Executor for FourChunkExec {
+        fn threads(&self) -> usize {
+            4
+        }
+
+        fn for_chunks<T: Send, F>(
+            &self,
+            output: &mut [T],
+            chunk_len: usize,
+            work: F,
+        ) -> Result<(), EncoderError>
+        where
+            F: Fn(usize, &mut [T]) -> Result<(), EncoderError> + Sync,
+        {
+            for (first, run) in output.chunks_mut(chunk_len).enumerate() {
+                work(first, run)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn layer_tap_fusion_and_looped_depth_are_zero_ulp_and_fail_closed() {
+        let base = micro_redeye_4l();
+        let toks = [1_u32, 4, 7, 11, 2, 9, 15, 3];
+        let base_out = base.forward_states(&toks).unwrap();
+
+        // Non-looped model refuses loops != 1.
+        assert_eq!(
+            base.forward_states_with_loops_q8(&toks, 0, &ScalarQ8),
+            Err(EncoderError::Bound)
+        );
+        assert_eq!(
+            base.forward_states_with_loops_q8(&toks, 2, &ScalarQ8),
+            Err(EncoderError::Bound)
+        );
+        assert_eq!(
+            bits(
+                &base
+                    .forward_states_with_loops_q8(&toks, 1, &ScalarQ8)
+                    .unwrap()
+            ),
+            bits(&base_out)
+        );
+
+        // One-hot final-layer tap weight matches baseline bit-for-bit.
+        let one_hot = base
+            .clone()
+            .with_layer_tap_weights(vec![0.0, 0.0, 0.0, 1.0])
+            .unwrap();
+        assert_eq!(
+            bits(&one_hot.forward_states(&toks).unwrap()),
+            bits(&base_out)
+        );
+
+        // All-zero or wrong-length tap weights are refused fail-closed.
+        assert_eq!(
+            base.clone()
+                .with_layer_tap_weights(vec![0.0, 0.0, 0.0, 0.0]),
+            Err(EncoderError::Shape)
+        );
+        assert_eq!(
+            base.clone().with_layer_tap_weights(vec![0.5, 0.5]),
+            Err(EncoderError::Shape)
+        );
+
+        // Zero-shock LoopConfig at T=1 matches baseline bit-for-bit.
+        let zero_loop = base
+            .clone()
+            .with_loop_config(LoopConfig {
+                loop_start: 1,
+                loop_end: 3,
+                default_loops: 1,
+                max_loops: 3,
+                step_emb: vec![0.0; 3 * 16],
+                anchor_gate: vec![0.0; 16],
+            })
+            .unwrap();
+        assert_eq!(
+            bits(&zero_loop.forward_states(&toks).unwrap()),
+            bits(&base_out)
+        );
+
+        // Combined multi-layer tap fusion + recurrent depth T=1,2,3 are 0-ULP across executors.
+        let alien = base
+            .with_layer_tap_weights(vec![0.0, 0.25, 0.25, 0.5])
+            .unwrap()
+            .with_loop_config(LoopConfig {
+                loop_start: 1,
+                loop_end: 3,
+                default_loops: 1,
+                max_loops: 3,
+                step_emb: det_vec(3 * 16, 999, 0.05),
+                anchor_gate: det_vec(16, 1001, 0.1),
+            })
+            .unwrap()
+            .quantize_to_q8()
+            .unwrap();
+
+        let s1 = alien
+            .forward_states_with_loops_q8(&toks, 1, &ScalarQ8)
+            .unwrap();
+        let s2 = alien
+            .forward_states_with_loops_q8(&toks, 2, &ScalarQ8)
+            .unwrap();
+        let s3 = alien
+            .forward_states_with_loops_q8(&toks, 3, &ScalarQ8)
+            .unwrap();
+        assert_ne!(bits(&s1), bits(&base_out));
+        assert_ne!(bits(&s1), bits(&s2));
+        assert_ne!(bits(&s2), bits(&s3));
+        assert_eq!(
+            bits(
+                &alien
+                    .forward_states_with_loops_exec(&toks, 2, &ScalarQ8, &FourChunkExec)
+                    .unwrap()
+            ),
+            bits(&s2)
+        );
+        assert_eq!(
+            alien.forward_states_with_loops_q8(&toks, 4, &ScalarQ8),
+            Err(EncoderError::Bound)
+        );
+    }
 }

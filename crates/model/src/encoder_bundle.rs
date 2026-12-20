@@ -87,9 +87,10 @@ use redeye_core::hash::sha256::{SHA256_BYTES, sha256};
 
 use crate::encoder::{
     AffineNorm, ClassifierHead, EncoderArch, EncoderConfig, EncoderError, EncoderLayer,
-    EncoderModel, EncoderWeights, HeadTrunk, MultiHeadClassifier, MultiHeadModel, NamedHead,
-    OptionHead, OptionModel, Projection, Q8_SCALE_SUFFIX, RedeyeBaseLayerNorms, RedeyeBaseNorms,
-    WeightLoadMode, check_q8_pairs, load_linear_as, load_linear_slice_as, load_vector,
+    EncoderModel, EncoderWeights, HeadTrunk, LoopConfig, MAX_RECURRENT_LOOPS, MultiHeadClassifier,
+    MultiHeadModel, NamedHead, OptionHead, OptionModel, Projection, Q8_SCALE_SUFFIX,
+    RedeyeBaseLayerNorms, RedeyeBaseNorms, WeightLoadMode, check_q8_pairs, load_linear_as,
+    load_linear_slice_as, load_vector,
 };
 use crate::exec::Executor;
 use crate::quant_i8::{LinearLayer, Q8Kernels};
@@ -798,7 +799,38 @@ fn part(parts: &mut impl Iterator<Item = LinearLayer>) -> Result<LinearLayer, En
     parts.next().ok_or(EncoderError::Shape)
 }
 
-/// A `RedeyeBaseV1` encoder by [`REDEYE_BASE_TENSORS`]' names.
+/// Parse a strictly non-negative exact integer encoded in `f32` (`0..=upper`).
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "exact small non-negative integer metadata verified via round-trip cast <= upper"
+)]
+fn parse_exact_small_usize(val: f32, upper: usize) -> Result<usize, EncoderError> {
+    if !val.is_finite() || val < 0.0 || val > (upper as f32) {
+        return Err(EncoderError::Shape);
+    }
+    let idx = val as usize;
+    if (idx as f32).to_bits() != val.to_bits() && !(idx == 0 && val == 0.0) {
+        return Err(EncoderError::Shape);
+    }
+    if idx > upper {
+        return Err(EncoderError::Shape);
+    }
+    Ok(idx)
+}
+
+/// Optional `v0.4.0` multi-layer residual tap fusion tensor (`F32 [num_layers]`).
+const LAYER_TAP_WEIGHTS_TENSOR: &str = "layer_tap_weights";
+/// Optional `v0.4.0` looped recurrent-depth spec tensor (`F32 [4]`).
+const LOOP_SPEC_TENSOR: &str = "loop_spec";
+/// Optional `v0.4.0` looped recurrent-depth step embedding (`F32 [max_loops, hidden]`).
+const LOOP_STEP_EMB_TENSOR: &str = "loop_step_emb";
+/// Optional `v0.4.0` looped recurrent-depth anchor gate (`F32 [hidden]`).
+const LOOP_ANCHOR_GATE_TENSOR: &str = "loop_anchor_gate";
+
+/// A `RedeyeBaseV1` encoder by [`REDEYE_BASE_TENSORS`]' names, plus optional
+/// `v0.4.0` multi-layer residual tap fusion and adaptive recurrent-depth tensors.
 fn read_redeye_base(
     r: &mut Reader<'_, '_>,
     layout: &EncoderLayout,
@@ -855,7 +887,7 @@ fn read_redeye_base(
         });
     }
     let (final_norm, final_norm_bias) = r.pair(final_norm_name, h)?;
-    EncoderModel::new_redeye_base(
+    let mut model = EncoderModel::new_redeye_base(
         c.clone(),
         EncoderWeights {
             embeddings,
@@ -868,7 +900,39 @@ fn read_redeye_base(
             layers: norms,
             final_norm_bias,
         },
-    )
+    )?;
+    if r.set.tensor(LAYER_TAP_WEIGHTS_TENSOR).is_some() {
+        let tap_weights = r.vector(joined(&[LAYER_TAP_WEIGHTS_TENSOR])?, c.num_layers)?;
+        model = model.with_layer_tap_weights(tap_weights)?;
+    }
+    let has_spec = r.set.tensor(LOOP_SPEC_TENSOR).is_some();
+    let has_emb = r.set.tensor(LOOP_STEP_EMB_TENSOR).is_some();
+    let has_gate = r.set.tensor(LOOP_ANCHOR_GATE_TENSOR).is_some();
+    if has_spec || has_emb || has_gate {
+        if !(has_spec && has_emb && has_gate) {
+            return Err(EncoderError::Shape);
+        }
+        let spec = r.vector(joined(&[LOOP_SPEC_TENSOR])?, 4)?;
+        let &[ls, le, def_l, max_l] = spec.first_chunk::<4>().ok_or(EncoderError::Shape)?;
+        let loop_start = parse_exact_small_usize(ls, c.num_layers)?;
+        let loop_end = parse_exact_small_usize(le, c.num_layers)?;
+        let max_loops = parse_exact_small_usize(max_l, MAX_RECURRENT_LOOPS)?;
+        let default_loops = parse_exact_small_usize(def_l, max_loops)?;
+        if max_loops == 0 || default_loops == 0 {
+            return Err(EncoderError::Shape);
+        }
+        let step_emb = r.embeddings_named(LOOP_STEP_EMB_TENSOR, max_loops, h)?;
+        let anchor_gate = r.vector(joined(&[LOOP_ANCHOR_GATE_TENSOR])?, h)?;
+        model = model.with_loop_config(LoopConfig {
+            loop_start,
+            loop_end,
+            default_loops,
+            max_loops,
+            step_emb,
+            anchor_gate,
+        })?;
+    }
+    Ok(model)
 }
 
 /// A `RedeyeBaseV1` encoder read whole from `shards` under `layout`
@@ -1416,4 +1480,251 @@ pub fn load_and_admit_option_model<K: Q8Kernels>(
         k,
         shard_sha256,
     })
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "test module builds synthetic safetensors bundles and asserts fail-closed behavior"
+)]
+mod v040_bundle_tests {
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::{
+        BundleError, EncoderLayout, LAYER_TAP_WEIGHTS_TENSOR, LOOP_ANCHOR_GATE_TENSOR,
+        LOOP_SPEC_TENSOR, LOOP_STEP_EMB_TENSOR, load_redeye_base,
+    };
+    use crate::encoder::{EncoderArch, EncoderConfig, EncoderError, WeightLoadMode};
+    use crate::quant_i8::ScalarQ8;
+    use crate::safetensors::{Dtype, ShardSet, TensorSpec, encode_safetensors};
+
+    type TensorEntry = (String, Dtype, Vec<usize>, Vec<u8>);
+
+    fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(vals.len() * 4);
+        for v in vals {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+
+    fn base_redeye_tensors() -> (EncoderConfig, Vec<TensorEntry>) {
+        let cfg = EncoderConfig {
+            arch: EncoderArch::RedeyeBaseV1,
+            vocab_size: 16,
+            hidden_size: 8,
+            num_layers: 2,
+            num_heads: 2,
+            head_dim: 4,
+            intermediate_size: 16,
+            norm_eps: 1e-5,
+            layer_window_radii: vec![None, Some(4)],
+            layer_rope_theta: vec![160_000.0, 10_000.0],
+            max_seq_len: 32,
+        };
+        let (h, inter, hd) = (8_usize, 16_usize, 4_usize);
+        let emb_vals: Vec<f32> = (0..16 * h)
+            .map(|i| f32::from(u8::try_from((i % 13) + 1).unwrap()) * 0.1)
+            .collect();
+        let mut items: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = vec![
+            (
+                String::from("tok_emb.weight"),
+                Dtype::F32,
+                vec![16, h],
+                f32_bytes(&emb_vals),
+            ),
+            (
+                String::from("emb_norm.weight"),
+                Dtype::F32,
+                vec![h],
+                f32_bytes(&vec![1.0; h]),
+            ),
+            (
+                String::from("emb_norm.bias"),
+                Dtype::F32,
+                vec![h],
+                f32_bytes(&vec![0.0; h]),
+            ),
+            (
+                String::from("final_norm.weight"),
+                Dtype::F32,
+                vec![h],
+                f32_bytes(&vec![1.0; h]),
+            ),
+            (
+                String::from("final_norm.bias"),
+                Dtype::F32,
+                vec![h],
+                f32_bytes(&vec![0.0; h]),
+            ),
+        ];
+        for l in 0..2_usize {
+            for (name, len, fill) in [
+                ("attn_norm.weight", h, 1.0),
+                ("attn_norm.bias", h, 0.0),
+                ("q_norm.weight", hd, 1.0),
+                ("q_norm.bias", hd, 0.0),
+                ("k_norm.weight", hd, 1.0),
+                ("k_norm.bias", hd, 0.0),
+                ("ffn_norm.weight", h, 1.0),
+                ("ffn_norm.bias", h, 0.0),
+            ] {
+                items.push((
+                    format!("layers.{l}.{name}"),
+                    Dtype::F32,
+                    vec![len],
+                    f32_bytes(&vec![fill; len]),
+                ));
+            }
+            for (name, rows, cols) in [
+                ("qkv.weight", 3 * h, h),
+                ("wo.weight", h, h),
+                ("wi.weight", 2 * inter, h),
+                ("wo_ffn.weight", h, inter),
+            ] {
+                let w_bytes: Vec<u8> = (0..rows * cols)
+                    .map(|i| {
+                        if i % 2 == 0 {
+                            3_u8
+                        } else {
+                            (-2_i8).to_ne_bytes()[0]
+                        }
+                    })
+                    .collect();
+                items.push((
+                    format!("layers.{l}.{name}"),
+                    Dtype::I8,
+                    vec![rows, cols],
+                    w_bytes,
+                ));
+                items.push((
+                    format!("layers.{l}.{name}.q8_scale"),
+                    Dtype::F32,
+                    vec![rows],
+                    f32_bytes(&vec![0.02; rows]),
+                ));
+            }
+        }
+        (cfg, items)
+    }
+
+    fn encode(items: &[TensorEntry]) -> Vec<u8> {
+        let specs: Vec<TensorSpec<'_>> = items
+            .iter()
+            .map(|(n, dt, sh, b)| TensorSpec {
+                name: n.as_str(),
+                dtype: *dt,
+                shape: sh.as_slice(),
+                bytes: b.as_slice(),
+            })
+            .collect();
+        encode_safetensors(&specs).unwrap()
+    }
+
+    #[test]
+    fn load_redeye_base_reads_optional_tap_and_loop_tensors_and_refuses_malformed() {
+        let (cfg, base_items) = base_redeye_tensors();
+        let layout = EncoderLayout::redeye_base(cfg, WeightLoadMode::Q8Only);
+
+        // 1. Baseline v0.3 shard without tap/loop loads cleanly with max_loops = 1.
+        let bytes_base = encode(&base_items);
+        let set_base = ShardSet::single(&bytes_base).unwrap();
+        let m_base = load_redeye_base(&set_base, &layout).unwrap();
+        assert_eq!(m_base.max_loops(), 1);
+        assert!(m_base.layer_tap_weights().is_none());
+
+        // 2. Full v0.4 shard with tap weights + loop trio loads cleanly and supports T=1..=2.
+        let mut v4_items = base_items.clone();
+        v4_items.push((
+            String::from(LAYER_TAP_WEIGHTS_TENSOR),
+            Dtype::F32,
+            vec![2],
+            f32_bytes(&[0.25, 0.75]),
+        ));
+        v4_items.push((
+            String::from(LOOP_SPEC_TENSOR),
+            Dtype::F32,
+            vec![4],
+            f32_bytes(&[0.0, 2.0, 1.0, 2.0]),
+        ));
+        let step_vals: Vec<f32> = (0..16_u8).map(|i| f32::from(i + 1) * 0.05).collect();
+        v4_items.push((
+            String::from(LOOP_STEP_EMB_TENSOR),
+            Dtype::F32,
+            vec![2, 8],
+            f32_bytes(&step_vals),
+        ));
+        v4_items.push((
+            String::from(LOOP_ANCHOR_GATE_TENSOR),
+            Dtype::F32,
+            vec![8],
+            f32_bytes(&[0.1; 8]),
+        ));
+        let bytes_v4 = encode(&v4_items);
+        let set_v4 = ShardSet::single(&bytes_v4).unwrap();
+        let m_v4 = load_redeye_base(&set_v4, &layout).unwrap();
+        assert_eq!(m_v4.max_loops(), 2);
+        assert_eq!(m_v4.default_loops(), 1);
+        assert_eq!(m_v4.layer_tap_weights(), Some([0.25, 0.75].as_slice()));
+        let t1 = m_v4
+            .forward_states_with_loops_q8(&[1, 2, 3], 1, &ScalarQ8)
+            .unwrap();
+        let t2 = m_v4
+            .forward_states_with_loops_q8(&[1, 2, 3], 2, &ScalarQ8)
+            .unwrap();
+        assert_ne!(t1, t2);
+
+        // 3. Partial loop trio (missing loop_anchor_gate) fails closed as Shape.
+        let mut partial = base_items.clone();
+        partial.push((
+            String::from(LOOP_SPEC_TENSOR),
+            Dtype::F32,
+            vec![4],
+            f32_bytes(&[0.0, 2.0, 1.0, 2.0]),
+        ));
+        partial.push((
+            String::from(LOOP_STEP_EMB_TENSOR),
+            Dtype::F32,
+            vec![2, 8],
+            f32_bytes(&[0.0; 16]),
+        ));
+        let bytes_partial = encode(&partial);
+        let set_partial = ShardSet::single(&bytes_partial).unwrap();
+        assert_eq!(
+            load_redeye_base(&set_partial, &layout),
+            Err(BundleError::Encoder(EncoderError::Shape))
+        );
+
+        // 4. Fractional loop_spec fails closed as Shape.
+        let mut bad_spec = base_items;
+        bad_spec.push((
+            String::from(LOOP_SPEC_TENSOR),
+            Dtype::F32,
+            vec![4],
+            f32_bytes(&[0.5, 2.0, 1.0, 2.0]),
+        ));
+        bad_spec.push((
+            String::from(LOOP_STEP_EMB_TENSOR),
+            Dtype::F32,
+            vec![2, 8],
+            f32_bytes(&[0.0; 16]),
+        ));
+        bad_spec.push((
+            String::from(LOOP_ANCHOR_GATE_TENSOR),
+            Dtype::F32,
+            vec![8],
+            f32_bytes(&[0.0; 8]),
+        ));
+        let bytes_bad = encode(&bad_spec);
+        let set_bad = ShardSet::single(&bytes_bad).unwrap();
+        assert_eq!(
+            load_redeye_base(&set_bad, &layout),
+            Err(BundleError::Encoder(EncoderError::Shape))
+        );
+    }
 }
