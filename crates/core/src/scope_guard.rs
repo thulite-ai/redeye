@@ -730,8 +730,13 @@ fn is_shell_env_assignment(tok: &str) -> bool {
 /// If `tokens[idx]` at command position is a leading `VAR=val` assignment or a
 /// transparent command wrapper (`env`, `command`, `exec`, `builtin`, `nohup`,
 /// `time`, `nice`, `timeout`, `sudo`, `stdbuf`), return the index of the next
-/// token still in command position.
-fn skip_command_prefix(tokens: &[String], idx: usize) -> Option<usize> {
+/// token still in command position and push any `env -S` / `--split-string`
+/// command payload into `split_cmds`.
+fn skip_command_prefix(
+    tokens: &[String],
+    idx: usize,
+    split_cmds: &mut Vec<String>,
+) -> Option<usize> {
     let tok = tokens.get(idx)?.as_str();
     if is_shell_env_assignment(tok) {
         return Some(idx.saturating_add(1));
@@ -763,11 +768,39 @@ fn skip_command_prefix(tokens: &[String], idx: usize) -> Option<usize> {
                     break;
                 }
                 if arg == "--" {
-                    return Some(next.saturating_add(1));
+                    return if base == "timeout" && !skipped_duration {
+                        Some(next.saturating_add(2))
+                    } else {
+                        Some(next.saturating_add(1))
+                    };
                 }
                 if arg.starts_with('-') {
+                    if base == "env" {
+                        if let Some(payload) = arg
+                            .strip_prefix("--split-string=")
+                            .or_else(|| arg.strip_prefix("-S").filter(|s| !s.is_empty()))
+                        {
+                            split_cmds.push(String::from(payload));
+                            next = next.saturating_add(1);
+                            continue;
+                        }
+                        let is_split_flag = arg == "-S"
+                            || arg == "--split-string"
+                            || (!arg.starts_with("--") && arg.as_bytes().last() == Some(&b'S'));
+                        if is_split_flag {
+                            if let Some(payload) = tokens.get(next.saturating_add(1))
+                                && !is_shell_operator(payload)
+                            {
+                                split_cmds.push(payload.clone());
+                                next = next.saturating_add(2);
+                                continue;
+                            }
+                            next = next.saturating_add(1);
+                            continue;
+                        }
+                    }
                     if (base == "env"
-                        && matches!(arg.as_str(), "-u" | "-C" | "-S" | "--unset" | "--chdir"))
+                        && matches!(arg.as_str(), "-u" | "-C" | "--unset" | "--chdir"))
                         || (base == "nice" && matches!(arg.as_str(), "-n" | "--adjustment"))
                         || (base == "sudo"
                             && matches!(arg.as_str(), "-u" | "-g" | "-C" | "-h" | "-p"))
@@ -807,9 +840,16 @@ fn extract_nested_c_scripts(command: &str, depth: usize, out: &mut Vec<String>) 
             idx = idx.saturating_add(1);
             continue;
         }
-        if at_cmd_pos && let Some(next_idx) = skip_command_prefix(&tokens, idx) {
-            idx = next_idx;
-            continue;
+        if at_cmd_pos {
+            let mut split_cmds = Vec::new();
+            if let Some(next_idx) = skip_command_prefix(&tokens, idx, &mut split_cmds) {
+                for nested in split_cmds {
+                    out.push(nested.clone());
+                    extract_nested_c_scripts(&nested, depth.saturating_add(1), out);
+                }
+                idx = next_idx;
+                continue;
+            }
         }
         let base = command_basename(tok).to_ascii_lowercase();
         let verb_is_start = at_cmd_pos;
@@ -888,9 +928,24 @@ fn extract_shell_write_targets_depth(
             idx = idx.saturating_add(1);
             continue;
         }
-        if at_cmd_pos && let Some(next_idx) = skip_command_prefix(&tokens, idx) {
-            idx = next_idx;
-            continue;
+        if at_cmd_pos {
+            let mut split_cmds = Vec::new();
+            if let Some(next_idx) = skip_command_prefix(&tokens, idx, &mut split_cmds) {
+                for nested in split_cmds {
+                    if depth >= MAX_SHELL_NEST_DEPTH {
+                        out.push(String::new());
+                    } else {
+                        extract_shell_write_targets_depth(
+                            &nested,
+                            depth.saturating_add(1),
+                            out,
+                            opaque_write,
+                        );
+                    }
+                }
+                idx = next_idx;
+                continue;
+            }
         }
         // Mutating command verbs: capture positional path arguments until next operator.
         let lower = command_basename(tok).to_ascii_lowercase();
@@ -1754,6 +1809,22 @@ mod tests {
         );
         assert_eq!(
             policy.check_shell_command("command git checkout --pathspec-from-file docs/list"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("timeout -- 5 git apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -S \"git apply fix.patch\""),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env --split-string 'git apply fix.patch'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env --split-string='git apply fix.patch'"),
             ScopeVerdict::OutOfScope
         );
         assert_eq!(
