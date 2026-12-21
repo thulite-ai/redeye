@@ -1942,6 +1942,7 @@ mod tests {
             manifest_lock: None,
             redact_spans: false,
             intent_checker: None,
+            guards: crate::mcp_proxy::RuntimeGuards::default(),
         };
         let up = parse_upstream(&format!("http://127.0.0.1:{upstream}/mcp")).unwrap();
         std::thread::spawn(move || serve(&listener, cfg, up));

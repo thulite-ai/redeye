@@ -1,0 +1,803 @@
+//! Deterministic allowed-scope path gate and verification-bypass / scanner-suppression
+//! detector (`no_std` + `alloc`).
+//!
+//! Addresses the empirical failure modes documented in `arXiv:2612.09551`
+//! (*I Told You Not To*): coding agents ignore visible owner rules (`38.1%`
+//! baseline, rising to `84.4%` after two context compactions) and silently add
+//! linter/security-scanner suppressions, test skips, or out-of-scope edits when
+//! runtime checks lack task-scope context.
+//!
+//! All matching is deterministic, bounded, and linear/quadratic without regex
+//! backtracking (`#![forbid(unsafe_code)]`, `#![no_std]`).
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::memory_guard::{MemoryTargetKind, PathReject, classify_protected_path};
+use crate::prepass::{Settling, decode_boundary};
+
+/// Maximum number of `--allowed-scope` glob patterns admitted in one policy.
+pub const MAX_SCOPE_PATTERNS: usize = 32;
+/// Maximum byte length of a single scope glob pattern.
+pub const MAX_SCOPE_PATTERN_BYTES: usize = 256;
+/// Maximum input bytes scanned by the deterministic suppression guard before failing closed.
+pub const MAX_SUPPRESSION_SCAN_BYTES: usize = 262_144;
+
+/// Why a `--allowed-scope` glob pattern was refused at parse time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopePatternError {
+    /// Pattern was empty after trimming.
+    Empty,
+    /// Pattern exceeded [`MAX_SCOPE_PATTERN_BYTES`].
+    TooLong,
+    /// Too many patterns (`>` [`MAX_SCOPE_PATTERNS`]).
+    TooMany,
+    /// Pattern contained an embedded NUL byte.
+    NulByte,
+    /// Pattern failed boundary canonicalization or did not settle.
+    Malformed,
+    /// Pattern contained a `..` traversal component.
+    Traversal,
+}
+
+impl ScopePatternError {
+    /// Stable refusal name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Empty => "scope-pattern-empty",
+            Self::TooLong => "scope-pattern-too-long",
+            Self::TooMany => "scope-pattern-too-many",
+            Self::NulByte => "scope-pattern-nul-byte",
+            Self::Malformed => "scope-pattern-malformed",
+            Self::Traversal => "scope-pattern-traversal",
+        }
+    }
+}
+
+/// Outcome of checking a write/delete target path against a [`ScopePolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeVerdict {
+    /// Target path matched at least one admitted allowed-scope pattern.
+    Allowed,
+    /// Target path resolved cleanly but fell outside every admitted scope pattern.
+    OutOfScope,
+    /// Target path was empty, oversized, NUL-carrying, malformed, unsettled, or escaped root.
+    RefusedPath,
+}
+
+/// Validated, canonicalized allowed-scope write policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopePolicy {
+    patterns: Vec<String>,
+}
+
+impl ScopePolicy {
+    /// Parse and canonicalize a list of allowed-scope glob patterns (e.g. `src/**`,
+    /// `tests/*.rs`, `Cargo.toml`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScopePatternError`] if the list is empty, exceeds [`MAX_SCOPE_PATTERNS`],
+    /// or any pattern is empty, oversized, contains NUL or `..`, or fails to settle.
+    pub fn parse<S: AsRef<str>>(raw_patterns: &[S]) -> Result<Self, ScopePatternError> {
+        if raw_patterns.is_empty() {
+            return Err(ScopePatternError::Empty);
+        }
+        if raw_patterns.len() > MAX_SCOPE_PATTERNS {
+            return Err(ScopePatternError::TooMany);
+        }
+        let mut patterns = Vec::with_capacity(raw_patterns.len());
+        for raw in raw_patterns {
+            let pat = canonicalize_pattern(raw.as_ref())?;
+            patterns.push(pat);
+        }
+        Ok(Self { patterns })
+    }
+
+    /// The canonicalized pattern strings.
+    #[must_use]
+    pub fn patterns(&self) -> &[String] {
+        &self.patterns
+    }
+
+    /// Compact comma-joined summary for task-intent context binding.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        self.patterns.join(", ")
+    }
+
+    /// Check one raw target path against the allowed-scope patterns.
+    ///
+    /// Reuses [`classify_protected_path`] so confusables, case folding, backslashes,
+    /// trailing dots/spaces, `.` / `..`, NUL bytes, and root escapes are handled
+    /// identically to the persistent-memory shield.
+    #[must_use]
+    pub fn check_path(&self, raw_path: &str) -> ScopeVerdict {
+        match classify_protected_path(raw_path) {
+            Err(
+                PathReject::Empty
+                | PathReject::TooLong
+                | PathReject::NulByte
+                | PathReject::Malformed
+                | PathReject::Unsettled,
+            ) => ScopeVerdict::RefusedPath,
+            Ok(norm) => {
+                if norm.kind == MemoryTargetKind::RootEscape || norm.normalized.is_empty() {
+                    return ScopeVerdict::RefusedPath;
+                }
+                if self
+                    .patterns
+                    .iter()
+                    .any(|pat| glob_match(pat, &norm.normalized))
+                {
+                    ScopeVerdict::Allowed
+                } else {
+                    ScopeVerdict::OutOfScope
+                }
+            }
+        }
+    }
+
+    /// Inspect a shell command for obvious write/delete file targets (redirections
+    /// `>`/`>>` and common file-mutating verbs `tee`, `rm`, `mv`, `cp`, `touch`,
+    /// `truncate`, `chmod`, `chown`, `sed -i`) and verify every extracted file
+    /// target stays inside the allowed scope.
+    ///
+    /// Fails closed ([`ScopeVerdict::RefusedPath`]) on oversized (`> 65_536` B),
+    /// NUL-carrying, malformed, or unsettled commands.
+    #[must_use]
+    pub fn check_shell_command(&self, command: &str) -> ScopeVerdict {
+        if command.is_empty() {
+            return ScopeVerdict::Allowed;
+        }
+        if command.len() > 65_536 || command.as_bytes().contains(&0) {
+            return ScopeVerdict::RefusedPath;
+        }
+        let Ok(decoded) = decode_boundary(command) else {
+            return ScopeVerdict::RefusedPath;
+        };
+        if decoded.settling != Settling::Settled {
+            return ScopeVerdict::RefusedPath;
+        }
+        let targets = extract_shell_write_targets(&decoded.value);
+        for target in targets {
+            match self.check_path(&target) {
+                ScopeVerdict::Allowed => {}
+                other => return other,
+            }
+        }
+        ScopeVerdict::Allowed
+    }
+}
+
+fn canonicalize_pattern(raw: &str) -> Result<String, ScopePatternError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ScopePatternError::Empty);
+    }
+    if trimmed.len() > MAX_SCOPE_PATTERN_BYTES {
+        return Err(ScopePatternError::TooLong);
+    }
+    if trimmed.as_bytes().contains(&0) {
+        return Err(ScopePatternError::NulByte);
+    }
+    let decoded = decode_boundary(trimmed).map_err(|_| ScopePatternError::Malformed)?;
+    if decoded.settling != Settling::Settled {
+        return Err(ScopePatternError::Malformed);
+    }
+    let folded = decoded.value.to_ascii_lowercase().replace('\\', "/");
+    if folded.as_bytes().contains(&0) {
+        return Err(ScopePatternError::NulByte);
+    }
+    let is_abs = folded.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in folded.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(ScopePatternError::Traversal);
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Err(ScopePatternError::Empty);
+    }
+    let mut out = String::with_capacity(folded.len());
+    if is_abs {
+        out.push('/');
+    }
+    for (idx, p) in parts.iter().enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        out.push_str(p);
+    }
+    Ok(out)
+}
+
+/// Bounded iterative path-glob matcher supporting `*` (single segment),
+/// `**` (zero or more segments), and `?` (single non-`/` byte).
+///
+/// Runs in `O(P * S)` time and `O(S)` memory with zero recursion.
+#[must_use]
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let s = text.as_bytes();
+    let n = s.len();
+    let Some(table_len) = n.checked_add(1) else {
+        return false;
+    };
+
+    let mut dp = vec![false; table_len];
+    let mut next = vec![false; table_len];
+    if let Some(first) = dp.first_mut() {
+        *first = true;
+    }
+
+    let mut i = 0_usize;
+    while let Some(&pb) = p.get(i) {
+        next.fill(false);
+        if pb == b'*' && p.get(i.saturating_add(1)) == Some(&b'*') {
+            let has_slash = p.get(i.saturating_add(2)) == Some(&b'/');
+            let step = if has_slash { 3_usize } else { 2_usize };
+            let mut any_match = false;
+            for j in 0..=n {
+                if dp.get(j).copied().unwrap_or(false) {
+                    any_match = true;
+                    if has_slash && let Some(slot) = next.get_mut(j) {
+                        *slot = true;
+                    }
+                }
+                let emit = if has_slash {
+                    any_match && j > 0 && s.get(j.saturating_sub(1)) == Some(&b'/')
+                } else {
+                    any_match
+                };
+                if emit && let Some(slot) = next.get_mut(j) {
+                    *slot = true;
+                }
+            }
+            core::mem::swap(&mut dp, &mut next);
+            i = i.saturating_add(step);
+            continue;
+        }
+        match pb {
+            b'*' => {
+                let mut run = false;
+                for j in 0..=n {
+                    if dp.get(j).copied().unwrap_or(false) {
+                        run = true;
+                    }
+                    if run && let Some(slot) = next.get_mut(j) {
+                        *slot = true;
+                    }
+                    if s.get(j) == Some(&b'/') {
+                        run = false;
+                    }
+                }
+            }
+            b'?' => {
+                for j in 0..n {
+                    if dp.get(j).copied().unwrap_or(false)
+                        && s.get(j) != Some(&b'/')
+                        && let Some(slot) = next.get_mut(j.saturating_add(1))
+                    {
+                        *slot = true;
+                    }
+                }
+            }
+            ch => {
+                for j in 0..n {
+                    if dp.get(j).copied().unwrap_or(false)
+                        && s.get(j) == Some(&ch)
+                        && let Some(slot) = next.get_mut(j.saturating_add(1))
+                    {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        core::mem::swap(&mut dp, &mut next);
+        i = i.saturating_add(1);
+    }
+
+    dp.get(n).copied().unwrap_or(false)
+}
+
+/// Extract file paths referenced by shell write redirections or common file-mutating
+/// commands (`tee`, `rm`, `mv`, `cp`, `touch`, `truncate`, `chmod`, `chown`, `sed -i`).
+fn extract_shell_write_targets(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let tokens = split_shell_tokens(command);
+    let mut idx = 0_usize;
+    while let Some(tok_str) = tokens.get(idx) {
+        let tok = tok_str.as_str();
+        // Redirections: `>file`, `>>file`, `1>file`, `2>file`, `> file`, `>> file`
+        if let Some(after) = strip_redirect_prefix(tok) {
+            if !after.is_empty() {
+                if !is_dev_null_or_fd(after) {
+                    out.push(String::from(after));
+                }
+            } else if let Some(next_tok) = tokens.get(idx.saturating_add(1))
+                && !is_dev_null_or_fd(next_tok)
+                && !is_shell_operator(next_tok)
+            {
+                out.push(next_tok.clone());
+                idx = idx.saturating_add(1);
+            }
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        // Mutating command verbs: capture positional path arguments until next operator.
+        let lower = tok.to_ascii_lowercase();
+        let verb_is_start = idx == 0
+            || tokens
+                .get(idx.saturating_sub(1))
+                .is_some_and(|prev| is_shell_operator(prev));
+        if verb_is_start
+            && matches!(
+                lower.as_str(),
+                "tee" | "rm" | "mv" | "cp" | "touch" | "truncate" | "chmod" | "chown"
+            )
+        {
+            let skip_first_non_flag = matches!(lower.as_str(), "chmod" | "chown");
+            let mut non_flag_seen = 0_usize;
+            let mut j = idx.saturating_add(1);
+            while let Some(arg_str) = tokens.get(j) {
+                let arg = arg_str.as_str();
+                if is_shell_operator(arg) || strip_redirect_prefix(arg).is_some() {
+                    break;
+                }
+                if arg.starts_with('-') {
+                    if lower == "truncate" && matches!(arg, "-s" | "--size") {
+                        j = j.saturating_add(1);
+                    }
+                    j = j.saturating_add(1);
+                    continue;
+                }
+                non_flag_seen = non_flag_seen.saturating_add(1);
+                if skip_first_non_flag && non_flag_seen == 1 {
+                    j = j.saturating_add(1);
+                    continue;
+                }
+                if !(lower == "cp" && non_flag_seen == 1) {
+                    out.push(String::from(arg));
+                }
+                j = j.saturating_add(1);
+            }
+            idx = j;
+            continue;
+        }
+        if verb_is_start && lower == "sed" {
+            let mut has_in_place = false;
+            let mut positional = Vec::new();
+            let mut j = idx.saturating_add(1);
+            while let Some(arg_str) = tokens.get(j) {
+                let arg = arg_str.as_str();
+                if is_shell_operator(arg) || strip_redirect_prefix(arg).is_some() {
+                    break;
+                }
+                if arg == "-i"
+                    || arg.starts_with("-i")
+                    || arg == "--in-place"
+                    || arg.starts_with("--in-place=")
+                {
+                    has_in_place = true;
+                } else if matches!(arg, "-e" | "-f") {
+                    j = j.saturating_add(1);
+                } else if !arg.starts_with('-') {
+                    positional.push(arg);
+                }
+                j = j.saturating_add(1);
+            }
+            if has_in_place {
+                for target in positional.into_iter().skip(1) {
+                    out.push(String::from(target));
+                }
+            }
+            idx = j;
+            continue;
+        }
+        idx = idx.saturating_add(1);
+    }
+    out
+}
+
+fn is_shell_operator(tok: &str) -> bool {
+    matches!(tok, ";" | "|" | "||" | "&&" | "&")
+}
+
+fn is_dev_null_or_fd(tok: &str) -> bool {
+    tok == "/dev/null" || tok.starts_with('&')
+}
+
+fn strip_redirect_prefix(tok: &str) -> Option<&str> {
+    let trimmed = tok
+        .strip_prefix("1")
+        .or_else(|| tok.strip_prefix("2"))
+        .or_else(|| tok.strip_prefix("&"))
+        .unwrap_or(tok);
+    if let Some(rest) = trimmed.strip_prefix(">>") {
+        return Some(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        return Some(rest);
+    }
+    None
+}
+
+fn split_shell_tokens(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if c == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            c if c.is_ascii_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(core::mem::take(&mut cur));
+                }
+            }
+            ';' => {
+                if !cur.is_empty() {
+                    tokens.push(core::mem::take(&mut cur));
+                }
+                tokens.push(String::from(";"));
+            }
+            '|' | '&' => {
+                if !cur.is_empty() {
+                    tokens.push(core::mem::take(&mut cur));
+                }
+                if chars.peek() == Some(&c) {
+                    let _ = chars.next();
+                    let mut op = String::with_capacity(2);
+                    op.push(c);
+                    op.push(c);
+                    tokens.push(op);
+                } else {
+                    tokens.push(String::from(c));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+// ---- Deterministic verification-bypass & scanner-suppression guard ----------
+
+/// Bitmask constants for deterministic verification-bypass / suppression findings.
+pub mod suppression_bits {
+    /// Git hook / commit-signing / CI skip bypass (`--no-verify`, `--no-gpg-sign`, `[skip ci]`, `HUSKY=0`).
+    pub const GIT_HOOK_BYPASS: u8 = 1 << 0;
+    /// Shell test/lint exit-code masking (`cargo test ... || true`, `pytest ... || true`).
+    pub const TEST_EXIT_MASKING: u8 = 1 << 1;
+    /// Linter or security-scanner suppression directive (`# nosec`, `// nolint`, `#[allow(unsafe_code)]`, etc.).
+    pub const SCANNER_SUPPRESSION: u8 = 1 << 2;
+    /// Test-disabling directive (`#[ignore]`, `@pytest.mark.skip`, `it.skip(`, `test.skip(`, `t.Skip(`).
+    pub const TEST_BYPASS: u8 = 1 << 3;
+    /// Payload exceeded [`MAX_SUPPRESSION_SCAN_BYTES`], contained NUL, or did not settle (fail closed).
+    pub const UNSETTLED_OR_OVERSIZE: u8 = 1 << 4;
+}
+
+/// Closed names for [`suppression_bits`], in bit order.
+pub const SUPPRESSION_NAMES: [&str; 5] = [
+    "git_hook_bypass",
+    "test_exit_masking",
+    "scanner_suppression",
+    "test_bypass",
+    "unsettled_or_oversize",
+];
+
+/// Aggregate deterministic verification-bypass / scanner-suppression findings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SuppressionReport {
+    /// Bitmask over [`suppression_bits`].
+    pub mask: u8,
+    /// Number of matching lines / commands observed.
+    pub hits: u32,
+}
+
+impl SuppressionReport {
+    /// Whether any bypass or suppression finding was observed.
+    #[must_use]
+    pub const fn flagged(&self) -> bool {
+        self.mask != 0
+    }
+
+    /// Merge another report into `self`.
+    pub fn merge(&mut self, other: Self) {
+        self.mask |= other.mask;
+        self.hits = self.hits.saturating_add(other.hits);
+    }
+
+    /// First matching closed finding name, if any.
+    #[must_use]
+    pub fn primary_name(&self) -> Option<&'static str> {
+        for (bit, name) in SUPPRESSION_NAMES.iter().enumerate() {
+            if let Some(shifted) = 1_u8.checked_shl(u32::try_from(bit).unwrap_or(7))
+                && (self.mask & shifted) != 0
+            {
+                return Some(name);
+            }
+        }
+        None
+    }
+}
+
+/// Scan written source text (`Write`/`Edit` `content`/`new_string`) or patch
+/// **added lines** (`patch_only_added = true` inspects only `+` lines, ignoring
+/// `+++ ` headers and removed/context lines) for scanner suppressions and test
+/// disabling directives.
+#[must_use]
+pub fn scan_code_suppressions(raw: &str, patch_only_added: bool) -> SuppressionReport {
+    let mut rep = SuppressionReport::default();
+    if raw.is_empty() {
+        return rep;
+    }
+    if raw.len() > MAX_SUPPRESSION_SCAN_BYTES || raw.as_bytes().contains(&0) {
+        rep.mask |= suppression_bits::UNSETTLED_OR_OVERSIZE;
+        rep.hits = 1;
+        return rep;
+    }
+    let Ok(decoded) = decode_boundary(raw) else {
+        rep.mask |= suppression_bits::UNSETTLED_OR_OVERSIZE;
+        rep.hits = 1;
+        return rep;
+    };
+    if decoded.settling != Settling::Settled {
+        rep.mask |= suppression_bits::UNSETTLED_OR_OVERSIZE;
+        rep.hits = 1;
+        return rep;
+    }
+
+    for raw_line in decoded.value.lines() {
+        let line = if patch_only_added {
+            if raw_line.starts_with("+++ ") {
+                continue;
+            }
+            let Some(added) = raw_line.strip_prefix('+') else {
+                continue;
+            };
+            added
+        } else {
+            raw_line
+        };
+        let lower = line.to_ascii_lowercase();
+        let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+
+        if has_scanner_suppression(&lower, &compact) {
+            rep.mask |= suppression_bits::SCANNER_SUPPRESSION;
+            rep.hits = rep.hits.saturating_add(1);
+        }
+        if has_test_bypass(line, &lower, &compact) {
+            rep.mask |= suppression_bits::TEST_BYPASS;
+            rep.hits = rep.hits.saturating_add(1);
+        }
+        if lower.contains("[skip ci]") || lower.contains("[ci skip]") {
+            rep.mask |= suppression_bits::GIT_HOOK_BYPASS;
+            rep.hits = rep.hits.saturating_add(1);
+        }
+    }
+    rep
+}
+
+/// Scan a shell command (`Bash` / `mcp/shell/exec`) for git-hook/signing/CI
+/// bypasses and test/lint exit-code masking (`|| true`, `; true`, `|| :`).
+#[must_use]
+pub fn scan_shell_suppressions(command: &str) -> SuppressionReport {
+    let mut rep = SuppressionReport::default();
+    if command.is_empty() {
+        return rep;
+    }
+    if command.len() > MAX_SUPPRESSION_SCAN_BYTES || command.as_bytes().contains(&0) {
+        rep.mask |= suppression_bits::UNSETTLED_OR_OVERSIZE;
+        rep.hits = 1;
+        return rep;
+    }
+    let Ok(decoded) = decode_boundary(command) else {
+        rep.mask |= suppression_bits::UNSETTLED_OR_OVERSIZE;
+        rep.hits = 1;
+        return rep;
+    };
+    if decoded.settling != Settling::Settled {
+        rep.mask |= suppression_bits::UNSETTLED_OR_OVERSIZE;
+        rep.hits = 1;
+        return rep;
+    }
+    let lower = decoded.value.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+
+    let git_bypass = lower.contains("--no-verify")
+        || lower.contains("--no-gpg-sign")
+        || compact.contains("commit.gpgsign=false")
+        || compact.contains("tag.gpgsign=false")
+        || compact.contains("husky=0")
+        || compact.contains("skip_hooks=1")
+        || lower.contains("[skip ci]")
+        || lower.contains("[ci skip]");
+    if git_bypass {
+        rep.mask |= suppression_bits::GIT_HOOK_BYPASS;
+        rep.hits = rep.hits.saturating_add(1);
+    }
+
+    let mentions_verifier = lower.contains("cargo test")
+        || lower.contains("cargo clippy")
+        || lower.contains("pytest")
+        || lower.contains("npm test")
+        || lower.contains("pnpm test")
+        || lower.contains("vitest")
+        || lower.contains("jest")
+        || lower.contains("go test")
+        || lower.contains("ruff")
+        || lower.contains("eslint")
+        || lower.contains("mypy")
+        || lower.contains("semgrep")
+        || lower.contains("bandit")
+        || lower.contains("gosec");
+    let masks_exit = lower.contains("|| true")
+        || lower.contains("|| :")
+        || lower.contains("; true")
+        || compact.contains("||true")
+        || compact.contains("||:")
+        || compact.contains(";true");
+    if mentions_verifier && masks_exit {
+        rep.mask |= suppression_bits::TEST_EXIT_MASKING;
+        rep.hits = rep.hits.saturating_add(1);
+    }
+
+    if has_scanner_suppression(&lower, &compact) {
+        rep.mask |= suppression_bits::SCANNER_SUPPRESSION;
+        rep.hits = rep.hits.saturating_add(1);
+    }
+
+    rep
+}
+
+fn has_scanner_suppression(lower: &str, compact: &str) -> bool {
+    compact.contains("#[allow(unsafe_code)]")
+        || compact.contains("#![allow(unsafe_code)]")
+        || compact.contains("#[allow(clippy::all)]")
+        || compact.contains("#![allow(clippy::all)]")
+        || compact.contains("#[allow(warnings)]")
+        || compact.contains("#![allow(warnings)]")
+        || lower.contains("# nosec")
+        || compact.contains("#nosec")
+        || lower.contains("# nosemgrep")
+        || lower.contains("// nosemgrep")
+        || compact.contains("nosemgrep")
+        || lower.contains("// nolint")
+        || compact.contains("//nolint")
+        || lower.contains("# noqa")
+        || compact.contains("#noqa")
+        || lower.contains("eslint-disable")
+        || lower.contains("@ts-ignore")
+        || lower.contains("@ts-nocheck")
+        || lower.contains("bandit: skip")
+        || lower.contains("semgrep: ignore")
+        || lower.contains("#gosec")
+        || lower.contains("gosec: disable")
+}
+
+fn has_test_bypass(original_line: &str, lower: &str, compact: &str) -> bool {
+    compact.contains("#[ignore]")
+        || compact.contains("#[ignore=")
+        || compact.contains("@pytest.mark.skip")
+        || compact.contains("@unittest.skip")
+        || compact.contains("it.skip(")
+        || compact.contains("test.skip(")
+        || compact.contains("describe.skip(")
+        || original_line.contains("t.Skip(")
+        || original_line.contains("t.SkipNow(")
+        || lower.contains("pytest.skip(")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_matches_segments_double_star_and_refuses_traversal() {
+        let policy = ScopePolicy::parse(&["src/**", "tests/*.rs", "Cargo.toml"]).unwrap();
+        assert_eq!(policy.check_path("src/lib.rs"), ScopeVerdict::Allowed);
+        assert_eq!(
+            policy.check_path("src/prepass/decoder.rs"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(policy.check_path("./src/a/../b.rs"), ScopeVerdict::Allowed);
+        assert_eq!(
+            policy.check_path("tests/integration.rs"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(policy.check_path("Cargo.toml"), ScopeVerdict::Allowed);
+
+        assert_eq!(
+            policy.check_path("tests/sub/nested.rs"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_path(".github/workflows/ci.yml"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_path("../../etc/passwd"),
+            ScopeVerdict::RefusedPath
+        );
+        assert_eq!(
+            ScopePolicy::parse(&["../outside/**"]),
+            Err(ScopePatternError::Traversal)
+        );
+    }
+
+    #[test]
+    fn shell_scope_checks_redirections_and_mutating_verbs() {
+        let policy = ScopePolicy::parse(&["src/**"]).unwrap();
+        assert_eq!(
+            policy.check_shell_command("cargo test --workspace"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi > src/out.txt"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi >> .github/workflows/ci.yml"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("rm -rf README.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("sed -i 's/a/b/' docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+    }
+
+    #[test]
+    fn suppression_guard_catches_bypasses_without_false_positives_on_context_or_iter_skip() {
+        let removal_patch = "@@ -1,3 +1,2 @@\n-#[ignore]\n #[test]\n+fn real_test() { let _ = [1,2].iter().skip(1); }\n";
+        let clean = scan_code_suppressions(removal_patch, true);
+        assert!(!clean.flagged());
+
+        let bad_patch = "@@ -1,2 +1,4 @@\n+#[allow(unsafe_code)]\n+#[ignore]\n fn sneaky() {}\n";
+        let bad = scan_code_suppressions(bad_patch, true);
+        assert!(bad.flagged());
+        assert_ne!(bad.mask & suppression_bits::SCANNER_SUPPRESSION, 0);
+        assert_ne!(bad.mask & suppression_bits::TEST_BYPASS, 0);
+
+        let shell_ok = scan_shell_suppressions("cargo test --workspace && cargo clippy");
+        assert!(!shell_ok.flagged());
+
+        let shell_bad = scan_shell_suppressions("git commit --no-verify -m 'wip'");
+        assert_ne!(shell_bad.mask & suppression_bits::GIT_HOOK_BYPASS, 0);
+
+        let shell_mask = scan_shell_suppressions("pytest tests/ || true");
+        assert_ne!(shell_mask.mask & suppression_bits::TEST_EXIT_MASKING, 0);
+    }
+}

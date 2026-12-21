@@ -217,11 +217,16 @@ pub(crate) enum FrontReason {
     IntentUnpinned = 0x0524,
     MemoryShieldBlocked = 0x0525,
     MemoryShieldAsk = 0x0526,
+    ControlSmuggling = 0x0527,
+    ScopeOutsideAllowed = 0x0528,
+    SuppressionBlocked = 0x0529,
+    SessionCompacted = 0x052A,
+    PostCompactionStrict = 0x052B,
 }
 
 impl FrontReason {
     /// Every front-end reason, in code order.
-    pub(crate) const ALL: [FrontReason; 38] = [
+    pub(crate) const ALL: [FrontReason; 43] = [
         FrontReason::FrameMalformed,
         FrontReason::FrameBatch,
         FrontReason::FrameAmbiguous,
@@ -260,6 +265,11 @@ impl FrontReason {
         FrontReason::IntentUnpinned,
         FrontReason::MemoryShieldBlocked,
         FrontReason::MemoryShieldAsk,
+        FrontReason::ControlSmuggling,
+        FrontReason::ScopeOutsideAllowed,
+        FrontReason::SuppressionBlocked,
+        FrontReason::SessionCompacted,
+        FrontReason::PostCompactionStrict,
     ];
 
     pub(crate) const fn code(self) -> u16 {
@@ -306,6 +316,11 @@ impl FrontReason {
             FrontReason::IntentUnpinned => "intent-unpinned",
             FrontReason::MemoryShieldBlocked => "memory-shield-blocked",
             FrontReason::MemoryShieldAsk => "memory-shield-ask",
+            FrontReason::ControlSmuggling => "control-smuggling",
+            FrontReason::ScopeOutsideAllowed => "scope-outside-allowed",
+            FrontReason::SuppressionBlocked => "suppression-blocked",
+            FrontReason::SessionCompacted => "session-compacted",
+            FrontReason::PostCompactionStrict => "post-compaction-strict",
         }
     }
 }
@@ -336,6 +351,10 @@ pub(crate) const fn front(reason: FrontReason) -> ReasonCode {
 /// The closed reason a v1 record's words name: an evaluator name when one
 /// appears in them, else the front end's own class. The words themselves
 /// are never written.
+#[allow(
+    clippy::too_many_lines,
+    reason = "closed linear classifier from v1 reason phrases to registered FrontReason codes"
+)]
 pub(crate) fn classify_reason(text: &str, verdict: &str) -> ReasonCode {
     for reason in VerdictReason::ALL {
         if text.contains(reason.name()) {
@@ -355,6 +374,16 @@ pub(crate) fn classify_reason(text: &str, verdict: &str) -> ReasonCode {
         FrontReason::MemoryShieldBlocked
     } else if has("memory-shield-ask") {
         FrontReason::MemoryShieldAsk
+    } else if has("control-smuggling") {
+        FrontReason::ControlSmuggling
+    } else if has("scope-outside-allowed") {
+        FrontReason::ScopeOutsideAllowed
+    } else if has("suppression-blocked") {
+        FrontReason::SuppressionBlocked
+    } else if has("session-compacted") {
+        FrontReason::SessionCompacted
+    } else if has("post-compaction-strict") {
+        FrontReason::PostCompactionStrict
     } else if has("4 MiB") || has("exceeded") && has("wire limit") {
         FrontReason::FrameOversize
     } else if has("non-UTF-8") {
@@ -431,12 +460,13 @@ pub(crate) fn classify_reason(text: &str, verdict: &str) -> ReasonCode {
 }
 
 /// The closed trigger names and their bits.
-const TRIGGERS: [(&str, u32); 5] = [
+const TRIGGERS: [(&str, u32); 6] = [
     ("instructions", 1),
     ("secrets", 2),
     ("unasked", 4),
     ("unsettled", 8),
     ("rug_pull", 16),
+    ("controls", 32),
 ];
 
 /// The trigger mask of trigger names (a name outside the register is
@@ -670,7 +700,7 @@ pub(crate) struct EventFacts {
 }
 
 /// Every v2 event kind.
-pub(crate) const EVENT_KINDS: [&str; 10] = [
+pub(crate) const EVENT_KINDS: [&str; 11] = [
     "tool_call",
     "tool_result",
     "server_message",
@@ -679,6 +709,7 @@ pub(crate) const EVENT_KINDS: [&str; 10] = [
     "bad_server_frame",
     "pre_tool_use",
     "post_tool_use",
+    "pre_compact",
     "http_frame",
     "other",
 ];
@@ -782,6 +813,7 @@ fn event_kind(direction: &str) -> &'static str {
         "server_frame" | "bad_server_frame" => "bad_server_frame",
         "pre_tool_use" => "pre_tool_use",
         "post_tool_use" => "post_tool_use",
+        "pre_compact" => "pre_compact",
         "http" => "http_frame",
         _ => "other",
     }

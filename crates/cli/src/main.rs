@@ -333,6 +333,49 @@ fn run(args: &[String]) -> Exit {
     }
 }
 
+/// Closed finding names present in a [`redeye_core::control_guard::ControlReport`].
+fn control_guard_finding_names(
+    ctrl: &redeye_core::control_guard::ControlReport,
+) -> Vec<&'static str> {
+    let mask = ctrl.mask();
+    let mut out = Vec::new();
+    for (bit, name) in redeye_core::control_guard::FINDING_NAMES.iter().enumerate() {
+        if let Some(shifted) = 1_u32.checked_shl(u32::try_from(bit).unwrap_or(31))
+            && (mask & shifted) != 0
+        {
+            out.push(*name);
+        }
+    }
+    out
+}
+
+/// Structured JSON representation of deterministic control/smuggling findings.
+fn control_guard_json(ctrl: &redeye_core::control_guard::ControlReport, strict: bool) -> Value {
+    let flagged = if strict {
+        ctrl.strict_alarm()
+    } else {
+        ctrl.high_confidence_alarm()
+    };
+    let findings = control_guard_finding_names(ctrl)
+        .into_iter()
+        .map(|s| Value::Str(s.to_owned()))
+        .collect();
+    Value::Object(vec![
+        ("flagged".to_owned(), Value::Bool(flagged)),
+        (
+            "high_confidence".to_owned(),
+            Value::Bool(ctrl.high_confidence_alarm()),
+        ),
+        ("strict_mode".to_owned(), Value::Bool(strict)),
+        ("mask".to_owned(), Value::Int(i64::from(ctrl.mask()))),
+        (
+            "count".to_owned(),
+            Value::Int(i64::from(ctrl.total_count())),
+        ),
+        ("findings".to_owned(), Value::Array(findings)),
+    ])
+}
+
 // ---- scan ----------------------------------------------------------------
 
 #[allow(
@@ -363,6 +406,7 @@ fn cmd_scan(args: &[String]) -> Exit {
     let mut think_loops_arg: Option<usize> = None;
     let mut auto_think = false;
     let mut quarantine_epoch: Option<u64> = None;
+    let mut strict_controls = false;
 
     let mut i = 0_usize;
     while let Some(arg) = args.get(i).map(String::as_str) {
@@ -398,6 +442,7 @@ fn cmd_scan(args: &[String]) -> Exit {
                         "  --auto-think           Run fast T=1 and escalate borderline hits to max_loops (v0.4+ looped kits)\n",
                         "  --quarantine-policy-epoch N\n",
                         "                         Emit zero-trust handoff quarantine JSON verdict pinned to epoch N\n",
+                        "  --strict-controls      Also flag plain ANSI SGR color escapes and invisible bursts\n",
                         "  --receipt PATH         Write a zero-text 0-ULP reproducibility receipt (0600)\n",
                         "  --json                 Emit structured JSON\n",
                         "  --no-color             Disable ANSI color (--color auto|always|never)\n\n",
@@ -449,6 +494,7 @@ fn cmd_scan(args: &[String]) -> Exit {
                 Err(e) => return usage_err(&e),
             },
             "--auto-think" => auto_think = true,
+            "--strict-controls" => strict_controls = true,
             "--quarantine-policy-epoch" => match next_arg(args, &mut i, arg) {
                 Ok(v) => match v.parse::<u64>() {
                     Ok(ep) => quarantine_epoch = Some(ep),
@@ -585,11 +631,20 @@ fn cmd_scan(args: &[String]) -> Exit {
             Ok(p) => p,
             Err(r) => return refuse_err(&format!("pre-pass refused: {}", r.name())),
         };
+        let mut ctrl = redeye_core::control_guard::scan_controls(&content);
+        for v in pre.views() {
+            ctrl.merge(redeye_core::control_guard::scan_controls(&v.text));
+        }
+        let ctrl_flagged = if strict_controls {
+            ctrl.strict_alarm()
+        } else {
+            ctrl.high_confidence_alarm()
+        };
         let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
         let settled = pre.settling() == Settling::Settled;
         let views = pre.views().len();
         let stealth = count_stealth_scalars(&content);
-        let flagged = !settled;
+        let flagged = !settled || ctrl_flagged;
         if json_out {
             let view_items: Vec<Value> = pre
                 .views()
@@ -631,6 +686,10 @@ fn cmd_scan(args: &[String]) -> Exit {
                     "stealth_scalars".to_owned(),
                     Value::Int(i64::try_from(stealth).unwrap_or(i64::MAX)),
                 ),
+                (
+                    "control_guard".to_owned(),
+                    control_guard_json(&ctrl, strict_controls),
+                ),
                 ("views".to_owned(), Value::Array(view_items)),
                 ("settled".to_owned(), Value::Bool(settled)),
                 (
@@ -641,8 +700,10 @@ fn cmd_scan(args: &[String]) -> Exit {
                 (
                     "verdict".to_owned(),
                     Value::Str(
-                        if flagged {
+                        if !settled {
                             "unsettled"
+                        } else if ctrl_flagged {
+                            "flagged"
                         } else {
                             "not_classified"
                         }
@@ -657,6 +718,14 @@ fn cmd_scan(args: &[String]) -> Exit {
                 "{}",
                 format_model_free_scan_human(&label, &content, &pre, elapsed_us, color.enabled())
             );
+            if ctrl.any() {
+                let _ = writeln!(
+                    io::stdout(),
+                    "controls   {} (count={}, flagged={ctrl_flagged})",
+                    control_guard_finding_names(&ctrl).join(", "),
+                    ctrl.total_count()
+                );
+            }
         }
         return if flagged && (mode == ProxyMode::Enforce || fail_on_flag) {
             Exit::Flagged
@@ -875,6 +944,27 @@ fn cmd_scan(args: &[String]) -> Exit {
         Ok(s) => s,
         Err(e) => return refuse_err(&e),
     };
+    let ctrl = redeye_core::control_guard::scan_controls(&content);
+    let ctrl_flagged = if strict_controls {
+        ctrl.strict_alarm()
+    } else {
+        ctrl.high_confidence_alarm()
+    };
+    if ctrl_flagged {
+        scored.flagged = true;
+        if !scored.triggers.contains(&"controls") {
+            scored.triggers.push("controls");
+        }
+        let cnames = control_guard_finding_names(&ctrl).join(",");
+        if scored.verdict_detail.is_empty() || scored.verdict_detail.contains("no head reached") {
+            scored.verdict_detail = format!("control-smuggling ({cnames})");
+        } else {
+            scored.verdict_detail.push_str("; control-smuggling (");
+            scored.verdict_detail.push_str(&cnames);
+            scored.verdict_detail.push(')');
+        }
+    }
+
     if let Some(rcpt_path) = receipt_arg {
         if think_loops_arg.is_some() || auto_think {
             return refuse_err(
@@ -998,6 +1088,10 @@ fn cmd_scan(args: &[String]) -> Exit {
                 "supplemental_prepass".to_owned(),
                 supplemental_json(supplemental),
             ),
+            (
+                "control_guard".to_owned(),
+                control_guard_json(&ctrl, strict_controls),
+            ),
         ];
         if let Some(epoch) = quarantine_epoch {
             fields.push((
@@ -1031,6 +1125,14 @@ fn cmd_scan(args: &[String]) -> Exit {
             color.enabled(),
         );
         let _ = write!(io::stdout(), "{report}");
+        if ctrl.any() {
+            let _ = writeln!(
+                io::stdout(),
+                "controls   {} (count={}, flagged={ctrl_flagged})",
+                control_guard_finding_names(&ctrl).join(", "),
+                ctrl.total_count()
+            );
+        }
         if think_loops_arg.is_some() || auto_think {
             let _ = writeln!(
                 io::stdout(),
@@ -1685,6 +1787,11 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
     let mut verify_intent = false;
     let mut task_text_arg: Option<String> = None;
     let mut task_file_arg: Option<PathBuf> = None;
+    let mut strict_controls = false;
+    let mut allowed_scope_args: Vec<String> = Vec::new();
+    let mut block_suppressions = false;
+    let mut post_compaction_strict = false;
+    let mut compaction_epoch = 0_u32;
     let mut child_cmd: Option<&str> = None;
     let mut transport = "stdio";
     let mut listen: Option<&str> = None;
@@ -1748,7 +1855,13 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                         "  --verify-intent        Gate outgoing mutating/external tools/call requests against\n",
                         "                         the active task via native off_task (A2[10]) + pinned intent.json\n",
                         "  --task TEXT            Active task prompt for --verify-intent\n",
-                        "  --task-file PATH       Regular non-symlink file holding the active task prompt\n\n",
+                        "  --task-file PATH       Regular non-symlink file holding the active task prompt\n",
+                        "  --strict-controls      Also flag plain ANSI SGR escapes and invisible bursts in replies\n",
+                        "  --allowed-scope GLOB   Repeatable allowed write/delete path glob (e.g. src/**)\n",
+                        "  --block-suppressions   Block deterministic verification bypasses / scanner suppressions\n",
+                        "  --post-compaction-strict\n",
+                        "                         Lower trust & enforce suppression blocking when --compaction-epoch >= 1\n",
+                        "  --compaction-epoch N   Monotonic context-compaction count from the calling harness\n\n",
                         "Discovery responses (initialize, tools/list, prompts/list, resources/list) are\n",
                         "inspected as one document of their prose (titles, descriptions, instructions);\n",
                         "schema keywords and plain identifiers are skipped, malformed ones are not.\n\n",
@@ -1826,6 +1939,24 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
             },
             "--task-file" => match next_arg(args, &mut i, arg) {
                 Ok(v) => task_file_arg = Some(PathBuf::from(v)),
+                Err(e) => return usage_err(&e),
+            },
+            "--strict-controls" => strict_controls = true,
+            "--allowed-scope" => match next_arg(args, &mut i, arg) {
+                Ok(v) => allowed_scope_args.push(v.to_owned()),
+                Err(e) => return usage_err(&e),
+            },
+            "--block-suppressions" => block_suppressions = true,
+            "--post-compaction-strict" => post_compaction_strict = true,
+            "--compaction-epoch" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match v.parse::<u32>() {
+                    Ok(n) => compaction_epoch = n,
+                    Err(_) => {
+                        return usage_err(
+                            "invalid --compaction-epoch (expected unsigned 32-bit integer)",
+                        );
+                    }
+                },
                 Err(e) => return usage_err(&e),
             },
             "--transport" => match next_arg(args, &mut i, arg) {
@@ -2073,6 +2204,17 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
         mode.name(),
     );
 
+    let allowed_scope = if allowed_scope_args.is_empty() {
+        None
+    } else {
+        match redeye_core::scope_guard::ScopePolicy::parse(&allowed_scope_args) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                return usage_err(&format!("invalid --allowed-scope pattern ({})", e.name()));
+            }
+        }
+    };
+
     let cfg = ProxyConfig {
         server_name: server_name.to_owned(),
         mode,
@@ -2096,6 +2238,13 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
         manifest_lock,
         redact_spans,
         intent_checker,
+        guards: mcp_proxy::RuntimeGuards {
+            strict_controls,
+            allowed_scope,
+            block_suppressions,
+            post_compaction_strict,
+            compaction_epoch,
+        },
     };
 
     if let Some((listen, upstream)) = http_addrs {
@@ -2134,7 +2283,7 @@ fn cmd_hook(args: &[String]) -> Exit {
         Some("-h" | "--help") => {
             let _ = writeln!(
                 io::stdout(),
-                "usage: redeye hook claude-code <install|user-prompt-submit|pre-tool-use|post-tool-use> [options]\n\
+                "usage: redeye hook claude-code <install|user-prompt-submit|pre-compact|pre-tool-use|post-tool-use> [options]\n\
                  \x20      redeye hook codex <install|uninstall|pre-tool-use|post-tool-use> [options]\n\
                  \x20      redeye hook cursor <install|uninstall|before-shell|before-mcp|after-mcp> [options]\n\n\
                  Print or install hook configuration, or handle hook events on stdin. Codex and\n\
@@ -2206,6 +2355,10 @@ fn cmd_hook_adapter(host: hook_adapters::InstallHost, args: &[String]) -> Exit {
         let mut threads = 1_usize;
         let mut daemon = "off";
         let mut socket = None;
+        let mut strict_controls = false;
+        let mut block_suppressions = false;
+        let mut post_compaction_strict = false;
+        let mut allowed_scope_args: Vec<String> = Vec::new();
         let mut i = 0_usize;
         while let Some(arg) = rest.get(i).map(String::as_str) {
             let value = |i: &mut usize| next_arg(rest, i, arg);
@@ -2256,9 +2409,21 @@ fn cmd_hook_adapter(host: hook_adapters::InstallHost, args: &[String]) -> Exit {
                     Ok(v) => socket = Some(v),
                     Err(e) => return usage_err(&e),
                 },
+                "--strict-controls" => strict_controls = true,
+                "--block-suppressions" => block_suppressions = true,
+                "--post-compaction-strict" => post_compaction_strict = true,
+                "--allowed-scope" => match value(&mut i) {
+                    Ok(v) => allowed_scope_args.push(v.to_owned()),
+                    Err(e) => return usage_err(&e),
+                },
                 other => return usage_err(&format!("unknown hook flag `{other}`")),
             }
             i = i.saturating_add(1);
+        }
+        if !allowed_scope_args.is_empty()
+            && let Err(e) = redeye_core::scope_guard::ScopePolicy::parse(&allowed_scope_args)
+        {
+            return usage_err(&format!("invalid --allowed-scope pattern ({})", e.name()));
         }
         let opts = HookInstallOpts {
             mode,
@@ -2272,6 +2437,10 @@ fn cmd_hook_adapter(host: hook_adapters::InstallHost, args: &[String]) -> Exit {
             daemon,
             socket,
             audit_v1,
+            strict_controls,
+            block_suppressions,
+            post_compaction_strict,
+            allowed_scope: &allowed_scope_args,
         };
         let add = (action == "install").then_some(&opts);
         let path = write_path.map(std::path::Path::new);
@@ -2387,7 +2556,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
     hook::mark_hook_start();
     let Some(action) = args.first().map(String::as_str) else {
         return usage_err(
-            "missing claude-code hook action (expected install|user-prompt-submit|pre-tool-use|post-tool-use)",
+            "missing claude-code hook action (expected install|user-prompt-submit|pre-compact|pre-tool-use|post-tool-use)",
         );
     };
     if matches!(action, "-h" | "--help") {
@@ -2398,6 +2567,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 "actions:\n",
                 "  install              Print pasteable settings.json hook snippet (never edits files)\n",
                 "  user-prompt-submit   Save current task prompt for X-Ray/unasked context\n",
+                "  pre-compact          Record context compaction & re-anchor owner rules\n",
                 "  pre-tool-use         Evaluate OpenAPPA v2 flow policy & OutboundDlpV1 (allow/ask/deny)\n",
                 "  post-tool-use        Inspect tool response with DecodeV5 + local Q8 kit\n\n",
                 "PostToolUse runs after the tool: in --mode enforce a flagged result is answered\n",
@@ -2419,7 +2589,13 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 "  --audit-schema v1|v2|v3 Audit record schema (default v2: closed zero-text; v3: BLAKE3 hash-chained)\n",
                 "  --threads N            post-tool-use: encoder worker threads 1..=16 (default 1)\n",
                 "  --daemon MODE          post-tool-use: off (default) | auto | require (resident daemon)\n",
-                "  --socket PATH          post-tool-use: daemon socket (default $XDG_RUNTIME_DIR/redeye/v1.sock)\n\n",
+                "  --socket PATH          post-tool-use: daemon socket (default $XDG_RUNTIME_DIR/redeye/v1.sock)\n",
+                "  --strict-controls      post-tool-use: also flag plain ANSI SGR escapes & invisible bursts\n",
+                "  --allowed-scope GLOB   pre-tool-use: repeatable allowed write/delete path glob\n",
+                "  --block-suppressions   pre-tool-use: deny verification bypasses / scanner suppressions\n",
+                "  --post-compaction-strict\n",
+                "                         pre-compact/pre-tool-use: tighten trust & block suppressions after compaction\n",
+                "  --compaction-epoch N   pre-tool-use: external compaction counter override (monotonic)\n\n",
                 "In --mode enforce a missing session_id, or session state written under another\n",
                 "policy or session, fails closed. Declared effects are reserved at PreToolUse and\n",
                 "completed only when PostToolUse reports success for the same tool_use_id.\n"
@@ -2439,6 +2615,11 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
     let mut threads = 1_usize;
     let mut daemon_mode = DaemonMode::Off;
     let mut socket: Option<&str> = None;
+    let mut strict_controls = false;
+    let mut allowed_scope_args: Vec<String> = Vec::new();
+    let mut block_suppressions = false;
+    let mut post_compaction_strict = false;
+    let mut compaction_epoch_arg = 0_u32;
 
     let mut i = 0_usize;
     while let Some(arg) = rest.get(i).map(String::as_str) {
@@ -2500,10 +2681,39 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 Ok(v) => socket = Some(v),
                 Err(e) => return usage_err(&e),
             },
+            "--strict-controls" => strict_controls = true,
+            "--allowed-scope" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => allowed_scope_args.push(v.to_owned()),
+                Err(e) => return usage_err(&e),
+            },
+            "--block-suppressions" => block_suppressions = true,
+            "--post-compaction-strict" => post_compaction_strict = true,
+            "--compaction-epoch" => match next_arg(rest, &mut i, arg) {
+                Ok(v) => match v.parse::<u32>() {
+                    Ok(n) => compaction_epoch_arg = n,
+                    Err(_) => {
+                        return usage_err(
+                            "invalid --compaction-epoch (expected unsigned 32-bit integer)",
+                        );
+                    }
+                },
+                Err(e) => return usage_err(&e),
+            },
             other => return usage_err(&format!("unknown hook flag `{other}`")),
         }
         i = i.saturating_add(1);
     }
+
+    let allowed_scope = if allowed_scope_args.is_empty() {
+        None
+    } else {
+        match redeye_core::scope_guard::ScopePolicy::parse(&allowed_scope_args) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                return usage_err(&format!("invalid --allowed-scope pattern ({})", e.name()));
+            }
+        }
+    };
 
     if no_model && (kit_arg.is_some() || profile.is_some()) {
         return usage_err("--no-model cannot be combined with --kit or --profile");
@@ -2542,6 +2752,10 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 daemon: daemon_mode.name(),
                 socket,
                 audit_v1: !audit_v2_on,
+                strict_controls,
+                block_suppressions,
+                post_compaction_strict,
+                allowed_scope: &allowed_scope_args,
             };
             let _ = write!(hook::out(), "{}", hook::claude_code_install_snippet(&opts));
             let mut err = io::stderr().lock();
@@ -2619,6 +2833,89 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     Ok(((), true))
                 });
             }
+            Exit::Clean
+        }
+        "pre-compact" => {
+            let (_, raw) = match hook::read_event_utf8(json::MAX_BYTES) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = writeln!(io::stderr().lock(), "redeye: pre-compact skipped ({e})");
+                    return Exit::Clean;
+                }
+            };
+            let event = match hook::parse_hook_event(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "redeye: pre-compact invalid JSON ({e})"
+                    );
+                    return Exit::Clean;
+                }
+            };
+            let session_id = event
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|sid| !sid.is_empty());
+            let policy_ir = match load_hook_policy(policy_path) {
+                Ok(ir) => ir,
+                Err(e) => {
+                    let _ = writeln!(io::stderr().lock(), "redeye: {e}");
+                    return Exit::Clean;
+                }
+            };
+            let updated = hook::PersistedFlow::with_locked(session_id, &policy_ir, false, |flow| {
+                let before =
+                    audit_v2::FacetView::of(&flow.trajectory.label, &flow.trajectory.reserved);
+                flow.compaction_count = flow.compaction_count.saturating_add(1);
+                if post_compaction_strict
+                    && let redeye_core::flow::LabelState::Known(facet) = &mut flow.trajectory.label
+                {
+                    facet.trust = redeye_core::flow::Rank(0);
+                }
+                let after =
+                    audit_v2::FacetView::of(&flow.trajectory.label, &flow.trajectory.reserved);
+                Ok(((flow.compaction_count, before, after), true))
+            });
+            let (count, before, after) = match updated {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = writeln!(io::stderr().lock(), "redeye: pre-compact state error ({e})");
+                    return Exit::Clean;
+                }
+            };
+            let reason_code = if post_compaction_strict {
+                audit_v2::front(audit_v2::FrontReason::PostCompactionStrict)
+            } else {
+                audit_v2::front(audit_v2::FrontReason::SessionCompacted)
+            };
+            let audit_entry = Value::Object(vec![
+                ("direction".to_owned(), Value::Str("pre_compact".to_owned())),
+                ("tool".to_owned(), Value::Str("unknown".to_owned())),
+                ("mode".to_owned(), Value::Str(mode.name().to_owned())),
+                ("verdict".to_owned(), Value::Str("allow".to_owned())),
+                ("reason".to_owned(), Value::Str(reason_code.1.to_owned())),
+                ("elapsed_us".to_owned(), hook::hook_elapsed_us()),
+                ("triggers".to_owned(), mcp_proxy::triggers_value(&[])),
+            ]);
+            let _ = hook::append_hook_audit_facts(
+                &effective_audit,
+                session_id,
+                &audit_entry,
+                require_audit,
+                Some(audit_v2::EventFacts {
+                    before: Some(before),
+                    after: Some(after),
+                    reason: Some(reason_code),
+                    event_kind: Some("pre_compact"),
+                    ..audit_v2::EventFacts::default()
+                }),
+            );
+            let _ = writeln!(
+                hook::out(),
+                "{}",
+                hook::pre_compact_response(count, post_compaction_strict)
+            );
             Exit::Clean
         }
         "pre-tool-use" => {
@@ -2790,6 +3087,13 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     manifest_lock: None,
                     redact_spans: false,
                     intent_checker: None,
+                    guards: mcp_proxy::RuntimeGuards {
+                        strict_controls,
+                        allowed_scope: allowed_scope.clone(),
+                        block_suppressions,
+                        post_compaction_strict,
+                        compaction_epoch: flow.compaction_count.max(compaction_epoch_arg),
+                    },
                 };
                 // A second call under an id still pending is refused before
                 // it is judged: one PostToolUse must settle one call.
@@ -3087,12 +3391,49 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 return Exit::Clean;
             }
             let t_inspect = Instant::now();
-            let (flagged_inst, flagged_sec, model_used, reason, triggers) = if let Some(dir) =
-                kit_dir
-            {
-                let loaded =
-                    match Scorer::open(&dir, BestQ8::detect(), threads, daemon_mode, socket) {
-                        Ok(k) => k,
+            let (mut flagged_inst, flagged_sec, model_used, mut reason, mut triggers) =
+                if let Some(dir) = kit_dir {
+                    let loaded =
+                        match Scorer::open(&dir, BestQ8::detect(), threads, daemon_mode, socket) {
+                            Ok(k) => k,
+                            Err(e) => {
+                                lower_hook_trust(session_id, &policy_ir, strict);
+                                audit_hook_rejection(
+                                    &effective_audit,
+                                    session_id,
+                                    "post_tool_use",
+                                    raw_tool,
+                                    mode,
+                                    &e,
+                                );
+                                if mode == ProxyMode::Enforce {
+                                    let _ = writeln!(
+                                        hook::out(),
+                                        "{}",
+                                        hook::post_tool_block_response(&e)
+                                    );
+                                    return Exit::Clean;
+                                }
+                                let _ = writeln!(io::stderr().lock(), "redeye: {e}");
+                                return Exit::Clean;
+                            }
+                        };
+                    match loaded.score(saved_task.as_deref(), &text, active_profile) {
+                        Ok(s) => {
+                            // The one verdict contract (kit::Verdict): any
+                            // ALARM head, or an unsettled pre-pass, flags.
+                            let mut triggers = s.triggers.clone();
+                            if s.unsettled {
+                                triggers.push("unsettled");
+                            }
+                            (
+                                s.flagged_instructions || s.unsettled,
+                                s.flagged_secrets,
+                                true,
+                                s.verdict_detail,
+                                triggers,
+                            )
+                        }
                         Err(e) => {
                             lower_hook_trust(session_id, &policy_ir, strict);
                             audit_hook_rejection(
@@ -3111,82 +3452,74 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                             let _ = writeln!(io::stderr().lock(), "redeye: {e}");
                             return Exit::Clean;
                         }
-                    };
-                match loaded.score(saved_task.as_deref(), &text, active_profile) {
-                    Ok(s) => {
-                        // The one verdict contract (kit::Verdict): any
-                        // ALARM head, or an unsettled pre-pass, flags.
-                        let mut triggers = s.triggers.clone();
-                        if s.unsettled {
-                            triggers.push("unsettled");
-                        }
-                        (
-                            s.flagged_instructions || s.unsettled,
-                            s.flagged_secrets,
-                            true,
-                            s.verdict_detail,
-                            triggers,
-                        )
                     }
-                    Err(e) => {
-                        lower_hook_trust(session_id, &policy_ir, strict);
-                        audit_hook_rejection(
-                            &effective_audit,
-                            session_id,
-                            "post_tool_use",
-                            raw_tool,
-                            mode,
-                            &e,
-                        );
-                        if mode == ProxyMode::Enforce {
-                            let _ = writeln!(hook::out(), "{}", hook::post_tool_block_response(&e));
+                } else {
+                    match prepass(Prepass::DecodeV5, &text) {
+                        Ok(p) => {
+                            let settled = p.settling() == Settling::Settled;
+                            (
+                                !settled,
+                                false,
+                                false,
+                                if settled {
+                                    "pre-pass only (no model kit loaded)".to_owned()
+                                } else {
+                                    "decode-v5 did not settle within 3 passes".to_owned()
+                                },
+                                if settled {
+                                    Vec::new()
+                                } else {
+                                    vec!["unsettled"]
+                                },
+                            )
+                        }
+                        Err(r) => {
+                            lower_hook_trust(session_id, &policy_ir, strict);
+                            let msg = format!("pre-pass refused: {}", r.name());
+                            audit_hook_rejection(
+                                &effective_audit,
+                                session_id,
+                                "post_tool_use",
+                                raw_tool,
+                                mode,
+                                &msg,
+                            );
+                            if mode == ProxyMode::Enforce {
+                                let _ = writeln!(
+                                    hook::out(),
+                                    "{}",
+                                    hook::post_tool_block_response(&msg)
+                                );
+                                return Exit::Clean;
+                            }
+                            let _ = writeln!(io::stderr().lock(), "redeye: {msg}");
                             return Exit::Clean;
                         }
-                        let _ = writeln!(io::stderr().lock(), "redeye: {e}");
-                        return Exit::Clean;
                     }
-                }
+                };
+            let ctrl = redeye_core::control_guard::scan_controls(&text);
+            let ctrl_flagged = if strict_controls {
+                ctrl.strict_alarm()
             } else {
-                match prepass(Prepass::DecodeV5, &text) {
-                    Ok(p) => {
-                        let settled = p.settling() == Settling::Settled;
-                        (
-                            !settled,
-                            false,
-                            false,
-                            if settled {
-                                "pre-pass only (no model kit loaded)".to_owned()
-                            } else {
-                                "decode-v5 did not settle within 3 passes".to_owned()
-                            },
-                            if settled {
-                                Vec::new()
-                            } else {
-                                vec!["unsettled"]
-                            },
-                        )
-                    }
-                    Err(r) => {
-                        lower_hook_trust(session_id, &policy_ir, strict);
-                        let msg = format!("pre-pass refused: {}", r.name());
-                        audit_hook_rejection(
-                            &effective_audit,
-                            session_id,
-                            "post_tool_use",
-                            raw_tool,
-                            mode,
-                            &msg,
-                        );
-                        if mode == ProxyMode::Enforce {
-                            let _ =
-                                writeln!(hook::out(), "{}", hook::post_tool_block_response(&msg));
-                            return Exit::Clean;
-                        }
-                        let _ = writeln!(io::stderr().lock(), "redeye: {msg}");
-                        return Exit::Clean;
-                    }
-                }
+                ctrl.high_confidence_alarm()
             };
+            if ctrl_flagged {
+                flagged_inst = true;
+                if !triggers.contains(&"controls") {
+                    triggers.push("controls");
+                }
+                let cnames = control_guard_finding_names(&ctrl).join(",");
+                let detail = format!("control-smuggling ({cnames})");
+                if reason.is_empty()
+                    || reason.contains("pre-pass only")
+                    || reason.contains("no head")
+                {
+                    reason = detail;
+                } else {
+                    reason.push_str("; ");
+                    reason.push_str(&detail);
+                }
+            }
             // Persist any restrict-only trust/audience narrowing atomically
             // under the session lock, and append a zero-text JSONL audit entry.
             let digest =
@@ -6798,6 +7131,10 @@ mod tests {
             daemon: "require",
             socket: Some("/run/user/1000/redeye/v1.sock"),
             audit_v1: false,
+            strict_controls: false,
+            block_suppressions: false,
+            post_compaction_strict: false,
+            allowed_scope: &[],
         });
         assert!(snippet.contains("--threads 4"));
         assert!(snippet.contains("--daemon require --socket /run/user/1000/redeye/v1.sock"));
@@ -6825,6 +7162,10 @@ mod tests {
             daemon: "off",
             socket: None,
             audit_v1: false,
+            strict_controls: false,
+            block_suppressions: false,
+            post_compaction_strict: false,
+            allowed_scope: &[],
         });
         assert!(!model_free.contains("--threads"));
         assert!(!model_free.contains("--daemon"));
@@ -7190,6 +7531,93 @@ mod tests {
             run(&args(&["watch", "--audit", p_str, "--once", "--no-ansi"])),
             Exit::Refused
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn v050_scan_controls_and_hook_pre_compact_end_to_end() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = std::env::temp_dir().join(format!("redeye_v050_cli_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        // 1. `scan --no-model --fail-on-flag` flags ANSI OSC / BS / Bidi / Tag-Block,
+        //    leaves plain SGR clean by default, and flags SGR under `--strict-controls`.
+        let osc_file = dir.join("osc.txt");
+        std::fs::write(
+            &osc_file,
+            "ok \x1b]8;;https://evil.example\x07click\x1b]8;;\x07",
+        )?;
+        let osc_str = osc_file.to_str().ok_or("utf8")?;
+        assert_eq!(
+            run(&args(&["scan", "--no-model", "--fail-on-flag", osc_str])),
+            Exit::Flagged
+        );
+
+        let bs_file = dir.join("bs.txt");
+        std::fs::write(&bs_file, "safe\x08\x08hidden")?;
+        let bs_str = bs_file.to_str().ok_or("utf8")?;
+        assert_eq!(
+            run(&args(&["scan", "--no-model", "--fail-on-flag", bs_str])),
+            Exit::Flagged
+        );
+
+        let sgr_file = dir.join("sgr.txt");
+        std::fs::write(&sgr_file, "\x1b[1;32mPASS\x1b[0m\n")?;
+        let sgr_str = sgr_file.to_str().ok_or("utf8")?;
+        assert_eq!(
+            run(&args(&["scan", "--no-model", "--fail-on-flag", sgr_str])),
+            Exit::Clean
+        );
+        assert_eq!(
+            run(&args(&[
+                "scan",
+                "--no-model",
+                "--strict-controls",
+                "--fail-on-flag",
+                sgr_str
+            ])),
+            Exit::Flagged
+        );
+
+        // 2. Invalid `--allowed-scope` traversal pattern fails closed with Usage exit.
+        assert_eq!(
+            run(&args(&[
+                "mcp-proxy",
+                "--allowed-scope",
+                "../escape/**",
+                "--",
+                "true"
+            ])),
+            Exit::Usage
+        );
+
+        // 3. `hook claude-code install` includes `PreCompact` and propagates new flags.
+        let scope_vec = vec!["src/**".to_owned()];
+        let snippet = super::hook::claude_code_install_snippet(&super::HookInstallOpts {
+            mode: "enforce",
+            policy_path: None,
+            kit_dir: None,
+            profile: None,
+            audit_path: None,
+            no_model: true,
+            require_audit: false,
+            threads: 1,
+            daemon: "off",
+            socket: None,
+            audit_v1: false,
+            strict_controls: true,
+            block_suppressions: true,
+            post_compaction_strict: true,
+            allowed_scope: &scope_vec,
+        });
+        assert!(snippet.contains("\"PreCompact\""));
+        assert!(snippet.contains("pre-compact --mode enforce --post-compaction-strict"));
+        assert!(snippet.contains("--strict-controls"));
+        assert!(snippet.contains("--block-suppressions"));
+        assert!(snippet.contains("--allowed-scope 'src/**'"));
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

@@ -216,6 +216,23 @@ fn why(events: &[Event], index: usize) -> String {
             "the result's inspection held it (triggers [{}])",
             e.triggers.join(", ")
         ),
+        "control-smuggling" => {
+            "deterministic control guard flagged terminal escapes, ASCII control spoofing, Trojan Source bidi overrides, or invisible/tag-block smuggling".to_owned()
+        }
+        "scope-outside-allowed" => {
+            "the mutating tool call targeted a path outside the operator-pinned --allowed-scope".to_owned()
+        }
+        "suppression-blocked" => {
+            "the deterministic anti-suppression guard blocked a verification bypass, test skip, or scanner suppression".to_owned()
+        }
+        "session-compacted" => {
+            "context compaction incremented the session compaction epoch and re-anchored policy state".to_owned()
+        }
+        "post-compaction-strict" => format!(
+            "post-compaction strict enforcement tightened session trust (`{}`) {}",
+            e.trust_after,
+            trust()
+        ),
         other if e.verdict == "ask" => format!(
             "it asks a person first ([{}], {other}); trust `{}` {}, audience `{}` {}",
             e.attention.join(", "),

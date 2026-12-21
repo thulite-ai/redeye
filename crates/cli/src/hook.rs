@@ -62,6 +62,10 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Options propagated into generated `redeye hook claude-code install` commands.
 #[derive(Clone, Copy, Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "orthogonal CLI flags forwarded verbatim into generated hook commands"
+)]
 pub(crate) struct HookInstallOpts<'a> {
     /// Enforcement mode (`watch` or `enforce`).
     pub mode: &'a str,
@@ -86,6 +90,14 @@ pub(crate) struct HookInstallOpts<'a> {
     pub socket: Option<&'a str>,
     /// Write the legacy v1 audit records (`--audit-schema v1`).
     pub audit_v1: bool,
+    /// Enable strict control/smuggling detection (`--strict-controls`).
+    pub strict_controls: bool,
+    /// Block deterministic verification bypasses / scanner suppressions (`--block-suppressions`).
+    pub block_suppressions: bool,
+    /// Tighten trust & enable suppression blocking after context compaction (`--post-compaction-strict`).
+    pub post_compaction_strict: bool,
+    /// Optional allowed-scope write globs (`--allowed-scope`).
+    pub allowed_scope: &'a [String],
 }
 
 pub(crate) fn shell_quote(s: &str) -> String {
@@ -107,16 +119,22 @@ fn json_escape_str(s: &str) -> String {
 /// propagating every supplied `--mode`, `--policy`, `--kit`, `--profile`, `--audit`
 /// and `--require-audit` flag.
 #[must_use]
+#[allow(
+    clippy::too_many_lines,
+    reason = "renders the complete Claude Code settings.json hook snippet"
+)]
 pub(crate) fn claude_code_install_snippet(opts: &HookInstallOpts<'_>) -> String {
     let mut prompt_cmd = "redeye hook claude-code user-prompt-submit".to_owned();
     let mut pre_cmd = format!("redeye hook claude-code pre-tool-use --mode {}", opts.mode);
     let mut post_cmd = format!("redeye hook claude-code post-tool-use --mode {}", opts.mode);
+    let mut compact_cmd = format!("redeye hook claude-code pre-compact --mode {}", opts.mode);
 
     if let Some(p) = opts.policy_path {
         let q = shell_quote(p);
         let _ = write!(prompt_cmd, " --policy {q}");
         let _ = write!(pre_cmd, " --policy {q}");
         let _ = write!(post_cmd, " --policy {q}");
+        let _ = write!(compact_cmd, " --policy {q}");
     }
     if let Some(k) = opts.kit_dir {
         let q = shell_quote(k);
@@ -142,19 +160,37 @@ pub(crate) fn claude_code_install_snippet(opts: &HookInstallOpts<'_>) -> String 
         let q = shell_quote(a);
         let _ = write!(pre_cmd, " --audit {q}");
         let _ = write!(post_cmd, " --audit {q}");
+        let _ = write!(compact_cmd, " --audit {q}");
     }
     if opts.require_audit {
         pre_cmd.push_str(" --require-audit");
         post_cmd.push_str(" --require-audit");
+        compact_cmd.push_str(" --require-audit");
     }
     if opts.audit_v1 {
         pre_cmd.push_str(" --audit-schema v1");
         post_cmd.push_str(" --audit-schema v1");
+        compact_cmd.push_str(" --audit-schema v1");
+    }
+    if opts.strict_controls {
+        post_cmd.push_str(" --strict-controls");
+    }
+    if opts.block_suppressions {
+        pre_cmd.push_str(" --block-suppressions");
+    }
+    if opts.post_compaction_strict {
+        pre_cmd.push_str(" --post-compaction-strict");
+        compact_cmd.push_str(" --post-compaction-strict");
+    }
+    for pat in opts.allowed_scope {
+        let q = shell_quote(pat);
+        let _ = write!(pre_cmd, " --allowed-scope {q}");
     }
 
     let prompt_json = json_escape_str(&prompt_cmd);
     let pre_json = json_escape_str(&pre_cmd);
     let post_json = json_escape_str(&post_cmd);
+    let compact_json = json_escape_str(&compact_cmd);
 
     format!(
         r#"{{
@@ -165,6 +201,16 @@ pub(crate) fn claude_code_install_snippet(opts: &HookInstallOpts<'_>) -> String 
           {{
             "type": "command",
             "command": {prompt_json}
+          }}
+        ]
+      }}
+    ],
+    "PreCompact": [
+      {{
+        "hooks": [
+          {{
+            "type": "command",
+            "command": {compact_json}
           }}
         ]
       }}
@@ -667,6 +713,9 @@ pub(crate) struct PersistedFlow {
     /// Dispatched calls awaiting a correlated `PostToolUse` success, oldest
     /// first: each call's key ([`call_key`]) and its reserved effects.
     pub pending: Vec<(String, Vec<Name>)>,
+    /// Monotonic context-compaction counter observed in this session
+    /// (`PreCompact` / `--compaction-epoch`; `arXiv:2612.09551` policy-drift guard).
+    pub compaction_count: u32,
 }
 
 impl PersistedFlow {
@@ -1030,6 +1079,7 @@ impl PersistedFlow {
                 sanitized_calls_used: 0,
             },
             pending: Vec::new(),
+            compaction_count: 0,
         }
     }
 
@@ -1104,6 +1154,13 @@ impl PersistedFlow {
             .ok_or_else(|| corrupt("missing sanitized_calls_used"))?;
         let reserved = names_from_json(val.get("reserved"), EFFECTS_MAX, "reserved effects")?;
         let pending = pending_from_json(val.get("pending"))?;
+        let compaction_count = match val.get("compaction_count") {
+            None => 0_u32,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| corrupt("compaction_count"))?,
+        };
 
         let label = match val.get("label").and_then(Value::as_str) {
             Some("known") => {
@@ -1142,6 +1199,7 @@ impl PersistedFlow {
         }
         flow.sanitize.sanitized_calls_used = sanitized_calls_used;
         flow.pending = pending;
+        flow.compaction_count = flow.compaction_count.max(compaction_count);
         Ok(flow)
     }
 
@@ -1223,6 +1281,12 @@ impl PersistedFlow {
             "sanitized_calls_used".to_owned(),
             Value::Int(i64::from(self.sanitize.sanitized_calls_used)),
         ));
+        if self.compaction_count > 0 {
+            fields.push((
+                "compaction_count".to_owned(),
+                Value::Int(i64::from(self.compaction_count)),
+            ));
+        }
         Value::Object(fields).to_json_string()
     }
 
@@ -1854,6 +1918,22 @@ pub(crate) fn post_tool_block_response(reason: &str) -> String {
     .to_json_string()
 }
 
+/// Format a Claude Code `PreCompact` hook response re-anchoring owner rules
+/// right before context compaction (`arXiv:2612.09551` policy-drift defense).
+#[must_use]
+pub(crate) fn pre_compact_response(compaction_count: u32, strict_active: bool) -> String {
+    let note = if strict_active {
+        format!(
+            "redeye: context compaction #{compaction_count} recorded; post-compaction strict mode is active (session trust lowered to suspicious and verification-bypass/suppression blocking enforced). Re-verify owner rules before any mutating or external tool call."
+        )
+    } else {
+        format!(
+            "redeye: context compaction #{compaction_count} recorded. Re-anchor owner rules (AGENTS.md / CLAUDE.md / Redeye policy) before running mutating or external tool calls."
+        )
+    };
+    Value::Object(vec![("systemMessage".to_owned(), Value::Str(note))]).to_json_string()
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1933,11 +2013,13 @@ mod tests {
                 sanitized_calls_used: 3,
             },
             pending: vec![(super::call_key("toolu_1"), names(&["sends"]))],
+            compaction_count: 2,
         };
         let back = round_trip("full", &flow).unwrap();
         assert_eq!(back.trajectory, flow.trajectory);
         assert_eq!(back.sanitize, flow.sanitize);
         assert_eq!(back.pending, flow.pending);
+        assert_eq!(back.compaction_count, flow.compaction_count);
 
         for audience in [
             Audience::Public,

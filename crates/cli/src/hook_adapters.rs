@@ -447,6 +447,9 @@ fn command_flags(opts: &HookInstallOpts<'_>, post: bool) -> String {
         out.push_str(" --audit-schema v1");
     }
     if post {
+        if opts.strict_controls {
+            out.push_str(" --strict-controls");
+        }
         if let Some(k) = opts.kit_dir {
             let _ = write!(out, " --kit {}", shell_quote(k));
         }
@@ -464,6 +467,16 @@ fn command_flags(opts: &HookInstallOpts<'_>, post: bool) -> String {
         }
         if let Some(prof) = opts.profile {
             let _ = write!(out, " --profile {}", shell_quote(prof));
+        }
+    } else {
+        if opts.block_suppressions {
+            out.push_str(" --block-suppressions");
+        }
+        if opts.post_compaction_strict {
+            out.push_str(" --post-compaction-strict");
+        }
+        for pat in opts.allowed_scope {
+            let _ = write!(out, " --allowed-scope {}", shell_quote(pat));
         }
     }
     out
@@ -729,6 +742,10 @@ mod tests {
             daemon: "off",
             socket: None,
             audit_v1: false,
+            strict_controls: false,
+            block_suppressions: false,
+            post_compaction_strict: false,
+            allowed_scope: &[],
         }
     }
 

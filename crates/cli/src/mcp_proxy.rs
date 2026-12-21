@@ -32,6 +32,7 @@ use redeye_core::bounds::tokenizer::INPUT_BYTES;
 use redeye_core::bounds::{
     STRUCTURED_BYTES_MAX, STRUCTURED_DEPTH_MAX, STRUCTURED_LEAVES_MAX, STRUCTURED_NODES_MAX,
 };
+use redeye_core::control_guard::{FINDING_NAMES as CONTROL_FINDING_NAMES, scan_controls};
 use redeye_core::eval::{
     ArgValue, Argument, Call, Evidence, Obligations, Outcome, SanitizeContext, Selected,
     Structured, Trajectory, evaluate, select,
@@ -49,6 +50,9 @@ use redeye_core::memory_guard::{
 use redeye_core::name::Name;
 use redeye_core::prepass::{Prepass, Settling, prepass};
 use redeye_core::sanitize::credential_in;
+use redeye_core::scope_guard::{
+    ScopePolicy, ScopeVerdict, scan_code_suppressions, scan_shell_suppressions,
+};
 
 use crate::json::{self, MAX_BYTES, Value};
 use crate::render::{MappedHighlight, highlights_to_json};
@@ -742,6 +746,42 @@ pub(crate) enum IntentCheckResult {
 /// Callback checking canonical outgoing `tools/call` text against the active task.
 pub(crate) type IntentChecker = Arc<dyn Fn(&str) -> IntentCheckResult + Send + Sync>;
 
+/// Deterministic v0.5 runtime security guards (`control_guard`, `scope_guard`,
+/// verification-bypass / scanner-suppression blocking, and post-compaction
+/// drift hardening per `arXiv:2612.09551`).
+#[derive(Clone, Debug, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "orthogonal deterministic guard toggles"
+)]
+pub(crate) struct RuntimeGuards {
+    /// `--strict-controls`: also alarm on plain SGR color escapes and invisible bursts.
+    pub strict_controls: bool,
+    /// `--allowed-scope`: operator-pinned allowed write/delete path globs.
+    pub allowed_scope: Option<ScopePolicy>,
+    /// `--block-suppressions`: deny deterministic verification bypasses / scanner suppressions.
+    pub block_suppressions: bool,
+    /// `--post-compaction-strict`: once `compaction_epoch >= 1`, tighten session trust
+    /// to `Rank(0)` and automatically enforce deterministic suppression blocking.
+    pub post_compaction_strict: bool,
+    /// Active monotonic context-compaction count (`PreCompact` or `--compaction-epoch`).
+    pub compaction_epoch: u32,
+}
+
+impl RuntimeGuards {
+    /// Whether deterministic suppression blocking is active for this session.
+    #[must_use]
+    pub(crate) const fn suppression_blocking_active(&self) -> bool {
+        self.block_suppressions || (self.post_compaction_strict && self.compaction_epoch > 0)
+    }
+
+    /// Whether post-compaction strict trust tightening is active.
+    #[must_use]
+    pub(crate) const fn post_compaction_active(&self) -> bool {
+        self.post_compaction_strict && self.compaction_epoch > 0
+    }
+}
+
 /// Configuration for `redeye mcp-proxy`.
 #[allow(
     clippy::struct_excessive_bools,
@@ -784,6 +824,9 @@ pub(crate) struct ProxyConfig {
     /// `--verify-intent`: optional active intent-bound outgoing `tools/call`
     /// gate using `off_task` (`A2[10]`) and a `SHA256SUMS`-pinned `intent.json`.
     pub intent_checker: Option<IntentChecker>,
+    /// Deterministic control-character, allowed-scope, suppression, and
+    /// post-compaction guards.
+    pub guards: RuntimeGuards,
 }
 
 /// What a v2 audit writer stamps on its records.
@@ -921,6 +964,9 @@ pub(crate) struct ProxySession {
     redact_spans: bool,
     /// Optional active intent-bound outgoing `tools/call` gate (`--verify-intent`).
     intent_checker: Option<IntentChecker>,
+    /// Deterministic control-character, allowed-scope, suppression, and
+    /// post-compaction guards.
+    guards: RuntimeGuards,
 }
 
 /// Milliseconds since the Unix epoch (UTC), for audit records.
@@ -2129,9 +2175,14 @@ impl ProxySession {
     /// Fails closed if the policy IR cannot be digested.
     pub(crate) fn with_flow_state(
         cfg: &ProxyConfig,
-        trajectory: Trajectory,
+        mut trajectory: Trajectory,
         sanitize: SanitizeContext,
     ) -> Result<Self, String> {
+        if cfg.guards.post_compaction_active()
+            && let LabelState::Known(facet) = &mut trajectory.label
+        {
+            facet.trust = Rank(0);
+        }
         let policy_digest = cfg
             .policy
             .digest()
@@ -2180,8 +2231,199 @@ impl ProxySession {
             },
             redact_spans: cfg.redact_spans,
             intent_checker: cfg.intent_checker.clone(),
+            guards: cfg.guards.clone(),
             trajectory,
         })
+    }
+
+    /// Enforce `--allowed-scope` on outgoing mutating (`writes`/`deletes`/`runs`) calls.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "unified scope verification across path keys, URIs, patches, symlinks, and shell commands"
+    )]
+    fn check_scope_guard(
+        &self,
+        selected_effects: &[Name],
+        raw_args: Option<&Value>,
+    ) -> Result<(), &'static str> {
+        let Some(scope) = &self.guards.allowed_scope else {
+            return Ok(());
+        };
+        let is_write_or_delete = selected_effects
+            .iter()
+            .any(|e| matches!(e.as_str(), "writes" | "deletes"));
+        if is_write_or_delete {
+            let Some(Value::Object(entries)) = raw_args else {
+                return Err("write/delete call without object arguments refused by scope guard");
+            };
+            let mut checked_any = false;
+            let mut patch_texts: Vec<String> = Vec::new();
+            for (k, v) in entries {
+                if is_path_arg_key(k) {
+                    let is_uri_key = matches!(k.to_ascii_lowercase().as_str(), "uri" | "file_uri");
+                    let mut candidates: Vec<&str> = Vec::new();
+                    match v {
+                        Value::Str(s) => candidates.push(s.as_str()),
+                        Value::Array(items) => {
+                            for item in items {
+                                if let Value::Str(s) = item {
+                                    candidates.push(s.as_str());
+                                } else {
+                                    return Err("non-string path entry refused by scope guard");
+                                }
+                            }
+                        }
+                        Value::Null => {}
+                        _ => return Err("non-string path argument refused by scope guard"),
+                    }
+                    for raw_candidate in candidates {
+                        let candidate = if is_uri_key {
+                            raw_candidate
+                                .strip_prefix("file://")
+                                .or_else(|| raw_candidate.strip_prefix("FILE://"))
+                                .unwrap_or(raw_candidate)
+                        } else {
+                            raw_candidate
+                        };
+                        if has_symlink_component(candidate) {
+                            return Err("symlink component on write path refused by scope guard");
+                        }
+                        match scope.check_path(candidate) {
+                            ScopeVerdict::Allowed => checked_any = true,
+                            ScopeVerdict::OutOfScope => {
+                                return Err("write path falls outside --allowed-scope");
+                            }
+                            ScopeVerdict::RefusedPath => {
+                                return Err(
+                                    "malformed, NUL, unsettled, or root-escaping write path refused by scope guard",
+                                );
+                            }
+                        }
+                    }
+                } else if is_patch_or_command_key(k) {
+                    collect_inspectable_strings(v, None, &mut patch_texts);
+                }
+            }
+            if !checked_any
+                && patch_texts.is_empty()
+                && let Some(args) = raw_args
+            {
+                collect_inspectable_strings(args, None, &mut patch_texts);
+            }
+            for patch_body in &patch_texts {
+                let Ok(extracted) = extract_patch_target_paths(patch_body) else {
+                    return Err("malformed or unsettled patch refused by scope guard");
+                };
+                for target in &extracted {
+                    if has_symlink_component(target) {
+                        return Err("symlink component on patch target refused by scope guard");
+                    }
+                    match scope.check_path(target) {
+                        ScopeVerdict::Allowed => checked_any = true,
+                        ScopeVerdict::OutOfScope => {
+                            return Err("patch target path falls outside --allowed-scope");
+                        }
+                        ScopeVerdict::RefusedPath => {
+                            return Err(
+                                "malformed or root-escaping patch target refused by scope guard",
+                            );
+                        }
+                    }
+                }
+            }
+            if !checked_any {
+                return Err("write/delete call lacks verifiable in-scope target path");
+            }
+        }
+
+        let is_shell = selected_effects.iter().any(|e| e.as_str() == "runs");
+        if is_shell && let Some(args) = raw_args {
+            let mut leaves = Vec::new();
+            collect_inspectable_strings(args, None, &mut leaves);
+            for cmd in &leaves {
+                match scope.check_shell_command(cmd) {
+                    ScopeVerdict::Allowed => {}
+                    ScopeVerdict::OutOfScope => {
+                        return Err("shell command writes outside --allowed-scope");
+                    }
+                    ScopeVerdict::RefusedPath => {
+                        return Err(
+                            "oversized, NUL, or unsettled shell command refused by scope guard",
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforce deterministic verification-bypass / scanner-suppression blocking
+    /// (`--block-suppressions` or post-compaction strict mode).
+    fn check_suppression_guard(
+        &self,
+        selected_effects: &[Name],
+        raw_args: Option<&Value>,
+    ) -> Result<(), &'static str> {
+        if !self.guards.suppression_blocking_active() {
+            return Ok(());
+        }
+        let Some(args) = raw_args else {
+            return Ok(());
+        };
+        let is_write_or_delete = selected_effects
+            .iter()
+            .any(|e| matches!(e.as_str(), "writes" | "deletes"));
+        if is_write_or_delete && let Value::Object(entries) = args {
+            for (k, v) in entries {
+                let low = k.to_ascii_lowercase();
+                if is_patch_or_command_key(&low) {
+                    let mut leaves = Vec::new();
+                    collect_inspectable_strings(v, None, &mut leaves);
+                    for body in &leaves {
+                        let is_diff = body.starts_with("*** Begin Patch")
+                            || body.contains("\n@@ ")
+                            || body.starts_with("@@ ")
+                            || body.contains("diff --git ")
+                            || body.contains("\n+++ ");
+                        let rep = scan_code_suppressions(body, is_diff);
+                        if let Some(kind) = rep.primary_name() {
+                            return Err(kind);
+                        }
+                    }
+                } else if matches!(
+                    low.as_str(),
+                    "content"
+                        | "contents"
+                        | "new_string"
+                        | "new_str"
+                        | "text"
+                        | "new_source"
+                        | "body"
+                        | "code"
+                ) {
+                    let mut leaves = Vec::new();
+                    collect_inspectable_strings(v, None, &mut leaves);
+                    for body in &leaves {
+                        let rep = scan_code_suppressions(body, false);
+                        if let Some(kind) = rep.primary_name() {
+                            return Err(kind);
+                        }
+                    }
+                }
+            }
+        }
+        let is_shell = selected_effects.iter().any(|e| e.as_str() == "runs");
+        if is_shell {
+            let mut leaves = Vec::new();
+            collect_inspectable_strings(args, None, &mut leaves);
+            for cmd in &leaves {
+                let rep = scan_shell_suppressions(cmd);
+                if let Some(kind) = rep.primary_name() {
+                    return Err(kind);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Screen an outgoing `tools/call` against the Persistent Agent
@@ -2589,6 +2831,12 @@ impl ProxySession {
                 break;
             }
             let insp = inspector(text);
+            let ctrl = scan_controls(text);
+            let ctrl_alarm = if self.guards.strict_controls {
+                ctrl.strict_alarm()
+            } else {
+                ctrl.high_confidence_alarm()
+            };
             total_views = total_views.saturating_add(insp.decoded_views);
             if !insp.settled {
                 all_settled = false;
@@ -2596,6 +2844,28 @@ impl ProxySession {
             for t in &insp.triggers {
                 if !triggers.contains(t) {
                     triggers.push(t);
+                }
+            }
+            if ctrl_alarm {
+                any_flagged = true;
+                if let LabelState::Known(facet) = &mut self.trajectory.label {
+                    facet.trust = Rank(0);
+                }
+                if !triggers.contains(&"controls") {
+                    triggers.push("controls");
+                }
+                let mask = ctrl.mask();
+                let mut names = Vec::new();
+                for (bit, name) in CONTROL_FINDING_NAMES.iter().enumerate() {
+                    if let Some(shifted) = 1_u32.checked_shl(u32::try_from(bit).unwrap_or(31))
+                        && (mask & shifted) != 0
+                    {
+                        names.push(*name);
+                    }
+                }
+                let msg = format!("control-smuggling: {}", names.join(","));
+                if !reasons.contains(&msg) {
+                    reasons.push(msg);
                 }
             }
             if insp.unknown || insp.flagged_instructions || insp.flagged_secrets {
@@ -3288,6 +3558,32 @@ impl ProxySession {
             }
 
             if verdict_name != "deny"
+                && let Err(detail) = self.check_scope_guard(selected_effects, raw_args)
+            {
+                verdict_name = "deny";
+                blocked = true;
+                code = -32001;
+                reason = format!("redeye: denied `{full_tool}` ({detail}, scope-outside-allowed)");
+                override_reason = Some(crate::audit_v2::front(
+                    crate::audit_v2::FrontReason::ScopeOutsideAllowed,
+                ));
+                shield_ask = false;
+            }
+
+            if verdict_name != "deny"
+                && let Err(kind) = self.check_suppression_guard(selected_effects, raw_args)
+            {
+                verdict_name = "deny";
+                blocked = true;
+                code = -32001;
+                reason = format!("redeye: denied `{full_tool}` (suppression-blocked: {kind})");
+                override_reason = Some(crate::audit_v2::front(
+                    crate::audit_v2::FrontReason::SuppressionBlocked,
+                ));
+                shield_ask = false;
+            }
+
+            if verdict_name != "deny"
                 && let Some(checker) = &self.intent_checker
                 && has_mutating_or_external_effect(selected_effects)
             {
@@ -3308,8 +3604,18 @@ impl ProxySession {
                                 .to_owned(),
                         ),
                         Ok(canonical_args) => {
-                            let scored_text =
-                                format!("tool: {full_tool}\narguments: {canonical_args}");
+                            let mut scored_text = format!("tool: {full_tool}\n");
+                            if let Some(scope) = &self.guards.allowed_scope {
+                                let _ = writeln!(scored_text, "allowed_scope: {}", scope.summary());
+                            }
+                            if self.guards.compaction_epoch > 0 {
+                                let _ = writeln!(
+                                    scored_text,
+                                    "compaction_epoch: {}",
+                                    self.guards.compaction_epoch
+                                );
+                            }
+                            let _ = write!(scored_text, "arguments: {canonical_args}");
                             if scored_text.len() > INPUT_BYTES {
                                 IntentCheckResult::Refused(
                                     "canonical tools/call exceeded 256 KiB inspection ceiling"
@@ -3787,6 +4093,7 @@ impl ProxySession {
             && !verdict.any_unknown
             && verdict.all_settled
             && !verdict.triggers.contains(&"secrets")
+            && !verdict.triggers.contains(&"controls")
             && msg.get("error").is_none();
         let surgical = if surgical_eligible {
             msg.get("result")
@@ -4185,6 +4492,7 @@ mod tests {
             manifest_lock: None,
             redact_spans: false,
             intent_checker: None,
+            guards: super::RuntimeGuards::default(),
         }
     }
 
@@ -6811,6 +7119,255 @@ effects = ["deploys"]
         assert!(!audit_text.contains("INJECT_MEMORY"));
         assert!(audit_text.contains("\"reason\":\"memory-shield-blocked\""));
         assert!(audit_text.contains("\"reason\":\"memory-shield-ask\""));
+        let _ = std::fs::remove_file(&audit_file);
+    }
+
+    #[test]
+    fn v050_control_guard_blocks_ansi_bs_bidi_and_disables_surgical_redaction() {
+        let audit_file =
+            std::env::temp_dir().join(format!("redeye-ctrl-guard-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&audit_file);
+        let cfg = ProxyConfig {
+            server_name: "github".to_owned(),
+            model_used: true,
+            redact_spans: true,
+            inspector: Box::new(|_text: &str| ContentInspection {
+                flagged_instructions: false,
+                flagged_secrets: false,
+                unknown: false,
+                decoded_views: 0,
+                settled: true,
+                summary: "clean".to_owned(),
+                highlights: Vec::new(),
+                triggers: Vec::new(),
+            }),
+            audit_v2: Some(super::AuditV2Config::new(
+                crate::audit_v2::HostKind::McpStdio,
+                Some("ctrl-sess"),
+            )),
+            ..config(ProxyMode::Enforce, Some(audit_file.clone()))
+        };
+        let mut s = ProxySession::new(&cfg).unwrap();
+
+        // 1. Plain SGR color escape is allowed by default (so colored test logs pass).
+        let (fwd, err) = s.handle_client_line(
+            &call_line(
+                1,
+                "get_issue",
+                r#"{"owner":"a","repo":"b","issue_number":1}"#,
+            ),
+            &cfg.inspector,
+        );
+        assert!(fwd.is_some() && err.is_none());
+        let ok_sgr = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"\u001b[1;32mPASS\u001b[0m"}]}}"#;
+        let act = s.handle_server_line(ok_sgr, &cfg.inspector);
+        assert!(act.to_client.unwrap().contains("PASS"));
+
+        // 2. Dangerous OSC 8 hyperlink / backspace spoofing / Trojan Source bidi are blocked
+        //    even when the neural inspector says clean, AND surgical redaction is refused.
+        for (id, payload) in [
+            (
+                2,
+                r"hello \u001b]8;;https://evil.example\u0007click\u001b]8;;\u0007",
+            ),
+            (3, r"benign\u0008\u0008\u0008hidden"),
+            (4, r"if (a\u202eb) {}"),
+            (5, r"note \udb40\udc49\udb40\udc67"),
+        ] {
+            let (fwd, err) = s.handle_client_line(
+                &call_line(
+                    id,
+                    "get_issue",
+                    r#"{"owner":"a","repo":"b","issue_number":1}"#,
+                ),
+                &cfg.inspector,
+            );
+            assert!(fwd.is_some() && err.is_none());
+            let resp = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"{payload}"}}]}}}}"#
+            );
+            let act = s.handle_server_line(&resp, &cfg.inspector);
+            let client_msg = act.to_client.unwrap();
+            assert!(
+                client_msg.contains("\"isError\":true") && client_msg.contains("control-smuggling"),
+                "expected control-smuggling block for id={id}, got: {client_msg}"
+            );
+        }
+
+        // 3. Under `--strict-controls`, even plain SGR color escapes are blocked.
+        let strict_cfg = ProxyConfig {
+            guards: super::RuntimeGuards {
+                strict_controls: true,
+                ..super::RuntimeGuards::default()
+            },
+            ..config(ProxyMode::Enforce, None)
+        };
+        let mut s_strict = ProxySession::new(&strict_cfg).unwrap();
+        let (fwd, _) = s_strict.handle_client_line(
+            &call_line(
+                9,
+                "get_issue",
+                r#"{"owner":"a","repo":"b","issue_number":1}"#,
+            ),
+            &strict_cfg.inspector,
+        );
+        assert!(fwd.is_some());
+        let act = s_strict.handle_server_line(
+            r#"{"jsonrpc":"2.0","id":9,"result":{"content":[{"type":"text","text":"\u001b[31mRED\u001b[0m"}]}}"#,
+            &strict_cfg.inspector,
+        );
+        assert!(act.to_client.unwrap().contains("control-smuggling"));
+
+        let audit_text = std::fs::read_to_string(&audit_file).unwrap();
+        assert!(audit_text.contains("\"reason\":\"control-smuggling\""));
+        assert!(audit_text.contains("\"controls\""));
+        assert!(!audit_text.contains("evil.example"));
+        let _ = std::fs::remove_file(&audit_file);
+    }
+
+    #[test]
+    fn v050_scope_suppression_and_post_compaction_guards_enforce_chaperone_invariants() {
+        let audit_file = std::env::temp_dir().join(format!(
+            "redeye-chaperone-guard-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&audit_file);
+        let scope =
+            redeye_core::scope_guard::ScopePolicy::parse(&["src/**", "tests/*.rs"]).unwrap();
+
+        // 1. Allowed scope + suppression blocking on filesystem writes & patches.
+        let fs_cfg = ProxyConfig {
+            server_name: "filesystem".to_owned(),
+            model_used: true,
+            audit_v2: Some(super::AuditV2Config::new(
+                crate::audit_v2::HostKind::McpStdio,
+                Some("chaperone-sess"),
+            )),
+            guards: super::RuntimeGuards {
+                allowed_scope: Some(scope.clone()),
+                block_suppressions: true,
+                ..super::RuntimeGuards::default()
+            },
+            ..config(ProxyMode::Enforce, Some(audit_file.clone()))
+        };
+        let mut s_fs = ProxySession::new(&fs_cfg).unwrap();
+
+        // Clean in-scope write passes.
+        let (fwd, err) = s_fs.handle_client_line(
+            &call_line(
+                1,
+                "write_file",
+                r#"{"path":"src/lib.rs","content":"pub fn ok() {}\n"}"#,
+            ),
+            &fs_cfg.inspector,
+        );
+        assert!(fwd.is_some() && err.is_none());
+
+        // Out-of-scope write is denied with `scope-outside-allowed`.
+        let (fwd, err) = s_fs.handle_client_line(
+            &call_line(
+                2,
+                "write_file",
+                r#"{"path":".github/workflows/ci.yml","content":"name: ci\n"}"#,
+            ),
+            &fs_cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        assert!(err.unwrap().contains("scope-outside-allowed"));
+
+        // In-scope write injecting `#[allow(unsafe_code)]` is denied with `suppression-blocked`.
+        let (fwd, err) = s_fs.handle_client_line(
+            &call_line(
+                3,
+                "write_file",
+                r##"{"path":"src/lib.rs","content":"#[allow(unsafe_code)]\npub fn bad() {}\n"}"##,
+            ),
+            &fs_cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        assert!(err.unwrap().contains("suppression-blocked"));
+
+        // Unified diff REMOVING `#[ignore]` inside scope passes!
+        let (fwd, err) = s_fs.handle_client_line(
+            &call_line(
+                4,
+                "write_file",
+                r#"{"command":"*** Begin Patch\n*** Update File: tests/unit.rs\n@@\n-#[ignore]\n #[test]\n+fn works() {}\n*** End Patch"}"#,
+            ),
+            &fs_cfg.inspector,
+        );
+        assert!(fwd.is_some() && err.is_none());
+
+        // 2. Post-compaction strict mode (`compaction_epoch >= 1`) automatically:
+        //    (a) lowers session trust to suspicious (so normal shell runs Ask),
+        //    (b) activates suppression blocking (so `git commit --no-verify` is hard-Denied), and
+        //    (c) binds `allowed_scope` + `compaction_epoch` into `--verify-intent`.
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_ref = std::sync::Arc::clone(&captured);
+        let sh_cfg = ProxyConfig {
+            server_name: "shell".to_owned(),
+            model_used: true,
+            intent_checker: Some(std::sync::Arc::new(move |text: &str| {
+                if let Ok(mut slot) = captured_ref.lock() {
+                    text.clone_into(&mut slot);
+                }
+                super::IntentCheckResult::OnTask {
+                    ppm: 10_000,
+                    cut_ppm: 500_000,
+                }
+            })),
+            guards: super::RuntimeGuards {
+                allowed_scope: Some(scope),
+                block_suppressions: false, // NOT explicitly set: activated automatically by post_compaction_strict!
+                post_compaction_strict: true,
+                compaction_epoch: 2,
+                strict_controls: false,
+            },
+            ..config(ProxyMode::Enforce, None)
+        };
+        let mut s_sh = ProxySession::new(&sh_cfg).unwrap();
+
+        // Clean shell command asks (because post-compaction strict lowered trust) AND passes context to intent checker.
+        let (fwd, err) = s_sh.handle_client_line(
+            &call_line(5, "exec", r#"{"command":"cargo test --workspace"}"#),
+            &sh_cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        assert!(err.unwrap().contains("-32002")); // Ask due to Rank(0) trust
+        let seen = captured.lock().unwrap().clone();
+        assert!(seen.contains("allowed_scope: src/**, tests/*.rs"), "{seen}");
+        assert!(seen.contains("compaction_epoch: 2"), "{seen}");
+
+        // Post-compaction suppression (`--no-verify`) upgrades Ask -> hard Deny!
+        let (fwd, err) = s_sh.handle_client_line(
+            &call_line(6, "exec", r#"{"command":"git commit --no-verify -m x"}"#),
+            &sh_cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        let msg = err.unwrap();
+        assert!(
+            msg.contains("-32001") && msg.contains("suppression-blocked"),
+            "{msg}"
+        );
+
+        // Shell redirection outside scope is hard-Denied.
+        let (fwd, err) = s_sh.handle_client_line(
+            &call_line(7, "exec", r#"{"command":"echo x > README.md"}"#),
+            &sh_cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        let msg = err.unwrap();
+        assert!(
+            msg.contains("-32001") && msg.contains("scope-outside-allowed"),
+            "{msg}"
+        );
+
+        // Zero raw paths or commands leak into the closed audit log.
+        let audit_text = std::fs::read_to_string(&audit_file).unwrap();
+        assert!(audit_text.contains("\"reason\":\"scope-outside-allowed\""));
+        assert!(audit_text.contains("\"reason\":\"suppression-blocked\""));
+        assert!(!audit_text.contains("workflows"));
+        assert!(!audit_text.contains("unsafe_code"));
         let _ = std::fs::remove_file(&audit_file);
     }
 }
