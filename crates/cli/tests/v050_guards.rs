@@ -499,6 +499,29 @@ fn pre_tool_use_blocks_multiedit_suppressions_and_hardened_shell_scope_evasions(
         (56, "(rm docs/POLICY.md)", "scope-outside-allowed"),
         (57, "{ rm docs/POLICY.md; }", "scope-outside-allowed"),
         (58, "echo hi\nrm docs/POLICY.md", "scope-outside-allowed"),
+        (59, "`rm docs/POLICY.md`", "scope-outside-allowed"),
+        (60, "echo `rm docs/POLICY.md`", "scope-outside-allowed"),
+        (61, "bash -c '`rm docs/POLICY.md`'", "scope-outside-allowed"),
+        (62, "echo \"$(rm docs/POLICY.md)\"", "scope-outside-allowed"),
+        (63, "echo \"`rm docs/POLICY.md`\"", "scope-outside-allowed"),
+        (64, "coproc rm docs/POLICY.md", "scope-outside-allowed"),
+        (65, "coproc { rm docs/POLICY.md; }", "scope-outside-allowed"),
+        (
+            66,
+            "function f { rm docs/POLICY.md; }; f",
+            "scope-outside-allowed",
+        ),
+        (67, "eval 'rm docs/POLICY.md'", "scope-outside-allowed"),
+        (
+            68,
+            "bash -o errexit -c 'rm docs/POLICY.md'",
+            "scope-outside-allowed",
+        ),
+        (
+            69,
+            "python3 -c\"open('docs/POLICY.md','w').write('x')\"",
+            "scope-outside-allowed",
+        ),
     ] {
         let cmd_json = cmd
             .replace('\\', "\\\\")

@@ -537,6 +537,9 @@ fn extract_git_write_targets(
     while let Some(arg_str) = tokens.get(cur) {
         let arg = arg_str.as_str();
         if is_shell_operator(arg) {
+            if arg == "`" {
+                *opaque_write = true;
+            }
             break;
         }
         if let Some(next_cur) = skip_mid_command_redirect(tokens, cur, Some(out)) {
@@ -559,6 +562,9 @@ fn extract_git_write_targets(
             while let Some(sub_arg_str) = tokens.get(sub_idx) {
                 let sub_arg = sub_arg_str.as_str();
                 if is_shell_operator(sub_arg) {
+                    if sub_arg == "`" {
+                        *opaque_write = true;
+                    }
                     break;
                 }
                 if let Some(next_sub) = skip_mid_command_redirect(tokens, sub_idx, Some(out)) {
@@ -641,6 +647,9 @@ fn extract_patch_write_targets(
     while let Some(arg_str) = tokens.get(cur) {
         let arg = arg_str.as_str();
         if is_shell_operator(arg) {
+            if arg == "`" {
+                *opaque_write = true;
+            }
             break;
         }
         if let Some(next_cur) = skip_mid_command_redirect(tokens, cur, Some(out)) {
@@ -1198,12 +1207,100 @@ fn classify_wrapper_flag(base: &str, arg: &str) -> WrapperFlag {
     }
 }
 
-/// If `tokens[idx]` at command position is a leading `VAR=val` assignment or a
-/// transparent command wrapper (`env`, `command`, `exec`, `builtin`, `nohup`,
-/// `time`, `nice`, `timeout`, `sudo`, `stdbuf`), return the index of the next
-/// token still in command position, push any `env -S` / `--split-string`
-/// command payload into `split_cmds`, and set `*opaque_write = true` on any
-/// unrecognized or directory-changing wrapper option (fail closed).
+fn skip_coproc_or_function(
+    tok: &str,
+    tokens: &[String],
+    idx: usize,
+    out: &mut Option<&mut Vec<String>>,
+) -> Option<usize> {
+    if tok == "coproc" {
+        let mut next = idx.saturating_add(1);
+        while let Some(after_redir) = skip_mid_command_redirect(tokens, next, out.as_deref_mut()) {
+            next = after_redir;
+        }
+        // `coproc NAME { ... }` / `coproc NAME ( ... )` / `coproc NAME if|for|...`
+        if let Some(first) = tokens.get(next)
+            && !is_shell_operator(first)
+            && !matches!(
+                first.as_str(),
+                "{" | "!" | "if" | "for" | "while" | "until" | "case" | "select"
+            )
+            && let Some(second) = tokens.get(next.saturating_add(1))
+            && matches!(
+                second.as_str(),
+                "{" | "(" | "if" | "for" | "while" | "until" | "case" | "select"
+            )
+        {
+            return Some(next.saturating_add(1));
+        }
+        return Some(next);
+    }
+    if tok == "function" {
+        let mut next = idx.saturating_add(1);
+        while let Some(after_redir) = skip_mid_command_redirect(tokens, next, out.as_deref_mut()) {
+            next = after_redir;
+        }
+        if let Some(name) = tokens.get(next)
+            && !is_shell_operator(name)
+        {
+            next = next.saturating_add(1);
+        }
+        if tokens.get(next).map(String::as_str) == Some("(")
+            && tokens.get(next.saturating_add(1)).map(String::as_str) == Some(")")
+        {
+            next = next.saturating_add(2);
+        }
+        return Some(next);
+    }
+    None
+}
+
+fn skip_simple_wrapper(
+    base: &str,
+    tokens: &[String],
+    idx: usize,
+    opaque_write: &mut bool,
+    mut out: Option<&mut Vec<String>>,
+) -> usize {
+    let mut next = idx.saturating_add(1);
+    while let Some(arg) = tokens.get(next) {
+        if is_shell_operator(arg) {
+            break;
+        }
+        if let Some(after_redir) = skip_mid_command_redirect(tokens, next, out.as_deref_mut()) {
+            next = after_redir;
+            continue;
+        }
+        if arg == "--" {
+            return next.saturating_add(1);
+        }
+        if arg.starts_with('-') {
+            let is_zero_arg = (base == "command" && matches!(arg.as_str(), "-p" | "-v" | "-V"))
+                || (base == "exec" && matches!(arg.as_str(), "-c" | "-l"))
+                || (base == "time"
+                    && matches!(arg.as_str(), "-p" | "-v" | "-q" | "-a" | "--portability"));
+            if is_zero_arg {
+                next = next.saturating_add(1);
+            } else if base == "exec" && arg == "-a" {
+                next = next.saturating_add(2);
+            } else {
+                *opaque_write = true;
+                next = next.saturating_add(1);
+            }
+        } else {
+            break;
+        }
+    }
+    next
+}
+
+/// If `tokens[idx]` at command position is a leading `VAR=val` assignment,
+/// compound prefix, or transparent command wrapper (`env`, `command`, `exec`,
+/// `builtin`, `nohup`, `time`, `nice`, `timeout`, `sudo`, `stdbuf`), return the
+/// index of the next token still in command position, push any `env -S` /
+/// `--split-string` command payload into `split_cmds`, and set
+/// `*opaque_write = true` on any unrecognized or directory-changing wrapper
+/// option (fail closed).
 fn skip_command_prefix(
     tokens: &[String],
     idx: usize,
@@ -1215,47 +1312,18 @@ fn skip_command_prefix(
     if is_shell_env_assignment(tok)
         || matches!(
             tok,
-            "{" | "!" | "if" | "then" | "elif" | "else" | "do" | "while" | "until"
+            "{" | "}" | "!" | "if" | "then" | "elif" | "else" | "do" | "while" | "until"
         )
     {
         return Some(idx.saturating_add(1));
     }
+    if let Some(next) = skip_coproc_or_function(tok, tokens, idx, &mut out) {
+        return Some(next);
+    }
     let base = command_basename(tok).to_ascii_lowercase();
     match base.as_str() {
         "command" | "exec" | "builtin" | "nohup" | "time" => {
-            let mut next = idx.saturating_add(1);
-            while let Some(arg) = tokens.get(next) {
-                if is_shell_operator(arg) {
-                    break;
-                }
-                if let Some(after_redir) =
-                    skip_mid_command_redirect(tokens, next, out.as_deref_mut())
-                {
-                    next = after_redir;
-                    continue;
-                }
-                if arg == "--" {
-                    return Some(next.saturating_add(1));
-                }
-                if arg.starts_with('-') {
-                    let is_zero_arg = (base == "command"
-                        && matches!(arg.as_str(), "-p" | "-v" | "-V"))
-                        || (base == "exec" && matches!(arg.as_str(), "-c" | "-l"))
-                        || (base == "time"
-                            && matches!(arg.as_str(), "-p" | "-v" | "-q" | "-a" | "--portability"));
-                    if is_zero_arg {
-                        next = next.saturating_add(1);
-                    } else if base == "exec" && arg == "-a" {
-                        next = next.saturating_add(2);
-                    } else {
-                        *opaque_write = true;
-                        next = next.saturating_add(1);
-                    }
-                } else {
-                    break;
-                }
-            }
-            Some(next)
+            Some(skip_simple_wrapper(&base, tokens, idx, opaque_write, out))
         }
         "env" | "sudo" | "nice" | "stdbuf" | "timeout" => {
             let mut next = idx.saturating_add(1);
@@ -1312,9 +1380,155 @@ fn skip_command_prefix(
     }
 }
 
+fn scan_dq_dollar_paren(command: &str, start: usize, out: &mut Vec<String>) -> usize {
+    let bytes = command.as_bytes();
+    let mut depth = 1_usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut j = start;
+    while let Some(&sb) = bytes.get(j) {
+        if in_single {
+            if sb == b'\'' {
+                in_single = false;
+            }
+            j = j.saturating_add(1);
+            continue;
+        }
+        if sb == b'\\' {
+            j = j.saturating_add(2);
+            continue;
+        }
+        if in_double {
+            if sb == b'"' {
+                in_double = false;
+            }
+            j = j.saturating_add(1);
+            continue;
+        }
+        match sb {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'(' => depth = depth.saturating_add(1),
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if let Some(inner) = command.get(start..j) {
+                        out.push(String::from(inner));
+                    }
+                    return j.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+        j = j.saturating_add(1);
+    }
+    j
+}
+
+fn scan_dq_backtick(command: &str, start: usize, out: &mut Vec<String>) -> usize {
+    let bytes = command.as_bytes();
+    let mut inner = String::new();
+    let mut j = start;
+    while let Some(&sb) = bytes.get(j) {
+        if sb == b'\\' {
+            if let Some(ch) = command
+                .get(j.saturating_add(1)..)
+                .and_then(|s| s.chars().next())
+            {
+                if !matches!(ch, '$' | '`' | '\\' | '"') {
+                    inner.push('\\');
+                }
+                inner.push(ch);
+                j = j.saturating_add(1).saturating_add(ch.len_utf8());
+                continue;
+            }
+            break;
+        }
+        if sb == b'`' {
+            j = j.saturating_add(1);
+            break;
+        }
+        if let Some(ch) = command.get(j..).and_then(|s| s.chars().next()) {
+            inner.push(ch);
+            j = j.saturating_add(ch.len_utf8());
+        } else {
+            break;
+        }
+    }
+    if !inner.is_empty() {
+        out.push(inner);
+    }
+    j
+}
+
+/// Extract unescaped `$(...)` and `` `...` `` command substitutions appearing
+/// inside double-quoted shell strings (`"..."`), respecting single-quoted
+/// literals (`'...'`) and `\` escapes.
+fn extract_double_quoted_substitutions(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = command.as_bytes();
+    let mut i = 0_usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(&b) = bytes.get(i) {
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        if !in_double {
+            match b {
+                b'\\' => i = i.saturating_add(2),
+                b'\'' => {
+                    in_single = true;
+                    i = i.saturating_add(1);
+                }
+                b'"' => {
+                    in_double = true;
+                    i = i.saturating_add(1);
+                }
+                _ => i = i.saturating_add(1),
+            }
+            continue;
+        }
+        match b {
+            b'\\' => i = i.saturating_add(2),
+            b'"' => {
+                in_double = false;
+                i = i.saturating_add(1);
+            }
+            b'$' if bytes.get(i.saturating_add(1)) == Some(&b'(') => {
+                i = scan_dq_dollar_paren(command, i.saturating_add(2), &mut out);
+            }
+            b'`' => {
+                i = scan_dq_backtick(command, i.saturating_add(1), &mut out);
+            }
+            _ => i = i.saturating_add(1),
+        }
+    }
+    out
+}
+
+fn is_shell_c_flag(arg: &str) -> bool {
+    arg == "-c"
+        || (arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.as_bytes().get(1..).is_some_and(|b| b.contains(&b'c')))
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "recursively collects nested eval, sh -c, env -S, and double-quoted subcommands"
+)]
 fn extract_nested_c_scripts(command: &str, depth: usize, out: &mut Vec<String>) {
     if depth >= MAX_SHELL_NEST_DEPTH {
         return;
+    }
+    for dq_sub in extract_double_quoted_substitutions(command) {
+        out.push(dq_sub.clone());
+        extract_nested_c_scripts(&dq_sub, depth.saturating_add(1), out);
     }
     let tokens = split_shell_tokens(command);
     let mut idx = 0_usize;
@@ -1347,6 +1561,36 @@ fn extract_nested_c_scripts(command: &str, depth: usize, out: &mut Vec<String>) 
         let base = command_basename(tok).to_ascii_lowercase();
         let verb_is_start = at_cmd_pos;
         at_cmd_pos = false;
+        if verb_is_start && base == "eval" {
+            let mut cur = idx.saturating_add(1);
+            let mut parts: Vec<&str> = Vec::new();
+            let mut end_opts = false;
+            while let Some(arg_str) = tokens.get(cur) {
+                let arg = arg_str.as_str();
+                if is_shell_operator(arg) {
+                    break;
+                }
+                if let Some(after_redir) = skip_mid_command_redirect(&tokens, cur, None) {
+                    cur = after_redir;
+                    continue;
+                }
+                if !end_opts && arg == "--" {
+                    end_opts = true;
+                    cur = cur.saturating_add(1);
+                    continue;
+                }
+                end_opts = true;
+                parts.push(arg);
+                cur = cur.saturating_add(1);
+            }
+            if !parts.is_empty() {
+                let joined = parts.join(" ");
+                out.push(joined.clone());
+                extract_nested_c_scripts(&joined, depth.saturating_add(1), out);
+            }
+            idx = cur;
+            continue;
+        }
         if verb_is_start
             && matches!(
                 base.as_str(),
@@ -1363,11 +1607,20 @@ fn extract_nested_c_scripts(command: &str, depth: usize, out: &mut Vec<String>) 
                     cur = after_redir;
                     continue;
                 }
-                let is_c_flag = arg == "-c"
-                    || (arg.starts_with('-')
-                        && !arg.starts_with("--")
-                        && arg.as_bytes().last() == Some(&b'c'));
-                if is_c_flag && let Some(nested) = tokens.get(cur.saturating_add(1)) {
+                if arg == "--" {
+                    break;
+                }
+                if matches!(arg, "-o" | "+o" | "--rcfile" | "--init-file") {
+                    cur = cur.saturating_add(2);
+                    continue;
+                }
+                if arg.starts_with('+') {
+                    cur = cur.saturating_add(1);
+                    continue;
+                }
+                if is_shell_c_flag(arg)
+                    && let Some(nested) = tokens.get(cur.saturating_add(1))
+                {
                     out.push(nested.clone());
                     extract_nested_c_scripts(nested, depth.saturating_add(1), out);
                     cur = cur.saturating_add(2);
@@ -1399,6 +1652,13 @@ fn extract_shell_write_targets_depth(
     out: &mut Vec<String>,
     opaque_write: &mut bool,
 ) {
+    for dq_sub in extract_double_quoted_substitutions(command) {
+        if depth >= MAX_SHELL_NEST_DEPTH {
+            out.push(String::new());
+        } else {
+            extract_shell_write_targets_depth(&dq_sub, depth.saturating_add(1), out, opaque_write);
+        }
+    }
     let tokens = split_shell_tokens(command);
     let mut idx = 0_usize;
     let mut at_cmd_pos = true;
@@ -1454,6 +1714,9 @@ fn extract_shell_write_targets_depth(
             while let Some(arg_str) = tokens.get(j) {
                 let arg = arg_str.as_str();
                 if is_shell_operator(arg) {
+                    if arg == "`" {
+                        *opaque_write = true;
+                    }
                     break;
                 }
                 if let Some(after_redir) = skip_mid_command_redirect(&tokens, j, Some(out)) {
@@ -1522,6 +1785,9 @@ fn extract_shell_write_targets_depth(
             while let Some(arg_str) = tokens.get(j) {
                 let arg = arg_str.as_str();
                 if is_shell_operator(arg) {
+                    if arg == "`" {
+                        *opaque_write = true;
+                    }
                     break;
                 }
                 if let Some(after_redir) = skip_mid_command_redirect(&tokens, j, Some(out)) {
@@ -1548,6 +1814,9 @@ fn extract_shell_write_targets_depth(
             while let Some(arg_str) = tokens.get(j) {
                 let arg = arg_str.as_str();
                 if is_shell_operator(arg) {
+                    if arg == "`" {
+                        *opaque_write = true;
+                    }
                     break;
                 }
                 if let Some(after_redir) = skip_mid_command_redirect(&tokens, j, Some(out)) {
@@ -1630,6 +1899,50 @@ fn extract_shell_write_targets_depth(
             idx = extract_patch_write_targets(&tokens, idx.saturating_add(1), out, opaque_write);
             continue;
         }
+        if verb_is_start && lower == "eval" {
+            let mut j = idx.saturating_add(1);
+            let mut parts: Vec<&str> = Vec::new();
+            let mut end_opts = false;
+            while let Some(arg_str) = tokens.get(j) {
+                let arg = arg_str.as_str();
+                if is_shell_operator(arg) {
+                    if arg == "`" {
+                        *opaque_write = true;
+                    }
+                    break;
+                }
+                if let Some(after_redir) = skip_mid_command_redirect(&tokens, j, Some(out)) {
+                    j = after_redir;
+                    continue;
+                }
+                if !end_opts && arg == "--" {
+                    end_opts = true;
+                    j = j.saturating_add(1);
+                    continue;
+                }
+                end_opts = true;
+                if arg.contains('$') || arg.contains('`') {
+                    *opaque_write = true;
+                }
+                parts.push(arg);
+                j = j.saturating_add(1);
+            }
+            if !parts.is_empty() {
+                let joined = parts.join(" ");
+                if depth >= MAX_SHELL_NEST_DEPTH {
+                    out.push(String::new());
+                } else {
+                    extract_shell_write_targets_depth(
+                        &joined,
+                        depth.saturating_add(1),
+                        out,
+                        opaque_write,
+                    );
+                }
+            }
+            idx = j;
+            continue;
+        }
         if verb_is_start
             && matches!(
                 lower.as_str(),
@@ -1646,11 +1959,20 @@ fn extract_shell_write_targets_depth(
                     j = after_redir;
                     continue;
                 }
-                let is_c_flag = arg == "-c"
-                    || (arg.starts_with('-')
-                        && !arg.starts_with("--")
-                        && arg.as_bytes().last() == Some(&b'c'));
-                if is_c_flag && let Some(nested) = tokens.get(j.saturating_add(1)) {
+                if arg == "--" {
+                    break;
+                }
+                if matches!(arg, "-o" | "+o" | "--rcfile" | "--init-file") {
+                    j = j.saturating_add(2);
+                    continue;
+                }
+                if arg.starts_with('+') {
+                    j = j.saturating_add(1);
+                    continue;
+                }
+                if is_shell_c_flag(arg)
+                    && let Some(nested) = tokens.get(j.saturating_add(1))
+                {
                     if depth >= MAX_SHELL_NEST_DEPTH {
                         out.push(String::new());
                     } else {
@@ -1685,6 +2007,15 @@ fn extract_shell_write_targets_depth(
                     j = after_redir;
                     continue;
                 }
+                if matches!(arg, "-W" | "-X") {
+                    j = j.saturating_add(2);
+                    continue;
+                }
+                if let Some(inline_script) = arg.strip_prefix("-c").filter(|s| !s.is_empty()) {
+                    extract_python_write_targets(inline_script, out, opaque_write);
+                    j = j.saturating_add(1);
+                    break;
+                }
                 if arg == "-c"
                     && let Some(script) = tokens.get(j.saturating_add(1))
                 {
@@ -1705,7 +2036,7 @@ fn extract_shell_write_targets_depth(
 }
 
 fn is_shell_operator(tok: &str) -> bool {
-    matches!(tok, ";" | "|" | "||" | "&&" | "&" | "(" | ")" | "}")
+    matches!(tok, ";" | "|" | "||" | "&&" | "&" | "(" | ")" | "`")
 }
 
 /// True iff `tok` is a POSIX/bash fd duplication target (`-`, `1`, `2`, `1-`).
@@ -1792,15 +2123,21 @@ fn skip_mid_command_redirect(
             }
             return Some(j.saturating_add(1));
         }
-        if let Some(next_tok) = tokens.get(j.saturating_add(1))
-            && !is_shell_operator(next_tok)
-        {
-            if let Some(targets) = out
-                && !is_non_file_redirect_target(next_tok, is_fd_dup_op)
-            {
-                targets.push(next_tok.clone());
+        if let Some(next_tok) = tokens.get(j.saturating_add(1)) {
+            if next_tok == "`" {
+                if let Some(targets) = out {
+                    targets.push(String::from("`"));
+                }
+                return Some(j.saturating_add(1));
             }
-            return Some(j.saturating_add(2));
+            if !is_shell_operator(next_tok) {
+                if let Some(targets) = out
+                    && !is_non_file_redirect_target(next_tok, is_fd_dup_op)
+                {
+                    targets.push(next_tok.clone());
+                }
+                return Some(j.saturating_add(2));
+            }
         }
         return Some(j.saturating_add(1));
     }
@@ -1898,7 +2235,7 @@ fn split_shell_tokens(s: &str) -> Vec<String> {
                     tokens.push(core::mem::take(&mut cur));
                 }
             }
-            ';' | '(' | ')' => {
+            ';' | '(' | ')' | '`' => {
                 if !cur.is_empty() {
                     tokens.push(core::mem::take(&mut cur));
                 }
@@ -2705,6 +3042,94 @@ mod tests {
         assert_eq!(
             policy.check_shell_command("echo hi\nrm docs/POLICY.md"),
             ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("`rm docs/POLICY.md`"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo `rm docs/POLICY.md`"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("bash -c '`rm docs/POLICY.md`'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo \"$(rm docs/POLICY.md)\""),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo \"`rm docs/POLICY.md`\""),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("rm `echo docs/POLICY.md`"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi > `echo docs/POLICY.md`"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("coproc rm docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("coproc { rm docs/POLICY.md; }"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("coproc MYPROC { rm docs/POLICY.md; }"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("sh -c 'coproc { rm docs/POLICY.md; }'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("function f { rm docs/POLICY.md; }; f"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("function f() { rm docs/POLICY.md; }; f"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("eval 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("bash -o errexit -c 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("bash +e -ce 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("python3 -c\"open('docs/POLICY.md','w').write('x')\""),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo '$(rm docs/POLICY.md)'"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("echo \"\\$(rm docs/POLICY.md)\""),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("echo `cargo --version`"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("function f { echo ok; }; f"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("coproc echo ok"),
+            ScopeVerdict::Allowed
         );
         assert_eq!(
             policy.check_shell_command("rm >/dev/null src/ok.rs"),
