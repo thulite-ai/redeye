@@ -597,6 +597,36 @@ fn pre_tool_use_blocks_multiedit_suppressions_and_hardened_shell_scope_evasions(
             "echo 'rm docs/POLICY.md' |& . /dev/stdin",
             "scope-outside-allowed",
         ),
+        (
+            89,
+            "echo 'rm docs/POLICY.md' | bash /dev/./stdin",
+            "scope-outside-allowed",
+        ),
+        (
+            90,
+            "echo 'rm docs/POLICY.md' | bash //dev/stdin",
+            "scope-outside-allowed",
+        ),
+        (
+            91,
+            "echo 'rm docs/POLICY.md' | bash /dev/../dev/stdin",
+            "scope-outside-allowed",
+        ),
+        (
+            92,
+            "echo \"open('docs/POLICY.md','w')\" | python3 /proc/./self/fd/0",
+            "scope-outside-allowed",
+        ),
+        (
+            93,
+            "source /dev/./stdin <<< 'rm docs/POLICY.md'",
+            "scope-outside-allowed",
+        ),
+        (
+            94,
+            ". /dev/./stdin <<< 'rm docs/POLICY.md'",
+            "scope-outside-allowed",
+        ),
     ] {
         let cmd_json = cmd
             .replace('\\', "\\\\")

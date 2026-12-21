@@ -1557,13 +1557,42 @@ fn strip_posix_line_continuations(s: &str) -> String {
     out
 }
 
-/// True iff `path` reads commands/scripts dynamically from stdin or an fd path.
+fn matches_stdin_or_fd_segments(segs: &[&str]) -> bool {
+    match segs {
+        ["dev", "stdin"] | ["dev", "fd", ..] => true,
+        ["proc", who, "fd", ..] => {
+            *who == "self"
+                || *who == "thread-self"
+                || (!who.is_empty() && who.bytes().all(|b| b.is_ascii_digit()))
+        }
+        _ => false,
+    }
+}
+
+/// True iff `path` lexically resolves to stdin or an fd path (`/dev/stdin`,
+/// `/dev/fd/*`, `/proc/{self,thread-self,<pid>}/fd/*`), collapsing repeated
+/// slashes, `.`, and `..` (including relative `../../dev/stdin` traversals).
 fn is_stdin_or_fd_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower == "/dev/stdin"
-        || lower.starts_with("/dev/fd/")
-        || lower.starts_with("/proc/self/fd/")
-        || lower.starts_with("/proc/thread-self/fd/")
+    let lowered = path.to_ascii_lowercase().replace('\\', "/");
+    let is_abs = lowered.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    let mut had_parent_escape = false;
+    for seg in lowered.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if parts.pop().is_none() && !is_abs {
+                had_parent_escape = true;
+            }
+            continue;
+        }
+        parts.push(seg);
+    }
+    if is_abs {
+        return matches_stdin_or_fd_segments(&parts);
+    }
+    had_parent_escape && matches_stdin_or_fd_segments(&parts)
 }
 
 /// Extract unescaped `$(...)` and `` `...` `` command substitutions appearing
@@ -3617,6 +3646,49 @@ mod tests {
         );
         assert_eq!(
             policy.check_shell_command("echo \"open('docs/POLICY.md','w')\" | python3 /dev/stdin"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo 'rm docs/POLICY.md' | bash /dev/./stdin"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo 'rm docs/POLICY.md' | bash //dev/stdin"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo 'rm docs/POLICY.md' | bash /dev//stdin"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo 'rm docs/POLICY.md' | bash /dev/../dev/stdin"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo 'rm docs/POLICY.md' | bash ../../../dev/stdin"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy
+                .check_shell_command("echo \"open('docs/POLICY.md','w')\" | python3 /dev/./stdin"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(
+                "echo \"open('docs/POLICY.md','w')\" | python3 /proc/./self/fd/0"
+            ),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("source /dev/./stdin <<< 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("source //dev/stdin <<< 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(". /dev/./stdin <<< 'rm docs/POLICY.md'"),
             ScopeVerdict::OutOfScope
         );
         assert_eq!(
