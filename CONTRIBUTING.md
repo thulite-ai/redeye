@@ -38,6 +38,11 @@ sh scripts/leak-scan.sh
 pattern file kept outside the repository to scan the tree for names of
 your own.
 
+Note on daemon tests: `redeye daemon` refuses world-writable directories
+(such as `/tmp`) and Unix socket paths exceeding `SUN_LEN`, so keep your
+checkout and `CARGO_TARGET_DIR` under an owner-only (`0700`-parent) short
+path when running `cargo test --workspace`.
+
 ## Licence
 
 Redeye is MIT OR Apache-2.0. By sending a change you agree it's licensed

@@ -3100,7 +3100,7 @@ pub(crate) fn format_kit_fetch(name: Option<&str>) -> Result<String, String> {
             "  redeye kit verify \"{dest_s}\"\n\n",
             "Available 0.4.0 sovereign from-scratch kits (Apache-2.0, recommended):\n",
             "  - redeye-e-150m-0.4    (alias: 150m · Redeye-Base-150M Q8 + tap fusion + looped depth + X-Ray + r=48 Decide-LoRA, ~235 MiB)\n",
-            "  - redeye-e-25m-0.4     (alias: 25m, tiny · Redeye-Tiny-25M Q8 fast cascade tier + tap fusion + looped depth + r=32 Decide-LoRA, ~65 MiB)\n\n",
+            "  - redeye-e-25m-0.4     (alias: 25m, tiny · Redeye-Tiny-25M Q8 fast cascade tier + tap fusion + looped depth + r=32 Decide-LoRA, ~63 MiB)\n\n",
             "Immutable 0.3.0 sovereign kits:\n",
             "  - redeye-e-150m-0.3    (Redeye-Base-150M v0.3.0 Q8 + r=24 Decide-LoRA, ~229 MiB)\n",
             "  - redeye-e-25m-0.3     (Redeye-Tiny-25M v0.3.0 Q8 + r=16 Decide-LoRA, ~63 MiB)\n\n",
