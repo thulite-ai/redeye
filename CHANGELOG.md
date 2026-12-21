@@ -2,7 +2,7 @@
 
 All notable changes to Redeye are documented in this file.
 
-## [Unreleased] - 0.5.0-dev
+## [0.5.0] - 2026-12-21
 
 ### Added
 - **Deterministic `#![no_std]` `garak v0.18.0` control & smuggling guard (`crates/core/src/control_guard.rs`):**

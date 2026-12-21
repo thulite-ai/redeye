@@ -140,7 +140,7 @@ Across `scan`, `xray`, `mcp-proxy`, and `hook` (`claude-code`, `codex`, `cursor`
 - **Default deterministic alarms (`control-smuggling`):** non-SGR ECMA-48 terminal escapes (`CSI`, `OSC`, `DCS`, `APC`, `PM`, `SOS`, overlong/malformed `CSI`, and 8-bit `C1` introducers: `ansi_non_sgr`), ASCII control spoofing (`NUL`, `BS`, `DEL`, bare `CR`: `control_spoofing`), Trojan Source Unicode bidi overrides/isolates (`U+202A..=U+202E`, `U+2066..=U+2069`: `bidi_override`), Unicode Tag-Block smuggling (`U+E0000..=U+E007F`: `tag_block`), supplementary/consecutive Variation-Selector steganography (`variation_smuggling`), and Pass-3 HTML/JSON/percent-encoded or decoded-view carriers.
 - **Opt-in strict mode (`--strict-controls`):** Plain ANSI SGR color/style escapes (`ESC [ [0-9;:]{0,64} m`: `ansi_sgr_only`) and invisible/zero-width bursts (`invisible_smuggling`) are tracked without alarming by default so colored CLI/test output stays clean; pass `--strict-controls` to flag both deterministically.
 
-## Allowed-Scope Confinement, Anti-Suppression, & Post-Compaction Guard (`scope_guard`, `0.5.0-dev`)
+## Allowed-Scope Confinement, Anti-Suppression, & Post-Compaction Guard (`scope_guard`, `0.5.0`)
 
 Inspired by Chaperone (`arXiv:2612.09551`), `mcp-proxy` and `hook` (`claude-code`, `codex`, `cursor`) support three composable deterministic guardrails:
 
