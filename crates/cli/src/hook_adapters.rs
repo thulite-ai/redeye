@@ -51,6 +51,8 @@ pub(crate) struct HookEvent {
     pub input: Value,
     /// The tool's result (`Post` only).
     pub response: Option<Value>,
+    /// Working directory (`cwd`) reported by the host, when present.
+    pub cwd: Option<String>,
 }
 
 impl HookEvent {
@@ -62,6 +64,9 @@ impl HookEvent {
         }
         if let Some(id) = &self.call_id {
             fields.push(("tool_use_id".to_owned(), Value::Str(id.clone())));
+        }
+        if let Some(cwd) = &self.cwd {
+            fields.push(("cwd".to_owned(), Value::Str(cwd.clone())));
         }
         fields.push(("tool_name".to_owned(), Value::Str(self.tool.clone())));
         fields.push(("tool_input".to_owned(), self.input.clone()));
@@ -125,6 +130,7 @@ pub(crate) fn from_codex(raw: &str, phase: Phase) -> Result<HookEvent, String> {
             Phase::Pre => None,
             Phase::Post => v.get("tool_response").cloned(),
         },
+        cwd: str_field(&v, "cwd"),
     })
 }
 
@@ -278,6 +284,7 @@ pub(crate) fn from_cursor(raw: &str, kind: CursorEvent) -> Result<HookEvent, Str
         tool,
         input,
         response,
+        cwd: str_field(&v, "cwd"),
     })
 }
 
@@ -471,9 +478,6 @@ fn command_flags(opts: &HookInstallOpts<'_>, post: bool) -> String {
     } else {
         if opts.block_suppressions {
             out.push_str(" --block-suppressions");
-        }
-        if opts.post_compaction_strict {
-            out.push_str(" --post-compaction-strict");
         }
         for pat in opts.allowed_scope {
             let _ = write!(out, " --allowed-scope {}", shell_quote(pat));

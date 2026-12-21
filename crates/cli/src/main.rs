@@ -633,10 +633,12 @@ fn cmd_scan(args: &[String]) -> Exit {
         };
         let mut ctrl = redeye_core::control_guard::scan_controls(&content);
         if pre.text() != content {
-            ctrl.merge(redeye_core::control_guard::scan_controls(pre.text()));
+            ctrl.merge(redeye_core::control_guard::scan_controls_decoded(
+                pre.text(),
+            ));
         }
         for v in pre.views() {
-            ctrl.merge(redeye_core::control_guard::scan_controls(&v.text));
+            ctrl.merge(redeye_core::control_guard::scan_controls_decoded(&v.text));
         }
         let ctrl_flagged = if strict_controls {
             ctrl.strict_alarm()
@@ -1347,6 +1349,7 @@ fn cmd_xray(args: &[String]) -> Exit {
     let mut prepass_arg: Option<Prepass> = None;
     let mut receipt_arg: Option<&str> = None;
     let mut causal = false;
+    let mut strict_controls = false;
 
     let mut i = 0_usize;
     while let Some(arg) = args.get(i).map(String::as_str) {
@@ -1381,6 +1384,7 @@ fn cmd_xray(args: &[String]) -> Exit {
                         "                         the kit's thresholds and cap only\n",
                         "  --socket PATH          Daemon socket (default $XDG_RUNTIME_DIR/redeye/v1.sock)\n",
                         "  --prepass v5|v6        v6 runs DecodeV6 as a supplemental check beside a v5 kit\n",
+                        "  --strict-controls      Also flag plain ANSI SGR/EL escapes, bare CR, and invisible bursts\n",
                         "  --json                 Emit structured JSON (includes decoded excerpts)\n",
                         "  --no-color             Disable ANSI color (--color auto|always|never)\n\n",
                         "example:\n",
@@ -1445,6 +1449,7 @@ fn cmd_xray(args: &[String]) -> Exit {
             },
             "--all-spans" => all_spans = true,
             "--causal" => causal = true,
+            "--strict-controls" => strict_controls = true,
             "--mode" => match next_arg(args, &mut i, arg) {
                 Ok(v) => match parse_mode(v) {
                     Ok(m) => mode = m,
@@ -1544,6 +1549,30 @@ fn cmd_xray(args: &[String]) -> Exit {
         Ok(s) => s,
         Err(e) => return refuse_err(&e),
     };
+    let ctrl_prepass = prepass_arg.unwrap_or_else(|| loaded.prepass_kind());
+    let ctrl = redeye_core::control_guard::scan_controls_with_prepass(&content, ctrl_prepass);
+    let ctrl_flagged = if strict_controls {
+        ctrl.strict_alarm()
+    } else {
+        ctrl.high_confidence_alarm()
+    };
+    if ctrl_flagged {
+        scored.flagged = true;
+        if !scored.triggers.contains(&"control_guard") {
+            scored.triggers.push("control_guard");
+        }
+        let ctrl_detail = format!(
+            "control_guard(mask=0x{:x}, count={})",
+            ctrl.mask(),
+            ctrl.total_count()
+        );
+        if scored.verdict_detail.is_empty() || scored.verdict_detail == "clean" {
+            scored.verdict_detail = ctrl_detail;
+        } else {
+            scored.verdict_detail.push_str("; ");
+            scored.verdict_detail.push_str(&ctrl_detail);
+        }
+    }
     if let Some(rcpt_path) = receipt_arg {
         if supplemental.is_some() {
             return refuse_err(
@@ -1638,6 +1667,10 @@ fn cmd_xray(args: &[String]) -> Exit {
             (
                 "supplemental_prepass".to_owned(),
                 supplemental_json(supplemental),
+            ),
+            (
+                "control_guard".to_owned(),
+                control_guard_json(&ctrl, strict_controls),
             ),
         ]);
         if let Some(rep) = &causal_report {
@@ -2255,6 +2288,9 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
             block_suppressions,
             post_compaction_strict,
             compaction_epoch,
+            cwd: std::env::current_dir()
+                .ok()
+                .and_then(|p| p.to_str().map(str::to_owned)),
         },
     };
 
@@ -2368,7 +2404,7 @@ fn cmd_hook_adapter(host: hook_adapters::InstallHost, args: &[String]) -> Exit {
         let mut socket = None;
         let mut strict_controls = false;
         let mut block_suppressions = false;
-        let mut post_compaction_strict = false;
+        let post_compaction_strict = false;
         let mut allowed_scope_args: Vec<String> = Vec::new();
         let mut i = 0_usize;
         while let Some(arg) = rest.get(i).map(String::as_str) {
@@ -2422,7 +2458,11 @@ fn cmd_hook_adapter(host: hook_adapters::InstallHost, args: &[String]) -> Exit {
                 },
                 "--strict-controls" => strict_controls = true,
                 "--block-suppressions" => block_suppressions = true,
-                "--post-compaction-strict" => post_compaction_strict = true,
+                "--post-compaction-strict" => {
+                    return usage_err(
+                        "--post-compaction-strict is only supported on Claude Code hooks (PreCompact) and mcp-proxy (--compaction-epoch)",
+                    );
+                }
                 "--allowed-scope" => match value(&mut i) {
                     Ok(v) => allowed_scope_args.push(v.to_owned()),
                     Err(e) => return usage_err(&e),
@@ -3113,7 +3153,15 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 }
                 Some(effective_audit.clone())
             };
+            let event_cwd = event
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let tx_res = hook::PersistedFlow::with_locked(session_id, &policy_ir, strict, |flow| {
+                if compaction_epoch_arg > flow.compaction_count {
+                    flow.compaction_count = compaction_epoch_arg;
+                }
                 let (pre_model_used, pre_kit_digest, pre_inspector) = match &pre_scorer {
                     Some(sc) => (
                         true,
@@ -3147,7 +3195,8 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         allowed_scope: allowed_scope.clone(),
                         block_suppressions,
                         post_compaction_strict,
-                        compaction_epoch: flow.compaction_count.max(compaction_epoch_arg),
+                        compaction_epoch: flow.compaction_count,
+                        cwd: event_cwd.clone(),
                     },
                 };
                 // A second call under an id still pending is refused before

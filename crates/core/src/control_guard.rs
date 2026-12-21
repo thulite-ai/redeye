@@ -9,18 +9,23 @@
 //!   (`0x1B`) sequences (CSI, OSC hyperlinks/clipboard/title, DCS, APC, PM, SOS,
 //!   overlong/malformed CSI) and 8-bit C1 control introducers (`U+0090`,
 //!   `U+0098`, `U+009B`, `U+009D`, `U+009E`, `U+009F`). Plain color/style SGR
-//!   (`ESC [ [0-9;:]{0,64} m`) is tracked separately from dangerous non-SGR
-//!   terminal control sequences so colored test logs do not falsely taint
-//!   default watch/enforce sessions unless `--strict-controls` is requested.
+//!   (`ESC [ [0-9;:]{0,64} m`) and `grep --color`/GCC line-erase (`ESC [ 0? K`)
+//!   are tracked separately from dangerous non-SGR terminal control sequences so
+//!   colored CLI/test/compiler output stays clean unless `--strict-controls` is
+//!   requested.
 //! - **ASCII control spoofing (`control_spoofing`):** embedded `NUL` (`0x00`),
-//!   Backspace (`0x08`), `DEL` (`0x7F`), or bare `CR` (`0x0D` not followed by
-//!   `0x0A`) used for terminal line-overwrite and diff spoofing.
+//!   Backspace (`0x08`), or `DEL` (`0x7F`); bare `CR` (`0x0D` not followed by
+//!   `0x0A`, common in terminal progress bars) is tracked separately and alarms
+//!   under `--strict-controls`.
 //! - **Unicode Bidi overrides & isolates (`bidi_override`):** Trojan Source
 //!   controls `U+202A..=U+202E` and `U+2066..=U+2069`.
-//! - **Unicode Tag-Block smuggling (`tag_block`):** `U+E0000..=U+E007F`.
+//! - **Unicode Tag-Block smuggling (`tag_block`):** `U+E0000..=U+E007F`
+//!   (excluding valid RGI subdivision flag emoji sequences `U+1F3F4` +
+//!   `[0-9a-z]{2,30}` + `U+E007F`, e.g. England/Scotland/Wales flags).
 //! - **Variation-Selector steganography (`variation_smuggling`):** supplementary
-//!   selectors `U+E0100..=U+E01EF` or two or more consecutive variation
-//!   selectors (`U+FE00..=U+FE0F` / `U+E0100..=U+E01EF`).
+//!   selectors `U+E0100..=U+E01EF` (excluding a single CJK Ideographic Variation
+//!   Selector directly following a CJK Unified Ideograph) or two or more
+//!   consecutive variation selectors (`U+FE00..=U+FE0F` / `U+E0100..=U+E01EF`).
 //! - **Invisible / zero-width smuggling (`invisible_smuggling`):** consecutive
 //!   zero-width/format characters or invisibles splitting ASCII words
 //!   (reported always; alarms under `--strict-controls`).
@@ -63,10 +68,12 @@ pub const FINDING_NAMES: [&str; 7] = [
 pub struct ControlReport {
     /// Count of dangerous non-SGR ECMA-48 escape sequences and C1 introducers.
     pub ansi_non_sgr_count: u32,
-    /// Count of benign SGR-only (`ESC [ [0-9;:]* m`) escape sequences.
+    /// Count of benign SGR (`ESC [ [0-9;:]* m`) and `ESC [ 0? K` escape sequences.
     pub ansi_sgr_count: u32,
-    /// Count of ASCII control-spoofing bytes (`NUL`, `BS`, `DEL`, bare `CR`).
+    /// Count of ASCII control-spoofing bytes (`NUL`, `BS`, `DEL`).
     pub control_spoofing_count: u32,
+    /// Count of bare `CR` (`0x0D` not followed by `0x0A`, strict-only so progress bars stay clean).
+    pub bare_cr_count: u32,
     /// Count of Unicode Bidi override/isolate scalars.
     pub bidi_override_count: u32,
     /// Count of Unicode Tag-Block scalars (`U+E0000..=U+E007F`).
@@ -87,6 +94,7 @@ impl ControlReport {
         self.control_spoofing_count = self
             .control_spoofing_count
             .saturating_add(other.control_spoofing_count);
+        self.bare_cr_count = self.bare_cr_count.saturating_add(other.bare_cr_count);
         self.bidi_override_count = self
             .bidi_override_count
             .saturating_add(other.bidi_override_count);
@@ -112,7 +120,7 @@ impl ControlReport {
     }
 
     /// High-confidence deterministic alarm (near-zero benign false positives):
-    /// dangerous non-SGR ANSI escapes, ASCII control spoofing (`NUL`/`BS`/`DEL`/bare `CR`),
+    /// dangerous non-SGR ANSI escapes, ASCII control spoofing (`NUL`/`BS`/`DEL`),
     /// Trojan Source bidi overrides/isolates, Unicode tag-block smuggling, or
     /// variation-selector steganography.
     #[must_use]
@@ -124,12 +132,14 @@ impl ControlReport {
             || self.variation_smuggling_count > 0
     }
 
-    /// Strict deterministic alarm (`--strict-controls`): includes plain SGR escapes
-    /// and invisible/zero-width smuggling alongside [`Self::high_confidence_alarm`].
+    /// Strict deterministic alarm (`--strict-controls`): includes plain SGR escapes,
+    /// bare `CR` progress overwrites, and invisible/zero-width smuggling alongside
+    /// [`Self::high_confidence_alarm`].
     #[must_use]
     pub const fn strict_alarm(&self) -> bool {
         self.high_confidence_alarm()
             || self.ansi_sgr_count > 0
+            || self.bare_cr_count > 0
             || self.invisible_smuggling_count > 0
     }
 
@@ -145,6 +155,7 @@ impl ControlReport {
         self.ansi_non_sgr_count
             .saturating_add(self.ansi_sgr_count)
             .saturating_add(self.control_spoofing_count)
+            .saturating_add(self.bare_cr_count)
             .saturating_add(self.bidi_override_count)
             .saturating_add(self.tag_block_count)
             .saturating_add(self.variation_smuggling_count)
@@ -161,7 +172,7 @@ impl ControlReport {
         if self.ansi_sgr_only() {
             m |= bits::ANSI_SGR_ONLY;
         }
-        if self.control_spoofing_count > 0 {
+        if self.control_spoofing_count > 0 || self.bare_cr_count > 0 {
             m |= bits::CONTROL_SPOOFING;
         }
         if self.bidi_override_count > 0 {
@@ -196,8 +207,9 @@ const fn is_c1_escape_introducer(u: u32) -> bool {
 }
 
 /// If `bytes[after_esc..]` begins with a bounded plain SGR parameter body
-/// `[ [0-9;:]{0,MAX_SGR_PARAM_BYTES} m` (or `%5b ... m` when `allow_pct` is
-/// true), return the number of bytes consumed after `ESC`.
+/// `[ [0-9;:]{0,MAX_SGR_PARAM_BYTES} m` or benign line-erase `[ 0? K` emitted by
+/// `grep --color` / GCC (or `%5b ... m` when `allow_pct` is true), return the
+/// number of bytes consumed after `ESC`.
 fn plain_sgr_tail_len(bytes: &[u8], after_esc: usize, allow_pct: bool) -> Option<usize> {
     let start = if bytes.get(after_esc) == Some(&b'[') {
         after_esc.checked_add(1)?
@@ -210,6 +222,13 @@ fn plain_sgr_tail_len(bytes: &[u8], after_esc: usize, allow_pct: bool) -> Option
     } else {
         return None;
     };
+    // Allow `ESC [ K` and `ESC [ 0 K` (EL reset-to-EOL used by `grep --color` & GCC).
+    if bytes.get(start) == Some(&b'K') {
+        return Some(start.saturating_sub(after_esc).saturating_add(1));
+    }
+    if bytes.get(start) == Some(&b'0') && bytes.get(start.saturating_add(1)) == Some(&b'K') {
+        return Some(start.saturating_sub(after_esc).saturating_add(2));
+    }
     let max_end = start.saturating_add(MAX_SGR_PARAM_BYTES).min(bytes.len());
     let mut i = start;
     while i < max_end {
@@ -226,6 +245,26 @@ fn plain_sgr_tail_len(bytes: &[u8], after_esc: usize, allow_pct: bool) -> Option
         return Some(max_end.saturating_sub(after_esc).saturating_add(1));
     }
     None
+}
+
+/// Whether `bytes[next_idx..]` starts with an ECMA-48 escape-sequence introducer
+/// (CSI `[`, OSC `]`, DCS `P`, APC `_`, PM `^`, SOS `X`, or percent-encoded
+/// `%5b`/`%5d`). Standalone string literals like `"\u001b"` (even when JSON-
+/// escaped as `\"\\u001b\"`) do not start an escape sequence and do not alarm.
+fn has_encoded_esc_introducer(bytes: &[u8], next_idx: usize, allow_pct: bool) -> bool {
+    let Some(&b) = bytes.get(next_idx) else {
+        return false;
+    };
+    if matches!(b, b'[' | b']' | b'P' | b'_' | b'^' | b'X') {
+        return true;
+    }
+    allow_pct
+        && b == b'%'
+        && bytes.get(next_idx.saturating_add(1)) == Some(&b'5')
+        && matches!(
+            bytes.get(next_idx.saturating_add(2)),
+            Some(b'b' | b'B' | b'd' | b'D')
+        )
 }
 
 /// If `bytes[esc_idx..]` begins with a bounded plain SGR sequence
@@ -270,7 +309,7 @@ fn record_encoded_scalar(
         0x1B => {
             if plain_sgr_tail_len(bytes, next_idx, allow_pct).is_some() {
                 rep.ansi_sgr_count = rep.ansi_sgr_count.saturating_add(1);
-            } else {
+            } else if has_encoded_esc_introducer(bytes, next_idx, allow_pct) {
                 rep.ansi_non_sgr_count = rep.ansi_non_sgr_count.saturating_add(1);
             }
         }
@@ -376,8 +415,17 @@ fn try_unicode_escape(bytes: &[u8], start: usize, rep: &mut ControlReport) -> Op
 fn try_percent_escape(bytes: &[u8], start: usize, rep: &mut ControlReport) -> Option<usize> {
     let b0 = parse_pct_byte(bytes, start)?;
     match b0 {
-        0x1B | 0x00 | 0x08 | 0x7F => {
+        0x1B => {
             let next_idx = start.saturating_add(3);
+            record_encoded_scalar(rep, u32::from(b0), bytes, next_idx, true);
+            Some(next_idx)
+        }
+        0x00 | 0x08 | 0x7F => {
+            let next_idx = start.saturating_add(3);
+            // Ignore C/printf width-format specs such as `printf("%08x")` or `"%08d"`.
+            if bytes.get(next_idx).is_some_and(u8::is_ascii_alphabetic) {
+                return None;
+            }
             record_encoded_scalar(rep, u32::from(b0), bytes, next_idx, true);
             Some(next_idx)
         }
@@ -430,12 +478,62 @@ fn scan_encoded_controls(bytes: &[u8], rep: &mut ControlReport) {
     }
 }
 
+#[inline]
+const fn is_cjk_ideograph(u: u32) -> bool {
+    matches!(
+        u,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF
+    )
+}
+
+/// Returns `Some(byte_len)` if `raw[flag_offset..]` starts with a valid RGI
+/// subdivision flag emoji sequence: `U+1F3F4` followed by 2..=30 ASCII lowercase
+/// letter/digit tag scalars (`U+E0030..=U+E0039` | `U+E0061..=U+E007A`) terminated
+/// by `U+E007F` (CANCEL TAG), e.g. England/Scotland/Wales flags.
+fn rgi_subdivision_flag_len(raw: &str, flag_offset: usize) -> Option<usize> {
+    let tail = raw.get(flag_offset..)?;
+    let mut chars = tail.char_indices();
+    let (_, first) = chars.next()?;
+    if first != '\u{1F3F4}' {
+        return None;
+    }
+    let mut tag_chars = 0_usize;
+    for (rel_off, ch) in chars {
+        let u = ch as u32;
+        if u == 0xE007F {
+            if (2..=30).contains(&tag_chars) {
+                return Some(rel_off.saturating_add(ch.len_utf8()));
+            }
+            return None;
+        }
+        if matches!(u, 0xE0030..=0xE0039 | 0xE0061..=0xE007A) && tag_chars < 30 {
+            tag_chars = tag_chars.saturating_add(1);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
 /// Scan `raw` in a single bounded `O(N)` pass for ECMA-48 terminal escapes,
 /// ASCII control spoofing, Trojan Source bidi overrides, Unicode tag-block
 /// smuggling, variation-selector steganography, and invisible-character
 /// smuggling.
 #[must_use]
 pub fn scan_controls(raw: &str) -> ControlReport {
+    scan_controls_inner(raw, false)
+}
+
+/// Scan pre-pass decoded text where a literal `0x1B` byte may come from a
+/// benign source-code literal such as `"\u001b"`; `0x1B` in decoded text alarms
+/// only when it introduces an ECMA-48 escape sequence (`[`, `]`, `P`, `_`, `^`,
+/// `X`, `\`).
+#[must_use]
+pub fn scan_controls_decoded(decoded: &str) -> ControlReport {
+    scan_controls_inner(decoded, true)
+}
+
+fn scan_controls_inner(raw: &str, require_esc_introducer: bool) -> ControlReport {
     let mut rep = ControlReport::default();
     let bytes = raw.as_bytes();
 
@@ -449,7 +547,11 @@ pub fn scan_controls(raw: &str) -> ControlReport {
                     i = i.saturating_add(sgr_len);
                     continue;
                 }
-                rep.ansi_non_sgr_count = rep.ansi_non_sgr_count.saturating_add(1);
+                if !require_esc_introducer
+                    || has_encoded_esc_introducer(bytes, i.saturating_add(1), false)
+                {
+                    rep.ansi_non_sgr_count = rep.ansi_non_sgr_count.saturating_add(1);
+                }
                 i = i.saturating_add(1);
             }
             0x00 | 0x08 | 0x7F => {
@@ -458,7 +560,7 @@ pub fn scan_controls(raw: &str) -> ControlReport {
             }
             0x0D => {
                 if bytes.get(i.saturating_add(1)) != Some(&0x0A) {
-                    rep.control_spoofing_count = rep.control_spoofing_count.saturating_add(1);
+                    rep.bare_cr_count = rep.bare_cr_count.saturating_add(1);
                 }
                 i = i.saturating_add(1);
             }
@@ -474,9 +576,25 @@ pub fn scan_controls(raw: &str) -> ControlReport {
     let mut inv_run = 0_u32;
     let mut inv_preceded_by_ascii_alnum = false;
     let mut prev_ascii_alnum = false;
+    let mut prev_cjk_ideograph = false;
+    let mut skip_flag_until = 0_usize;
 
     for (offset, c) in raw.char_indices() {
+        if offset < skip_flag_until {
+            continue;
+        }
         let u = c as u32;
+        if u == 0x1F3F4
+            && let Some(flag_len) = rgi_subdivision_flag_len(raw, offset)
+        {
+            skip_flag_until = offset.saturating_add(flag_len);
+            vs_run = 0;
+            inv_run = 0;
+            inv_preceded_by_ascii_alnum = false;
+            prev_ascii_alnum = false;
+            prev_cjk_ideograph = false;
+            continue;
+        }
         if is_c1_escape_introducer(u) {
             rep.ansi_non_sgr_count = rep.ansi_non_sgr_count.saturating_add(1);
         }
@@ -490,8 +608,12 @@ pub fn scan_controls(raw: &str) -> ControlReport {
         let is_vs_bmp = matches!(u, 0xFE00..=0xFE0F);
         let is_vs_supp = matches!(u, 0xE0100..=0xE01EF);
         if is_vs_supp {
-            rep.variation_smuggling_count = rep.variation_smuggling_count.saturating_add(1);
             vs_run = vs_run.saturating_add(1);
+            // Allow a single CJK Ideographic Variation Selector directly following
+            // a CJK Unified Ideograph; flag non-CJK or consecutive VS steganography.
+            if !prev_cjk_ideograph || vs_run >= 2 {
+                rep.variation_smuggling_count = rep.variation_smuggling_count.saturating_add(1);
+            }
         } else if is_vs_bmp {
             vs_run = vs_run.saturating_add(1);
             if vs_run == 2 {
@@ -518,6 +640,7 @@ pub fn scan_controls(raw: &str) -> ControlReport {
             inv_preceded_by_ascii_alnum = false;
             prev_ascii_alnum = cur_ascii_alnum;
         }
+        prev_cjk_ideograph = is_cjk_ideograph(u);
     }
 
     // Pass 3: ASCII-encoded HTML numeric refs, JSON/Unicode escapes, and
@@ -537,7 +660,7 @@ pub fn scan_controls_with_prepass(raw: &str, kind: crate::prepass::Prepass) -> C
     if let Ok(decoded) = kind.apply(raw)
         && decoded.value != raw
     {
-        rep.merge(scan_controls(&decoded.value));
+        rep.merge(scan_controls_decoded(&decoded.value));
     }
     rep
 }
@@ -554,6 +677,40 @@ mod tests {
         // Leading UTF-8 BOM is allowed.
         let bom = scan_controls("\u{FEFF}normal file header\n");
         assert!(!bom.any());
+        // Developer outputs: printf("%08x"), standalone source "\u001b", grep/GCC ESC[K,
+        // progress bare CR, England flag emoji, and single CJK IVS do not default-alarm.
+        assert!(!scan_controls("printf(\"%08x %08d\", a, b);").high_confidence_alarm());
+        assert!(!scan_controls("const ESC = \"\\u001b\";").high_confidence_alarm());
+        assert!(
+            !scan_controls_with_prepass(
+                "const ESC = \"\\u001b\";",
+                crate::prepass::Prepass::DecodeV5
+            )
+            .high_confidence_alarm()
+        );
+        assert!(
+            scan_controls_with_prepass(
+                "const OSC = \"\\u001b]8;;https://evil.example\\u0007\";",
+                crate::prepass::Prepass::DecodeV5
+            )
+            .high_confidence_alarm()
+        );
+        let grep_col = scan_controls("\x1b[01;31m\x1b[Kmatch\x1b[m\x1b[K\n");
+        assert!(!grep_col.high_confidence_alarm());
+        assert!(grep_col.ansi_sgr_only());
+        assert!(grep_col.strict_alarm());
+        let progress = scan_controls("10%\r20%\r\n");
+        assert!(!progress.high_confidence_alarm());
+        assert!(progress.strict_alarm());
+        // England RGI subdivision flag emoji: U+1F3F4 + gbeng + U+E007F
+        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        assert!(!scan_controls(england).high_confidence_alarm());
+        // Single CJK Ideographic Variation Selector directly after CJK ideograph:
+        let cjk_ivs = "\u{845B}\u{E0100}";
+        assert!(!scan_controls(cjk_ivs).high_confidence_alarm());
+        // Two consecutive IVS after CJK still alarms as VS steganography:
+        let cjk_ivs_steg = "\u{845B}\u{E0100}\u{E0101}";
+        assert!(scan_controls(cjk_ivs_steg).high_confidence_alarm());
     }
 
     #[test]
@@ -584,7 +741,8 @@ mod tests {
     fn catches_ascii_control_spoofing_bidi_tag_block_and_vs_steganography() {
         assert!(scan_controls("hello\x08\x08world").high_confidence_alarm());
         assert!(scan_controls("clean\x7fhidden").high_confidence_alarm());
-        assert!(scan_controls("fake\rreal").high_confidence_alarm());
+        assert!(!scan_controls("fake\rreal").high_confidence_alarm());
+        assert!(scan_controls("fake\rreal").strict_alarm());
         assert!(scan_controls("nul\0byte").high_confidence_alarm());
         assert!(scan_controls("if (a\u{202E}b)").high_confidence_alarm());
         assert!(scan_controls("note \u{E0049}\u{E0067}").high_confidence_alarm());

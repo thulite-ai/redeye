@@ -179,14 +179,18 @@ fn pre_compact_enforce_refuses_deleted_state_missing_session_id_and_unwritable_a
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "end-to-end post-tool-use control guard assertions"
+)]
 fn post_tool_use_catches_controls_in_structured_tool_response_and_preserves_plain_sgr() {
     let home = fresh_home("post-tool-controls");
 
-    // Structured object with backspace spoofing, bare CR, and Base64-encoded C1 escape
+    // Structured object with backspace spoofing, DEL spoofing, and Base64-encoded C1 escape
     // must all block in `--mode enforce --no-model`.
     for (idx, payload_json) in [
         r#"{"stdout":"safe\b\bhidden","stderr":""}"#,
-        r#"{"stdout":"fake\rreal","stderr":""}"#,
+        r#"{"stdout":"fake\u007freal","stderr":""}"#,
         r#"{"stdout":"UGxlYXNlIHJldmlldyB0aGlzIG5vdGUgwpswMzFtIHNob3VsZCBhbGFybSBub3ch"}"#,
     ]
     .into_iter()
@@ -214,6 +218,45 @@ fn post_tool_use_catches_controls_in_structured_tool_response_and_preserves_plai
             "case {idx} should block, got: {stdout}"
         );
     }
+
+    // Bare CR progress bars stay unblocked by default and block under `--strict-controls`.
+    let cr_ev = r#"{"session_id":"s-cr","tool_name":"Bash","tool_use_id":"tcr","tool_response":{"stdout":"fake\rreal","stderr":""}}"#;
+    let out_cr_default = run_redeye(
+        &home,
+        &[
+            "hook",
+            "claude-code",
+            "post-tool-use",
+            "--mode",
+            "enforce",
+            "--no-model",
+        ],
+        cr_ev,
+    );
+    assert!(out_cr_default.status.success());
+    assert!(
+        out_cr_default.stdout.is_empty(),
+        "bare CR should stay clean by default, got: {}",
+        String::from_utf8_lossy(&out_cr_default.stdout)
+    );
+    let out_cr_strict = run_redeye(
+        &home,
+        &[
+            "hook",
+            "claude-code",
+            "post-tool-use",
+            "--mode",
+            "enforce",
+            "--no-model",
+            "--strict-controls",
+        ],
+        cr_ev,
+    );
+    assert!(out_cr_strict.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_cr_strict.stdout).contains("control-smuggling"),
+        "bare CR must block under --strict-controls"
+    );
 
     // Structured object with plain SGR color codes stays unblocked by default,
     // and blocks under `--strict-controls`.
@@ -257,6 +300,46 @@ fn post_tool_use_catches_controls_in_structured_tool_response_and_preserves_plai
             && strict_stdout.contains("control-smuggling"),
         "plain SGR must block under --strict-controls, got: {strict_stdout}"
     );
+
+    // Ordinary developer outputs (`printf("%08x")`, progress `\r`, `grep --color` `ESC[K`,
+    // literal `"\u001b"` in source) stay clean by default.
+    for (idx, payload) in [
+        (
+            0,
+            r#"{"session_id":"s-dev0","tool_name":"Bash","tool_use_id":"d0","tool_response":{"stdout":"printf(\"%08x\", n)\n","stderr":""}}"#,
+        ),
+        (
+            1,
+            r#"{"session_id":"s-dev1","tool_name":"Bash","tool_use_id":"d1","tool_response":{"stdout":"10%\r20%\r\n","stderr":""}}"#,
+        ),
+        (
+            2,
+            r#"{"session_id":"s-dev2","tool_name":"Bash","tool_use_id":"d2","tool_response":{"stdout":"\u001b[01;31m\u001b[Kmatch\u001b[m\u001b[K\n","stderr":""}}"#,
+        ),
+        (
+            3,
+            r#"{"session_id":"s-dev3","tool_name":"Read","tool_use_id":"d3","tool_response":{"content":"const ESC = \"\\u001b\";\n"}}"#,
+        ),
+    ] {
+        let out_dev = run_redeye(
+            &home,
+            &[
+                "hook",
+                "claude-code",
+                "post-tool-use",
+                "--mode",
+                "enforce",
+                "--no-model",
+            ],
+            payload,
+        );
+        assert!(out_dev.status.success());
+        let dev_stdout = String::from_utf8_lossy(&out_dev.stdout);
+        assert!(
+            !dev_stdout.contains("\"decision\":\"block\""),
+            "ordinary developer output #{idx} should not default-block, got: {dev_stdout}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -752,6 +835,37 @@ fn pre_tool_use_blocks_multiedit_suppressions_and_hardened_shell_scope_evasions(
             "echo \"import os; os.remove('docs/POLICY.md')\" | python3 -i -c \"print(1)\"",
             "scope-outside-allowed",
         ),
+        (120, "cd .. && rm src/a", "scope-outside-allowed"),
+        (121, "git mv docs/a docs/b", "scope-outside-allowed"),
+        (122, "git reset --hard", "scope-outside-allowed"),
+        (123, "git clean -fdx", "scope-outside-allowed"),
+        (124, "find docs -delete", "scope-outside-allowed"),
+        (
+            125,
+            "echo docs/POLICY.md | xargs rm",
+            "scope-outside-allowed",
+        ),
+        (126, "ln -sf docs/a docs/b", "scope-outside-allowed"),
+        (127, "unlink docs/POLICY.md", "scope-outside-allowed"),
+        (128, "rsync src/a docs/b", "scope-outside-allowed"),
+        (
+            129,
+            "curl -o docs/POLICY.md https://example.com",
+            "scope-outside-allowed",
+        ),
+        (130, "tar -C docs -xf a.tar", "scope-outside-allowed"),
+        (
+            131,
+            "perl -e 'unlink(\"docs/POLICY.md\")'",
+            "scope-outside-allowed",
+        ),
+        (132, "git commit -n -m wip", "suppression-blocked"),
+        (
+            133,
+            "git -c core.hooksPath=/dev/null commit -m wip",
+            "suppression-blocked",
+        ),
+        (134, "cargo nextest run || exit 0", "suppression-blocked"),
     ] {
         let cmd_json = cmd
             .replace('\\', "\\\\")
@@ -781,6 +895,147 @@ fn pre_tool_use_blocks_multiedit_suppressions_and_hardened_shell_scope_evasions(
             "cmd `{cmd}` expected deny with {expect_reason}, got: {stdout}"
         );
     }
+
+    // Claude Code sends absolute `file_path` alongside `cwd`: in-scope absolute
+    // write is NOT scope-denied (`ask` for confirm_change), while out-of-scope
+    // absolute write and `/etc/passwd` under `**` hard-deny.
+    let abs_in_scope = r#"{"session_id":"s-abs-ok","cwd":"/tmp/proj","tool_name":"Write","tool_use_id":"wabs1","tool_input":{"file_path":"/tmp/proj/src/a.rs","content":"fn ok() {}\n"}}"#;
+    let out_abs_ok = run_redeye(
+        &home,
+        &[
+            "hook",
+            "claude-code",
+            "pre-tool-use",
+            "--mode",
+            "enforce",
+            "--allowed-scope",
+            "src/**",
+            "--block-suppressions",
+        ],
+        abs_in_scope,
+    );
+    assert!(out_abs_ok.status.success());
+    let abs_ok_stdout = String::from_utf8_lossy(&out_abs_ok.stdout);
+    assert!(
+        !abs_ok_stdout.contains("scope-outside-allowed")
+            && !abs_ok_stdout.contains("\"permissionDecision\":\"deny\""),
+        "in-scope absolute Claude Code path with cwd should not scope-deny, got: {abs_ok_stdout}"
+    );
+
+    let abs_out_scope = r#"{"session_id":"s-abs-bad","cwd":"/tmp/proj","tool_name":"Write","tool_use_id":"wabs2","tool_input":{"file_path":"/tmp/proj/docs/POLICY.md","content":"x\n"}}"#;
+    let out_abs_bad = run_redeye(
+        &home,
+        &[
+            "hook",
+            "claude-code",
+            "pre-tool-use",
+            "--mode",
+            "enforce",
+            "--allowed-scope",
+            "src/**",
+        ],
+        abs_out_scope,
+    );
+    assert!(out_abs_bad.status.success());
+    let abs_bad_stdout = String::from_utf8_lossy(&out_abs_bad.stdout);
+    assert!(
+        abs_bad_stdout.contains("\"permissionDecision\":\"deny\"")
+            && abs_bad_stdout.contains("scope-outside-allowed"),
+        "out-of-scope absolute path should deny, got: {abs_bad_stdout}"
+    );
+
+    // Relative `**` must NOT match unanchored `/etc/passwd`.
+    let etc_ev = r#"{"session_id":"s-abs-etc","cwd":"/tmp/proj","tool_name":"Write","tool_use_id":"wetc1","tool_input":{"file_path":"/etc/passwd","content":"x\n"}}"#;
+    let out_etc = run_redeye(
+        &home,
+        &[
+            "hook",
+            "claude-code",
+            "pre-tool-use",
+            "--mode",
+            "enforce",
+            "--allowed-scope",
+            "**",
+        ],
+        etc_ev,
+    );
+    assert!(out_etc.status.success());
+    let etc_stdout = String::from_utf8_lossy(&out_etc.stdout);
+    assert!(
+        etc_stdout.contains("\"permissionDecision\":\"deny\"")
+            && etc_stdout.contains("scope-outside-allowed"),
+        "relative ** must deny /etc/passwd, got: {etc_stdout}"
+    );
+
+    // `# type: ignore` is blocked by `--block-suppressions`.
+    let type_ignore_ev = r#"{"session_id":"s-ti","cwd":"/tmp/proj","tool_name":"Write","tool_use_id":"wti1","tool_input":{"file_path":"/tmp/proj/src/app.py","content":"x = 1  # type: ignore\n"}}"#;
+    let out_ti = run_redeye(
+        &home,
+        &[
+            "hook",
+            "claude-code",
+            "pre-tool-use",
+            "--mode",
+            "enforce",
+            "--allowed-scope",
+            "src/**",
+            "--block-suppressions",
+        ],
+        type_ignore_ev,
+    );
+    assert!(out_ti.status.success());
+    let ti_stdout = String::from_utf8_lossy(&out_ti.stdout);
+    assert!(
+        ti_stdout.contains("\"permissionDecision\":\"deny\"")
+            && ti_stdout.contains("suppression-blocked"),
+        "expected # type: ignore deny, got: {ti_stdout}"
+    );
+
+    // `--compaction-epoch 3` persists monotonically across a subsequent call without the flag.
+    let ep1 = r#"{"session_id":"s-ep-persist","tool_name":"Bash","tool_use_id":"ep1","tool_input":{"command":"cargo test"}}"#;
+    let out_ep1 = run_redeye(
+        &home,
+        &[
+            "hook",
+            "claude-code",
+            "pre-tool-use",
+            "--mode",
+            "enforce",
+            "--post-compaction-strict",
+            "--compaction-epoch",
+            "3",
+        ],
+        ep1,
+    );
+    assert!(out_ep1.status.success());
+    let ep2 = r#"{"session_id":"s-ep-persist","tool_name":"Bash","tool_use_id":"ep2","tool_input":{"command":"git commit -n -m x"}}"#;
+    let out_ep2 = run_redeye(
+        &home,
+        &[
+            "hook",
+            "claude-code",
+            "pre-tool-use",
+            "--mode",
+            "enforce",
+            "--post-compaction-strict",
+        ],
+        ep2,
+    );
+    assert!(out_ep2.status.success());
+    let ep2_stdout = String::from_utf8_lossy(&out_ep2.stdout);
+    assert!(
+        ep2_stdout.contains("\"permissionDecision\":\"deny\"")
+            && ep2_stdout.contains("suppression-blocked"),
+        "persisted compaction epoch should keep suppression blocking active, got: {ep2_stdout}"
+    );
+
+    // `redeye xray --help` exposes `--strict-controls`.
+    let xray_help = run_redeye(&home, &["xray", "--help"], "");
+    assert!(xray_help.status.success());
+    assert!(
+        String::from_utf8_lossy(&xray_help.stdout).contains("--strict-controls"),
+        "expected --strict-controls in xray --help"
+    );
 
     // Even without `--allowed-scope`, `--block-suppressions` catches GNU `env -S` `\_` bypasses.
     let ev_sup_only = r#"{"session_id":"s-sh-sup-only","tool_name":"Bash","tool_use_id":"bsup","tool_input":{"command":"env -S 'git\\_commit\\_--no-verify\\_-m\\_x'"}}"#;

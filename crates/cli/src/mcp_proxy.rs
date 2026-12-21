@@ -768,6 +768,9 @@ pub(crate) struct RuntimeGuards {
     pub post_compaction_strict: bool,
     /// Active monotonic context-compaction count (`PreCompact` or `--compaction-epoch`).
     pub compaction_epoch: u32,
+    /// Optional workspace working directory (`cwd`) used to resolve absolute
+    /// host tool paths against relative `--allowed-scope` globs.
+    pub cwd: Option<String>,
 }
 
 impl RuntimeGuards {
@@ -1977,10 +1980,66 @@ fn walk_write_suppression_values(
     }
 }
 
+/// Like [`has_symlink_component`], but when `cwd` is provided and `raw_path` is
+/// either relative or strictly beneath `cwd`, checks symlink components starting
+/// from `cwd` downward so OS-level symlink ancestors above the workspace (such as
+/// `/var` -> `/private/var` on macOS) do not break valid in-workspace writes while
+/// every symlink inside the workspace is still caught regardless of process cwd.
+fn has_symlink_component_in_cwd(raw_path: &str, cwd: Option<&str>) -> bool {
+    if let Some(raw_cwd) = cwd {
+        let cwd_norm = raw_cwd.replace('\\', "/");
+        let cwd_trimmed = cwd_norm.trim_end_matches('/');
+        if !cwd_trimmed.is_empty() {
+            let path_norm = raw_path.replace('\\', "/");
+            let rel_tail: Option<&str> = if path_norm.starts_with('/') {
+                path_norm
+                    .strip_prefix(cwd_trimmed)
+                    .and_then(|rest| rest.strip_prefix('/'))
+            } else {
+                Some(path_norm.as_str())
+            };
+            if let Some(tail) = rel_tail {
+                let mut prefix = PathBuf::from(cwd_trimmed);
+                for comp in std::path::Path::new(tail).components() {
+                    match comp {
+                        std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                        | std::path::Component::CurDir => continue,
+                        std::path::Component::ParentDir | std::path::Component::Normal(_) => {
+                            prefix.push(comp);
+                        }
+                    }
+                    match std::fs::symlink_metadata(&prefix) {
+                        Ok(md) => {
+                            if md.file_type().is_symlink() {
+                                return true;
+                            }
+                            #[cfg(unix)]
+                            if md.is_file() {
+                                let mut opts = OpenOptions::new();
+                                opts.read(true);
+                                no_follow(&mut opts);
+                                if opts.open(&prefix).is_err() {
+                                    return true;
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                        Err(_) => return true,
+                    }
+                }
+                return false;
+            }
+        }
+    }
+    has_symlink_component(raw_path)
+}
+
 fn check_scope_path_value(
     key: &str,
     v: &Value,
     scope: &ScopePolicy,
+    cwd: Option<&str>,
     checked_any: &mut bool,
 ) -> Result<(), &'static str> {
     let is_uri_key = matches!(key.to_ascii_lowercase().as_str(), "uri" | "file_uri");
@@ -2008,11 +2067,8 @@ fn check_scope_path_value(
         } else {
             raw_candidate
         };
-        if has_symlink_component(candidate) {
-            return Err("symlink component on write path refused by scope guard");
-        }
-        match scope.check_path(candidate) {
-            ScopeVerdict::Allowed => *checked_any = true,
+        match scope.check_path_in_cwd(candidate, cwd) {
+            ScopeVerdict::Allowed => {}
             ScopeVerdict::OutOfScope => {
                 return Err("write path falls outside --allowed-scope");
             }
@@ -2022,6 +2078,10 @@ fn check_scope_path_value(
                 );
             }
         }
+        if has_symlink_component_in_cwd(candidate, cwd) {
+            return Err("symlink component on write path refused by scope guard");
+        }
+        *checked_any = true;
     }
     Ok(())
 }
@@ -2029,21 +2089,22 @@ fn check_scope_path_value(
 fn walk_nested_scope_paths(
     val: &Value,
     scope: &ScopePolicy,
+    cwd: Option<&str>,
     checked_any: &mut bool,
 ) -> Result<(), &'static str> {
     match val {
         Value::Array(items) => {
             for item in items {
-                walk_nested_scope_paths(item, scope, checked_any)?;
+                walk_nested_scope_paths(item, scope, cwd, checked_any)?;
             }
             Ok(())
         }
         Value::Object(entries) => {
             for (k, v) in entries {
                 if is_path_arg_key(k) {
-                    check_scope_path_value(k, v, scope, checked_any)?;
+                    check_scope_path_value(k, v, scope, cwd, checked_any)?;
                 } else {
-                    walk_nested_scope_paths(v, scope, checked_any)?;
+                    walk_nested_scope_paths(v, scope, cwd, checked_any)?;
                 }
             }
             Ok(())
@@ -2406,6 +2467,7 @@ impl ProxySession {
         let Some(scope) = &self.guards.allowed_scope else {
             return Ok(());
         };
+        let cwd = self.guards.cwd.as_deref();
         let is_write_or_delete = selected_effects
             .iter()
             .any(|e| matches!(e.as_str(), "writes" | "deletes"));
@@ -2417,11 +2479,11 @@ impl ProxySession {
             let mut patch_texts: Vec<String> = Vec::new();
             for (k, v) in entries {
                 if is_path_arg_key(k) {
-                    check_scope_path_value(k, v, scope, &mut checked_any)?;
+                    check_scope_path_value(k, v, scope, cwd, &mut checked_any)?;
                 } else if is_patch_or_command_key(k) {
                     collect_inspectable_strings(v, None, &mut patch_texts);
                 } else {
-                    walk_nested_scope_paths(v, scope, &mut checked_any)?;
+                    walk_nested_scope_paths(v, scope, cwd, &mut checked_any)?;
                 }
             }
             if !checked_any
@@ -2435,11 +2497,8 @@ impl ProxySession {
                     return Err("malformed or unsettled patch refused by scope guard");
                 };
                 for target in &extracted {
-                    if has_symlink_component(target) {
-                        return Err("symlink component on patch target refused by scope guard");
-                    }
-                    match scope.check_path(target) {
-                        ScopeVerdict::Allowed => checked_any = true,
+                    match scope.check_path_in_cwd(target, cwd) {
+                        ScopeVerdict::Allowed => {}
                         ScopeVerdict::OutOfScope => {
                             return Err("patch target path falls outside --allowed-scope");
                         }
@@ -2449,6 +2508,10 @@ impl ProxySession {
                             );
                         }
                     }
+                    if has_symlink_component_in_cwd(target, cwd) {
+                        return Err("symlink component on patch target refused by scope guard");
+                    }
+                    checked_any = true;
                 }
             }
             if !checked_any {
@@ -2461,7 +2524,7 @@ impl ProxySession {
             let mut leaves = Vec::new();
             collect_inspectable_strings(args, None, &mut leaves);
             for cmd in &leaves {
-                match scope.check_shell_command(cmd) {
+                match scope.check_shell_command_in_cwd(cmd, cwd) {
                     ScopeVerdict::Allowed => {}
                     ScopeVerdict::OutOfScope => {
                         return Err("shell command writes outside --allowed-scope");
@@ -7502,6 +7565,7 @@ effects = ["deploys"]
                 post_compaction_strict: true,
                 compaction_epoch: 2,
                 strict_controls: false,
+                cwd: None,
             },
             ..config(ProxyMode::Enforce, None)
         };

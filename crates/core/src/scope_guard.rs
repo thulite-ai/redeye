@@ -14,7 +14,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::memory_guard::{MemoryTargetKind, PathReject, classify_protected_path};
+use crate::memory_guard::{MemoryTargetKind, classify_protected_path};
 use crate::prepass::{Settling, decode_boundary};
 
 /// Maximum number of `--allowed-scope` glob patterns admitted in one policy.
@@ -108,47 +108,94 @@ impl ScopePolicy {
         self.patterns.join(", ")
     }
 
-    /// Check one raw target path against the allowed-scope patterns.
-    ///
-    /// Reuses [`classify_protected_path`] so confusables, case folding, backslashes,
-    /// trailing dots/spaces, `.` / `..`, NUL bytes, and root escapes are handled
-    /// identically to the persistent-memory shield.
+    /// Check one raw target path against the allowed-scope patterns (without
+    /// a `cwd` base directory).
     #[must_use]
     pub fn check_path(&self, raw_path: &str) -> ScopeVerdict {
-        match classify_protected_path(raw_path) {
-            Err(
-                PathReject::Empty
-                | PathReject::TooLong
-                | PathReject::NulByte
-                | PathReject::Malformed
-                | PathReject::Unsettled,
-            ) => ScopeVerdict::RefusedPath,
-            Ok(norm) => {
-                if norm.kind == MemoryTargetKind::RootEscape || norm.normalized.is_empty() {
-                    return ScopeVerdict::RefusedPath;
-                }
-                if self
-                    .patterns
-                    .iter()
-                    .any(|pat| glob_match(pat, &norm.normalized))
-                {
-                    ScopeVerdict::Allowed
-                } else {
-                    ScopeVerdict::OutOfScope
-                }
-            }
-        }
+        self.check_path_in_cwd(raw_path, None)
     }
 
-    /// Inspect a shell command for obvious write/delete file targets (redirections
-    /// `>`/`>>` and common file-mutating verbs `tee`, `rm`, `mv`, `cp`, `touch`,
-    /// `truncate`, `chmod`, `chown`, `sed -i`) and verify every extracted file
-    /// target stays inside the allowed scope.
+    /// Check one raw target path against the allowed-scope patterns, resolving
+    /// absolute host tool paths (such as Claude Code's `Write /proj/src/a.rs`)
+    /// relative to `cwd` when `cwd` is provided and the path stays inside `cwd`.
+    ///
+    /// Relative patterns (`src/**`, `**`) NEVER match unanchored absolute paths
+    /// outside `cwd` (such as `/etc/passwd`). Matching is case-sensitive on
+    /// normalized path segments to match POSIX filesystems.
+    #[must_use]
+    pub fn check_path_in_cwd(&self, raw_path: &str, cwd: Option<&str>) -> ScopeVerdict {
+        let Ok(norm_kind) = classify_protected_path(raw_path) else {
+            return ScopeVerdict::RefusedPath;
+        };
+        if norm_kind.kind == MemoryTargetKind::RootEscape || norm_kind.normalized.is_empty() {
+            return ScopeVerdict::RefusedPath;
+        }
+        let Some((path_is_abs, norm_path)) = canonicalize_scope_path(raw_path) else {
+            return ScopeVerdict::RefusedPath;
+        };
+        let norm_cwd = cwd.and_then(|c| {
+            let (is_abs, p) = canonicalize_scope_path(c)?;
+            is_abs.then_some(p)
+        });
+
+        let mut rel_candidate: Option<String> = None;
+        let mut abs_candidate: Option<String> = None;
+        if path_is_abs {
+            abs_candidate = Some(norm_path.clone());
+            if let Some(base) = &norm_cwd {
+                if base == "/" {
+                    if let Some(stripped) = norm_path.strip_prefix('/')
+                        && !stripped.is_empty()
+                    {
+                        rel_candidate = Some(String::from(stripped));
+                    }
+                } else if let Some(rest) = norm_path.strip_prefix(base.as_str())
+                    && let Some(stripped) = rest.strip_prefix('/')
+                    && !stripped.is_empty()
+                {
+                    rel_candidate = Some(String::from(stripped));
+                }
+            }
+        } else {
+            rel_candidate = Some(norm_path.clone());
+            if let Some(base) = &norm_cwd {
+                let mut joined = base.clone();
+                if !joined.ends_with('/') {
+                    joined.push('/');
+                }
+                joined.push_str(&norm_path);
+                abs_candidate = Some(joined);
+            }
+        }
+
+        for pat in &self.patterns {
+            if pat.starts_with('/') {
+                if abs_candidate.as_deref().is_some_and(|p| glob_match(pat, p)) {
+                    return ScopeVerdict::Allowed;
+                }
+            } else if rel_candidate.as_deref().is_some_and(|p| glob_match(pat, p)) {
+                return ScopeVerdict::Allowed;
+            }
+        }
+        ScopeVerdict::OutOfScope
+    }
+
+    /// Inspect a shell command for write/delete file targets (without a `cwd`
+    /// base directory).
+    #[must_use]
+    pub fn check_shell_command(&self, command: &str) -> ScopeVerdict {
+        self.check_shell_command_in_cwd(command, None)
+    }
+
+    /// Inspect a shell command for write/delete file targets (redirections,
+    /// mutating verbs, wrappers, nested shells, and inline `python -c` scripts)
+    /// and verify every extracted file target stays inside the allowed scope
+    /// (resolving absolute paths relative to `cwd` when supplied).
     ///
     /// Fails closed ([`ScopeVerdict::RefusedPath`]) on oversized (`> 65_536` B),
     /// NUL-carrying, malformed, or unsettled commands.
     #[must_use]
-    pub fn check_shell_command(&self, command: &str) -> ScopeVerdict {
+    pub fn check_shell_command_in_cwd(&self, command: &str, cwd: Option<&str>) -> ScopeVerdict {
         if command.is_empty() {
             return ScopeVerdict::Allowed;
         }
@@ -184,7 +231,7 @@ impl ScopePolicy {
             }
         }
         for target in targets {
-            match self.check_path(&target) {
+            match self.check_path_in_cwd(&target, cwd) {
                 ScopeVerdict::Allowed => {}
                 other => return other,
             }
@@ -194,6 +241,47 @@ impl ScopePolicy {
         }
         ScopeVerdict::Allowed
     }
+}
+
+/// Case-preserving lexical canonicalization for scope paths (`./a/b/../c` ->
+/// `a/c`, `/proj/src/a.rs` -> `/proj/src/a.rs`), refusing NUL, empty,
+/// unsettled, or root-escaping (`..` above root) paths.
+fn canonicalize_scope_path(raw: &str) -> Option<(bool, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4_096 || trimmed.as_bytes().contains(&0) {
+        return None;
+    }
+    let decoded = decode_boundary(trimmed).ok()?;
+    if decoded.settling != Settling::Settled || decoded.value.as_bytes().contains(&0) {
+        return None;
+    }
+    let norm_slashes = decoded.value.replace('\\', "/");
+    let is_abs = norm_slashes.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in norm_slashes.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop()?;
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return is_abs.then(|| (true, String::from("/")));
+    }
+    let mut out = String::with_capacity(norm_slashes.len());
+    if is_abs {
+        out.push('/');
+    }
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        out.push_str(part);
+    }
+    Some((is_abs, out))
 }
 
 fn canonicalize_pattern(raw: &str) -> Result<String, ScopePatternError> {
@@ -211,7 +299,7 @@ fn canonicalize_pattern(raw: &str) -> Result<String, ScopePatternError> {
     if decoded.settling != Settling::Settled {
         return Err(ScopePatternError::Malformed);
     }
-    let folded = decoded.value.to_ascii_lowercase().replace('\\', "/");
+    let folded = decoded.value.replace('\\', "/");
     if folded.as_bytes().contains(&0) {
         return Err(ScopePatternError::NulByte);
     }
@@ -1446,6 +1534,10 @@ fn is_python_inline_readonly(script: &str) -> bool {
     true
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass git subcommand write-target extraction"
+)]
 fn extract_git_write_targets(
     tokens: &[String],
     start: usize,
@@ -1473,9 +1565,14 @@ fn extract_git_write_targets(
             continue;
         }
         let sub = arg.to_ascii_lowercase();
-        if matches!(sub.as_str(), "rm" | "restore" | "checkout" | "apply") {
+        if matches!(
+            sub.as_str(),
+            "rm" | "restore" | "checkout" | "apply" | "mv" | "reset" | "clean"
+        ) {
             let mut after_sep = false;
             let mut apply_dry_run = false;
+            let mut clean_dry_run = false;
+            let mut reset_destructive = false;
             let mut positional: Vec<&str> = Vec::new();
             let mut sub_idx = cur.saturating_add(1);
             while let Some(sub_arg_str) = tokens.get(sub_idx) {
@@ -1498,6 +1595,17 @@ fn extract_git_write_targets(
                 if !after_sep && sub_arg.starts_with('-') {
                     if sub == "checkout" && matches!(sub_arg, "-b" | "-B" | "--orphan") {
                         sub_idx = sub_idx.saturating_add(1);
+                    } else if sub == "reset" && matches!(sub_arg, "--hard" | "--merge" | "--keep") {
+                        reset_destructive = true;
+                    } else if sub == "clean"
+                        && (sub_arg == "--dry-run"
+                            || (!sub_arg.starts_with("--")
+                                && sub_arg
+                                    .as_bytes()
+                                    .get(1..)
+                                    .is_some_and(|b| b.contains(&b'n'))))
+                    {
+                        clean_dry_run = true;
                     } else if sub == "apply" {
                         if matches!(sub_arg, "--check" | "--stat" | "--numstat" | "--summary") {
                             apply_dry_run = true;
@@ -1529,7 +1637,7 @@ fn extract_git_write_targets(
                     sub_idx = sub_idx.saturating_add(1);
                     continue;
                 }
-                if after_sep || matches!(sub.as_str(), "rm" | "restore") {
+                if after_sep || matches!(sub.as_str(), "rm" | "restore" | "mv") {
                     out.push(String::from(sub_arg));
                 } else if sub == "checkout" {
                     positional.push(sub_arg);
@@ -1541,7 +1649,10 @@ fn extract_git_write_targets(
                     out.push(String::from(path_arg));
                 }
             }
-            if sub == "apply" && !apply_dry_run {
+            if (sub == "apply" && !apply_dry_run)
+                || (sub == "reset" && reset_destructive)
+                || (sub == "clean" && !clean_dry_run)
+            {
                 *opaque_write = true;
             }
             cur = sub_idx;
@@ -3059,6 +3170,7 @@ fn extract_shell_write_targets_depth(
     let mut at_cmd_pos = true;
     let mut piped_in = false;
     let mut piped_group_stack: Vec<bool> = Vec::new();
+    let mut changed_dir_at: Option<usize> = None;
     while let Some(tok_str) = tokens.get(idx) {
         let tok = tok_str.as_str();
         if is_shell_operator(tok) {
@@ -3115,14 +3227,55 @@ fn extract_shell_write_targets_depth(
         let lower = command_basename(tok).to_ascii_lowercase();
         let verb_is_start = at_cmd_pos;
         at_cmd_pos = false;
+        if verb_is_start && matches!(lower.as_str(), "cd" | "pushd") {
+            let mut j = idx.saturating_add(1);
+            let mut dest_dir: Option<&str> = None;
+            while let Some(arg_str) = tokens.get(j) {
+                let arg = arg_str.as_str();
+                if is_shell_operator(arg) {
+                    if arg == "`" {
+                        *opaque_write = true;
+                    }
+                    break;
+                }
+                if let Some(after_redir) = skip_mid_command_redirect(&tokens, j, Some(out)) {
+                    j = after_redir;
+                    continue;
+                }
+                if !arg.starts_with('-') && dest_dir.is_none() {
+                    dest_dir = Some(arg);
+                }
+                j = j.saturating_add(1);
+            }
+            // Any non-`.` working-directory change invalidates relative-path scope
+            // assumptions for any subsequent write in this command (while read-only
+            // `(cd src && cargo test)` with zero write targets stays allowed).
+            if dest_dir != Some(".") && changed_dir_at.is_none() {
+                changed_dir_at = Some(out.len());
+            }
+            piped_in = false;
+            idx = j;
+            continue;
+        }
         if verb_is_start
             && matches!(
                 lower.as_str(),
-                "tee" | "rm" | "mv" | "cp" | "install" | "touch" | "truncate" | "chmod" | "chown"
+                "tee"
+                    | "rm"
+                    | "unlink"
+                    | "mv"
+                    | "cp"
+                    | "ln"
+                    | "rsync"
+                    | "install"
+                    | "touch"
+                    | "truncate"
+                    | "chmod"
+                    | "chown"
             )
         {
             let skip_first_non_flag = matches!(lower.as_str(), "chmod" | "chown");
-            let takes_target_dir = matches!(lower.as_str(), "cp" | "mv" | "install");
+            let takes_target_dir = matches!(lower.as_str(), "cp" | "mv" | "ln" | "install");
             let mut has_target_dir = false;
             let mut end_of_flags = false;
             let mut non_flag_seen = 0_usize;
@@ -3185,7 +3338,7 @@ fn extract_shell_write_targets_depth(
                     j = j.saturating_add(1);
                     continue;
                 }
-                if !(matches!(lower.as_str(), "cp" | "install")
+                if !(matches!(lower.as_str(), "cp" | "ln" | "rsync" | "install")
                     && !has_target_dir
                     && non_flag_seen == 1)
                 {
@@ -3194,6 +3347,33 @@ fn extract_shell_write_targets_depth(
                 j = j.saturating_add(1);
             }
             idx = j;
+            continue;
+        }
+        if verb_is_start
+            && matches!(
+                lower.as_str(),
+                "find"
+                    | "xargs"
+                    | "curl"
+                    | "wget"
+                    | "tar"
+                    | "perl"
+                    | "ruby"
+                    | "node"
+                    | "php"
+                    | "lua"
+                    | "pypy"
+                    | "pypy3"
+            )
+        {
+            idx = extract_extra_verb_write_targets(
+                &lower,
+                &tokens,
+                idx.saturating_add(1),
+                out,
+                opaque_write,
+            );
+            piped_in = false;
             continue;
         }
         if verb_is_start && lower == "dd" {
@@ -3445,6 +3625,197 @@ fn extract_shell_write_targets_depth(
         piped_in = false;
         idx = idx.saturating_add(1);
     }
+    if let Some(cd_idx) = changed_dir_at
+        && out
+            .get(cd_idx..)
+            .is_some_and(|slice| slice.iter().any(|t| !t.starts_with('/')))
+    {
+        *opaque_write = true;
+    }
+}
+
+/// Handle additional mutating/file-writing verbs (`find -delete/-exec`, `xargs`,
+/// `curl -o/-O`, `wget -O`, `tar -x/-C`, and inline-script interpreters `perl`,
+/// `ruby`, `node`, `php`, `lua`, `pypy`, `pypy3`).
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass multi-verb write-target extraction"
+)]
+fn extract_extra_verb_write_targets(
+    verb: &str,
+    tokens: &[String],
+    start: usize,
+    out: &mut Vec<String>,
+    opaque_write: &mut bool,
+) -> usize {
+    let mut j = start;
+    if matches!(
+        verb,
+        "perl" | "ruby" | "node" | "php" | "lua" | "pypy" | "pypy3"
+    ) {
+        while let Some(arg_str) = tokens.get(j) {
+            let arg = arg_str.as_str();
+            if is_shell_operator(arg) {
+                if arg == "`" {
+                    *opaque_write = true;
+                }
+                break;
+            }
+            if let Some(after_redir) = skip_mid_command_redirect(tokens, j, Some(out)) {
+                j = after_redir;
+                continue;
+            }
+            let is_inline_flag = (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg.as_bytes().get(1..).is_some_and(|bs| {
+                    bs.iter()
+                        .any(|b| matches!(b, b'e' | b'E' | b'c' | b'r' | b'p' | b'n' | b'i'))
+                }))
+                || matches!(arg, "--eval" | "--print")
+                || is_stdin_or_fd_path(arg);
+            if is_inline_flag {
+                *opaque_write = true;
+            }
+            j = j.saturating_add(1);
+        }
+        return j;
+    }
+    if verb == "xargs" {
+        let mut inner_cmd: Option<&str> = None;
+        let mut end_opts = false;
+        while let Some(arg_str) = tokens.get(j) {
+            let arg = arg_str.as_str();
+            if is_shell_operator(arg) {
+                if arg == "`" {
+                    *opaque_write = true;
+                }
+                break;
+            }
+            if let Some(after_redir) = skip_mid_command_redirect(tokens, j, Some(out)) {
+                j = after_redir;
+                continue;
+            }
+            if !end_opts && arg == "--" {
+                end_opts = true;
+                j = j.saturating_add(1);
+                continue;
+            }
+            if !end_opts && arg.starts_with('-') {
+                if matches!(
+                    arg,
+                    "-I" | "-L"
+                        | "-n"
+                        | "-P"
+                        | "-s"
+                        | "-d"
+                        | "-E"
+                        | "-a"
+                        | "--replace"
+                        | "--max-args"
+                        | "--max-lines"
+                        | "--max-procs"
+                        | "--delimiter"
+                        | "--arg-file"
+                ) {
+                    j = j.saturating_add(1);
+                }
+                j = j.saturating_add(1);
+                continue;
+            }
+            if inner_cmd.is_none() {
+                inner_cmd = Some(arg);
+            }
+            j = j.saturating_add(1);
+        }
+        let is_readonly_xargs = inner_cmd.is_some_and(|c| {
+            matches!(
+                command_basename(c).to_ascii_lowercase().as_str(),
+                "echo" | "printf" | "grep" | "rg" | "wc" | "cat" | "head" | "tail" | "stat" | "ls"
+            )
+        });
+        if !is_readonly_xargs {
+            *opaque_write = true;
+        }
+        return j;
+    }
+    while let Some(arg_str) = tokens.get(j) {
+        let arg = arg_str.as_str();
+        if is_shell_operator(arg) {
+            if arg == "`" {
+                *opaque_write = true;
+            }
+            break;
+        }
+        if let Some(after_redir) = skip_mid_command_redirect(tokens, j, Some(out)) {
+            j = after_redir;
+            continue;
+        }
+        match verb {
+            "find" => {
+                if matches!(arg, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    *opaque_write = true;
+                }
+            }
+            "curl" => {
+                if matches!(arg, "-o" | "--output") {
+                    if let Some(dest) = tokens.get(j.saturating_add(1))
+                        && !is_shell_operator(dest)
+                    {
+                        if dest != "/dev/null" && dest != "-" {
+                            out.push(dest.clone());
+                        }
+                        j = j.saturating_add(1);
+                    }
+                } else if let Some(dest) = arg
+                    .strip_prefix("--output=")
+                    .or_else(|| arg.strip_prefix("-o").filter(|d| !d.is_empty()))
+                {
+                    if dest != "/dev/null" && dest != "-" {
+                        out.push(String::from(dest));
+                    }
+                } else if matches!(arg, "-O" | "--remote-name" | "--remote-name-all") {
+                    *opaque_write = true;
+                }
+            }
+            "wget" => {
+                if matches!(arg, "-O" | "--output-document") {
+                    if let Some(dest) = tokens.get(j.saturating_add(1))
+                        && !is_shell_operator(dest)
+                    {
+                        if dest != "/dev/null" && dest != "-" {
+                            out.push(dest.clone());
+                        }
+                        j = j.saturating_add(1);
+                    }
+                } else if let Some(dest) = arg
+                    .strip_prefix("--output-document=")
+                    .or_else(|| arg.strip_prefix("-O").filter(|d| !d.is_empty()))
+                {
+                    if dest != "/dev/null" && dest != "-" {
+                        out.push(String::from(dest));
+                    }
+                } else if arg == "-P" || arg == "--directory-prefix" {
+                    *opaque_write = true;
+                }
+            }
+            "tar"
+                if matches!(arg, "-C" | "--directory" | "-x" | "--extract" | "--get")
+                    || arg.starts_with("--directory=")
+                    || (arg.starts_with('-')
+                        && !arg.starts_with("--")
+                        && arg
+                            .as_bytes()
+                            .get(1..)
+                            .is_some_and(|bs| bs.contains(&b'x') || bs.contains(&b'C')))
+                    || (j == start && !arg.starts_with('-') && arg.as_bytes().contains(&b'x')) =>
+            {
+                *opaque_write = true;
+            }
+            _ => {}
+        }
+        j = j.saturating_add(1);
+    }
+    j
 }
 
 fn is_shell_operator(tok: &str) -> bool {
@@ -3950,16 +4321,19 @@ pub fn scan_shell_suppressions(command: &str) -> SuppressionReport {
             || lower.contains("--no-gpg-sign")
             || compact.contains("commit.gpgsign=false")
             || compact.contains("tag.gpgsign=false")
+            || compact.contains("core.hookspath=")
             || compact.contains("husky=0")
             || compact.contains("skip_hooks=1")
             || lower.contains("[skip ci]")
-            || lower.contains("[ci skip]");
+            || lower.contains("[ci skip]")
+            || has_git_commit_short_no_verify(&split_shell_tokens(view));
         if git_bypass {
             rep.mask |= suppression_bits::GIT_HOOK_BYPASS;
             rep.hits = rep.hits.saturating_add(1);
         }
 
         let mentions_verifier = lower.contains("cargo test")
+            || lower.contains("cargo nextest")
             || lower.contains("cargo clippy")
             || lower.contains("pytest")
             || lower.contains("npm test")
@@ -3976,9 +4350,13 @@ pub fn scan_shell_suppressions(command: &str) -> SuppressionReport {
         let masks_exit = lower.contains("|| true")
             || lower.contains("|| :")
             || lower.contains("; true")
+            || lower.contains("|| exit 0")
+            || lower.contains("; exit 0")
             || compact.contains("||true")
             || compact.contains("||:")
-            || compact.contains(";true");
+            || compact.contains(";true")
+            || compact.contains("||exit0")
+            || compact.contains(";exit0");
         if mentions_verifier && masks_exit {
             rep.mask |= suppression_bits::TEST_EXIT_MASKING;
             rep.hits = rep.hits.saturating_add(1);
@@ -3991,6 +4369,52 @@ pub fn scan_shell_suppressions(command: &str) -> SuppressionReport {
     }
 
     rep
+}
+
+/// Detect `git commit -n` (or short-flag cluster containing `n`, e.g. `-an` / `-nm`)
+/// which is Git's short alias for `--no-verify`.
+fn has_git_commit_short_no_verify(tokens: &[String]) -> bool {
+    let mut i = 0_usize;
+    while let Some(tok) = tokens.get(i) {
+        if command_basename(tok).eq_ignore_ascii_case("git") {
+            let mut j = i.saturating_add(1);
+            while let Some(arg) = tokens.get(j) {
+                if is_shell_operator(arg) {
+                    break;
+                }
+                if arg.starts_with('-') {
+                    if matches!(arg.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree") {
+                        j = j.saturating_add(1);
+                    }
+                    j = j.saturating_add(1);
+                    continue;
+                }
+                if arg.eq_ignore_ascii_case("commit") {
+                    let mut k = j.saturating_add(1);
+                    while let Some(carg) = tokens.get(k) {
+                        if is_shell_operator(carg) || carg == "--" {
+                            break;
+                        }
+                        if matches!(carg.as_str(), "-m" | "-F" | "-C" | "-c" | "-t" | "-u") {
+                            k = k.saturating_add(2);
+                            continue;
+                        }
+                        if carg.starts_with('-')
+                            && !carg.starts_with("--")
+                            && carg.len() > 1
+                            && carg.as_bytes().get(1..).is_some_and(|b| b.contains(&b'n'))
+                        {
+                            return true;
+                        }
+                        k = k.saturating_add(1);
+                    }
+                }
+                break;
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    false
 }
 
 fn has_scanner_suppression(lower: &str, compact: &str) -> bool {
@@ -4009,8 +4433,13 @@ fn has_scanner_suppression(lower: &str, compact: &str) -> bool {
         || compact.contains("//nolint")
         || lower.contains("# noqa")
         || compact.contains("#noqa")
+        || lower.contains("# type: ignore")
+        || compact.contains("#type:ignore")
+        || lower.contains("# pylint: disable")
+        || compact.contains("#pylint:disable")
         || lower.contains("eslint-disable")
         || lower.contains("@ts-ignore")
+        || lower.contains("@ts-expect-error")
         || lower.contains("@ts-nocheck")
         || lower.contains("bandit: skip")
         || lower.contains("semgrep: ignore")
@@ -4050,6 +4479,35 @@ mod tests {
             ScopeVerdict::Allowed
         );
         assert_eq!(policy.check_path("Cargo.toml"), ScopeVerdict::Allowed);
+        // Case-sensitive POSIX matching: `SRC/a.rs` does not match `src/**`.
+        assert_eq!(policy.check_path("SRC/a.rs"), ScopeVerdict::OutOfScope);
+        // Absolute paths resolve cleanly against `cwd` while unanchored absolute paths
+        // outside `cwd` never match relative globs (including `**`).
+        assert_eq!(
+            policy.check_path_in_cwd("/tmp/proj/src/a.rs", Some("/tmp/proj")),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_path_in_cwd("/tmp/proj/docs/POLICY.md", Some("/tmp/proj")),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_path_in_cwd("/etc/passwd", Some("/tmp/proj")),
+            ScopeVerdict::OutOfScope
+        );
+        let star_star = ScopePolicy::parse(&["**"]).unwrap();
+        assert_eq!(
+            star_star.check_path("/etc/passwd"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            star_star.check_path_in_cwd("/etc/passwd", Some("/tmp/proj")),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            star_star.check_path_in_cwd("/tmp/proj/src/a.rs", Some("/tmp/proj")),
+            ScopeVerdict::Allowed
+        );
 
         assert_eq!(
             policy.check_path("tests/sub/nested.rs"),
@@ -5078,6 +5536,37 @@ mod tests {
             ),
             ScopeVerdict::Allowed
         );
+        // Additional shell scope mutations (`cd .. && rm`, `git mv`/`reset --hard`/`clean`,
+        // `find -delete`, `xargs rm`, `ln`, `unlink`, `rsync`, `curl -o`, `tar -C`, `perl -e`).
+        for extra_bypass in [
+            "cd .. && rm src/a",
+            "git mv docs/a docs/b",
+            "git reset --hard",
+            "git clean -fdx",
+            "find docs -delete",
+            "echo docs/POLICY.md | xargs rm",
+            "ln -sf docs/a docs/b",
+            "unlink docs/POLICY.md",
+            "rsync src/a docs/b",
+            "curl -o docs/POLICY.md https://example.com",
+            "tar -C docs -xf a.tar",
+            "perl -e 'unlink(\"docs/POLICY.md\")'",
+            "pypy3 -c \"open('docs/POLICY.md','w').write('x')\"",
+        ] {
+            assert_eq!(
+                policy.check_shell_command(extra_bypass),
+                ScopeVerdict::OutOfScope,
+                "expected OutOfScope for: {extra_bypass}"
+            );
+        }
+        assert_eq!(
+            policy.check_shell_command("git clean -n"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("echo foo | xargs grep bar"),
+            ScopeVerdict::Allowed
+        );
         // `**` only matches multiple segments when it is a whole path segment.
         assert!(!glob_match("src**", "src/secret"));
         assert!(glob_match("src/**", "src/secret"));
@@ -5112,5 +5601,26 @@ mod tests {
 
         let shell_mask = scan_shell_suppressions("pytest tests/ || true");
         assert_ne!(shell_mask.mask & suppression_bits::TEST_EXIT_MASKING, 0);
+
+        // Additional suppression coverage (`type: ignore`, `@ts-expect-error`,
+        // `pylint: disable`, `git commit -n`, `core.hooksPath`, `|| exit 0`, `cargo nextest`).
+        assert!(scan_code_suppressions("+x = 1  # type: ignore\n", true).flagged());
+        assert!(scan_code_suppressions("+// @ts-expect-error\n", true).flagged());
+        assert!(scan_code_suppressions("+# pylint: disable=all\n", true).flagged());
+        assert_ne!(
+            scan_shell_suppressions("git commit -n -m wip").mask
+                & suppression_bits::GIT_HOOK_BYPASS,
+            0
+        );
+        assert_ne!(
+            scan_shell_suppressions("git -c core.hooksPath=/dev/null commit -m wip").mask
+                & suppression_bits::GIT_HOOK_BYPASS,
+            0
+        );
+        assert_ne!(
+            scan_shell_suppressions("cargo nextest run || exit 0").mask
+                & suppression_bits::TEST_EXIT_MASKING,
+            0
+        );
     }
 }
