@@ -163,7 +163,13 @@ impl ScopePolicy {
         }
         let mut targets = Vec::new();
         let mut opaque_write = false;
-        extract_shell_write_targets_depth(&decoded.value, 0, &mut targets, &mut opaque_write);
+        extract_shell_write_targets_depth(
+            &decoded.value,
+            0,
+            false,
+            &mut targets,
+            &mut opaque_write,
+        );
         if decoded.value.contains("+++ ")
             || decoded.value.contains("*** Update File:")
             || decoded.value.contains("*** Add File:")
@@ -1557,42 +1563,97 @@ fn strip_posix_line_continuations(s: &str) -> String {
     out
 }
 
-fn matches_stdin_or_fd_segments(segs: &[&str]) -> bool {
+fn is_proc_who(seg: &str) -> bool {
+    seg == "self"
+        || seg == "thread-self"
+        || (!seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn has_shell_glob_or_brace(seg: &str) -> bool {
+    seg.bytes()
+        .any(|b| matches!(b, b'{' | b'}' | b'*' | b'?' | b'[' | b']'))
+}
+
+fn matches_stdin_or_fd_segments(mut segs: &[&str]) -> bool {
+    // Unwrap repeated `/proc/{self,thread-self,<pid>}/root` root-symlink loops.
+    while let ["proc", who, "root", rest @ ..] = segs
+        && is_proc_who(who)
+    {
+        segs = rest;
+    }
     match segs {
         ["dev", "stdin"] | ["dev", "fd", ..] => true,
-        ["proc", who, "fd", ..] => {
-            *who == "self"
-                || *who == "thread-self"
-                || (!who.is_empty() && who.bytes().all(|b| b.is_ascii_digit()))
-        }
+        ["dev", next, ..] if has_shell_glob_or_brace(next) => true,
+        ["proc", who, "fd", ..] if is_proc_who(who) => true,
+        ["proc", ..] if segs.iter().any(|s| has_shell_glob_or_brace(s)) => true,
         _ => false,
     }
 }
 
 /// True iff `path` lexically resolves to stdin or an fd path (`/dev/stdin`,
-/// `/dev/fd/*`, `/proc/{self,thread-self,<pid>}/fd/*`), collapsing repeated
-/// slashes, `.`, and `..` (including relative `../../dev/stdin` traversals).
+/// `/dev/fd/*`, `/proc/{self,thread-self,<pid>}/fd/*`, `/proc/*/root/...`,
+/// relative `dev/stdin` / `../../dev/stdin`, or `/dev`/`/proc` brace/glob forms).
 fn is_stdin_or_fd_path(path: &str) -> bool {
     let lowered = path.to_ascii_lowercase().replace('\\', "/");
-    let is_abs = lowered.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
-    let mut had_parent_escape = false;
     for seg in lowered.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
         if seg == ".." {
-            if parts.pop().is_none() && !is_abs {
-                had_parent_escape = true;
-            }
+            let _ = parts.pop();
             continue;
         }
         parts.push(seg);
     }
-    if is_abs {
-        return matches_stdin_or_fd_segments(&parts);
+    matches_stdin_or_fd_segments(&parts)
+}
+
+/// True iff `tokens[j]` is a non-`/dev/null` input redirection (`<<`, `<<-`,
+/// `<<<`, `<&`, or `< target` where `target != "/dev/null"`).
+fn is_non_dev_null_input_redirect(tokens: &[String], j: usize) -> bool {
+    let Some(tok) = tokens.get(j).map(String::as_str) else {
+        return false;
+    };
+    let Some(after) = strip_input_redirect_prefix(tok) else {
+        return false;
+    };
+    if tok.contains("<<") || tok.contains("<&") {
+        return true;
     }
-    had_parent_escape && matches_stdin_or_fd_segments(&parts)
+    let target = if after.is_empty() {
+        tokens.get(j.saturating_add(1)).map_or("", String::as_str)
+    } else {
+        after
+    };
+    target != "/dev/null"
+}
+
+/// Scan the remainder of a simple command (up to the next shell operator) to
+/// capture any trailing output redirects into `out` and report whether any
+/// trailing non-`/dev/null` input redirection (`<<<`, `<<`, `< file`) was seen.
+fn scan_trailing_cmd_redirects(
+    tokens: &[String],
+    start: usize,
+    mut out: Option<&mut Vec<String>>,
+) -> (usize, bool) {
+    let mut j = start;
+    let mut saw_input = false;
+    while let Some(arg_str) = tokens.get(j) {
+        let arg = arg_str.as_str();
+        if is_shell_operator(arg) {
+            break;
+        }
+        if is_non_dev_null_input_redirect(tokens, j) {
+            saw_input = true;
+        }
+        if let Some(after_redir) = skip_mid_command_redirect(tokens, j, out.as_deref_mut()) {
+            j = after_redir;
+            continue;
+        }
+        j = j.saturating_add(1);
+    }
+    (j, saw_input)
 }
 
 /// Extract unescaped `$(...)` and `` `...` `` command substitutions appearing
@@ -1664,20 +1725,22 @@ fn extract_double_quoted_substitutions(raw_command: &str) -> Vec<String> {
 /// implementing bash's actual option grammar: `-c` sets a boolean flag so the
 /// first non-option operand after ALL options (`-O`/`+O`, `-o`/`+o`,
 /// `--rcfile`, `--init-file`, `--`, `-`, etc.) is the command string; unknown
-/// options or stdin-script execution (`-s`, piped `| bash`, `bash <<< ...`)
-/// fail closed via `*opaque_write = true`.
+/// options or stdin-fed execution (`-s`, piped `|`/`|&`, non-`/dev/null` input
+/// redirection without `-c`, or `/dev/stdin`/`/proc/*/fd/*` target) fail
+/// closed via `*opaque_write = true`.
+///
+/// Returns `(c_script, next_index, stdin_fed_to_c_script)`.
 fn parse_shell_invocation(
     tokens: &[String],
     start: usize,
-    piped_in: bool,
+    stdin_fed_in: bool,
     mut out: Option<&mut Vec<String>>,
     opaque_write: &mut bool,
-) -> (Option<String>, usize) {
+) -> (Option<String>, usize, bool) {
     let mut j = start;
     let mut seen_c = false;
     let mut seen_s = false;
-    let mut had_input_redir = piped_in;
-    let mut has_script_file = false;
+    let mut had_input_redir = stdin_fed_in;
     let mut end_opts = false;
     let mut c_script = None;
     while let Some(arg_str) = tokens.get(j) {
@@ -1688,7 +1751,7 @@ fn parse_shell_invocation(
             }
             break;
         }
-        if strip_input_redirect_prefix(arg).is_some() {
+        if is_non_dev_null_input_redirect(tokens, j) {
             had_input_redir = true;
         }
         if let Some(after_redir) = skip_mid_command_redirect(tokens, j, out.as_deref_mut()) {
@@ -1751,35 +1814,34 @@ fn parse_shell_invocation(
         }
         if seen_c {
             c_script = Some(String::from(arg));
-            j = j.saturating_add(1);
         } else if is_stdin_or_fd_path(arg) {
             *opaque_write = true;
-        } else {
-            has_script_file = true;
         }
+        let (next_j, trailing_input) =
+            scan_trailing_cmd_redirects(tokens, j.saturating_add(1), out.as_deref_mut());
+        had_input_redir |= trailing_input;
+        j = next_j;
         break;
     }
-    if (seen_c && c_script.is_none())
-        || (!seen_c && (seen_s || (had_input_redir && !has_script_file)))
-    {
+    if (seen_c && c_script.is_none()) || (!seen_c && (seen_s || had_input_redir)) {
         *opaque_write = true;
     }
-    (c_script, j)
+    (c_script, j, had_input_redir)
 }
 
 /// Parse a `python` / `python3` invocation using an explicit option allowlist;
-/// unknown options or stdin execution (`-`, `| python3`, `python3 <<< ...`)
-/// fail closed via `*opaque_write = true`.
+/// unknown options or stdin-fed execution without `-c` / `-m` (`-`, `| python3`,
+/// non-`/dev/null` input redirection, or `/dev/stdin`/`/proc/*/fd/*`) fail
+/// closed via `*opaque_write = true`.
 fn parse_python_invocation(
     tokens: &[String],
     start: usize,
-    piped_in: bool,
+    stdin_fed_in: bool,
     out: &mut Vec<String>,
     opaque_write: &mut bool,
 ) -> usize {
     let mut j = start;
-    let mut had_input_redir = piped_in;
-    let mut has_target = false;
+    let mut had_input_redir = stdin_fed_in;
     while let Some(arg_str) = tokens.get(j) {
         let arg = arg_str.as_str();
         if is_shell_operator(arg) {
@@ -1788,7 +1850,7 @@ fn parse_python_invocation(
             }
             break;
         }
-        if strip_input_redirect_prefix(arg).is_some() {
+        if is_non_dev_null_input_redirect(tokens, j) {
             had_input_redir = true;
         }
         if let Some(after_redir) = skip_mid_command_redirect(tokens, j, Some(out)) {
@@ -1863,10 +1925,13 @@ fn parse_python_invocation(
         if is_stdin_or_fd_path(arg) {
             *opaque_write = true;
         }
-        has_target = true;
+        let (next_j, trailing_input) =
+            scan_trailing_cmd_redirects(tokens, j.saturating_add(1), Some(out));
+        had_input_redir |= trailing_input;
+        j = next_j;
         break;
     }
-    if !has_target && had_input_redir {
+    if had_input_redir {
         *opaque_write = true;
     }
     j
@@ -1947,7 +2012,7 @@ fn extract_nested_c_scripts(command: &str, depth: usize, out: &mut Vec<String>) 
                 "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh"
             )
         {
-            let (nested_opt, next_cur) = parse_shell_invocation(
+            let (nested_opt, next_cur, _) = parse_shell_invocation(
                 &tokens,
                 idx.saturating_add(1),
                 false,
@@ -1976,6 +2041,7 @@ fn extract_nested_c_scripts(command: &str, depth: usize, out: &mut Vec<String>) 
 fn extract_shell_write_targets_depth(
     command: &str,
     depth: usize,
+    inherited_stdin: bool,
     out: &mut Vec<String>,
     opaque_write: &mut bool,
 ) {
@@ -1983,22 +2049,33 @@ fn extract_shell_write_targets_depth(
         if depth >= MAX_SHELL_NEST_DEPTH {
             out.push(String::new());
         } else {
-            extract_shell_write_targets_depth(&dq_sub, depth.saturating_add(1), out, opaque_write);
+            extract_shell_write_targets_depth(
+                &dq_sub,
+                depth.saturating_add(1),
+                false,
+                out,
+                opaque_write,
+            );
         }
     }
     let tokens = split_shell_tokens(command);
     let mut idx = 0_usize;
     let mut at_cmd_pos = true;
     let mut piped_in = false;
+    let mut cmd_has_input = false;
     while let Some(tok_str) = tokens.get(idx) {
         let tok = tok_str.as_str();
         if is_shell_operator(tok) {
             at_cmd_pos = true;
             piped_in = matches!(tok, "|" | "|&");
+            cmd_has_input = false;
             idx = idx.saturating_add(1);
             continue;
         }
         // Redirections (output, read-write, or leading input) preserve `at_cmd_pos`.
+        if is_non_dev_null_input_redirect(&tokens, idx) {
+            cmd_has_input = true;
+        }
         if let Some(after_redir) = skip_mid_command_redirect(&tokens, idx, Some(out)) {
             idx = after_redir;
             continue;
@@ -2008,6 +2085,7 @@ fn extract_shell_write_targets_depth(
             if let Some(next_idx) =
                 skip_command_prefix(&tokens, idx, &mut split_cmds, opaque_write, Some(out))
             {
+                let nested_stdin = inherited_stdin || piped_in || cmd_has_input;
                 for nested in split_cmds {
                     if depth >= MAX_SHELL_NEST_DEPTH {
                         out.push(String::new());
@@ -2015,6 +2093,7 @@ fn extract_shell_write_targets_depth(
                         extract_shell_write_targets_depth(
                             &nested,
                             depth.saturating_add(1),
+                            nested_stdin,
                             out,
                             opaque_write,
                         );
@@ -2258,23 +2337,28 @@ fn extract_shell_write_targets_depth(
             }
             if !parts.is_empty() {
                 let joined = parts.join(" ");
+                let nested_stdin = inherited_stdin || piped_in || cmd_has_input;
                 if depth >= MAX_SHELL_NEST_DEPTH {
                     out.push(String::new());
                 } else {
                     extract_shell_write_targets_depth(
                         &joined,
                         depth.saturating_add(1),
+                        nested_stdin,
                         out,
                         opaque_write,
                     );
                 }
             }
+            piped_in = false;
+            cmd_has_input = false;
             idx = j;
             continue;
         }
         if verb_is_start && matches!(lower.as_str(), "source" | ".") {
             let mut j = idx.saturating_add(1);
             let mut target_opt: Option<&str> = None;
+            let mut had_input = inherited_stdin || piped_in || cmd_has_input;
             while let Some(arg_str) = tokens.get(j) {
                 let arg = arg_str.as_str();
                 if is_shell_operator(arg) {
@@ -2282,6 +2366,9 @@ fn extract_shell_write_targets_depth(
                         *opaque_write = true;
                     }
                     break;
+                }
+                if is_non_dev_null_input_redirect(&tokens, j) {
+                    had_input = true;
                 }
                 if let Some(after_redir) = skip_mid_command_redirect(&tokens, j, Some(out)) {
                     j = after_redir;
@@ -2292,13 +2379,17 @@ fn extract_shell_write_targets_depth(
                     continue;
                 }
                 target_opt = Some(arg);
-                j = j.saturating_add(1);
+                let (next_j, trailing_input) =
+                    scan_trailing_cmd_redirects(&tokens, j.saturating_add(1), Some(out));
+                had_input |= trailing_input;
+                j = next_j;
                 break;
             }
-            if piped_in || target_opt.is_none_or(is_stdin_or_fd_path) {
+            if had_input || target_opt.is_none_or(is_stdin_or_fd_path) {
                 *opaque_write = true;
             }
             piped_in = false;
+            cmd_has_input = false;
             idx = j;
             continue;
         }
@@ -2308,14 +2399,15 @@ fn extract_shell_write_targets_depth(
                 "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh"
             )
         {
-            let (nested_opt, next_idx) = parse_shell_invocation(
+            let (nested_opt, next_idx, nested_stdin) = parse_shell_invocation(
                 &tokens,
                 idx.saturating_add(1),
-                piped_in,
+                inherited_stdin || piped_in || cmd_has_input,
                 Some(out),
                 opaque_write,
             );
             piped_in = false;
+            cmd_has_input = false;
             if let Some(nested) = nested_opt {
                 if depth >= MAX_SHELL_NEST_DEPTH {
                     out.push(String::new());
@@ -2323,6 +2415,7 @@ fn extract_shell_write_targets_depth(
                     extract_shell_write_targets_depth(
                         &nested,
                         depth.saturating_add(1),
+                        nested_stdin,
                         out,
                         opaque_write,
                     );
@@ -2337,15 +2430,17 @@ fn extract_shell_write_targets_depth(
             let next_idx = parse_python_invocation(
                 &tokens,
                 idx.saturating_add(1),
-                piped_in,
+                inherited_stdin || piped_in || cmd_has_input,
                 out,
                 opaque_write,
             );
             piped_in = false;
+            cmd_has_input = false;
             idx = next_idx;
             continue;
         }
         piped_in = false;
+        cmd_has_input = false;
         idx = idx.saturating_add(1);
     }
 }
@@ -3690,6 +3785,45 @@ mod tests {
         assert_eq!(
             policy.check_shell_command(". /dev/./stdin <<< 'rm docs/POLICY.md'"),
             ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo 'rm docs/POLICY.md' | bash /proc/self/root/dev/stdin"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(
+                "echo \"open('docs/POLICY.md','w')\" | python3 /proc/self/root/dev/stdin"
+            ),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("source /proc/self/root/dev/stdin <<< 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo 'rm docs/POLICY.md' | bash /dev/std{in,}"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy
+                .check_shell_command("echo 'rm docs/POLICY.md' | bash -c 'cd / && bash dev/stdin'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("cd / && echo 'rm docs/POLICY.md' | bash dev/stdin"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("source /tmp/any_symlink <<< 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("sh scripts/check.sh < /dev/null"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("cat src/data.json | python3 -m json.tool"),
+            ScopeVerdict::Allowed
         );
         assert_eq!(
             policy.check_shell_command("source .venv/bin/activate && cargo test"),
