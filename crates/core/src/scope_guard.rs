@@ -1461,11 +1461,80 @@ fn scan_dq_backtick(command: &str, start: usize, out: &mut Vec<String>) -> usize
     j
 }
 
+/// Remove POSIX/bash line continuations (`\<LF>` and `\<CR><LF>`) in unquoted
+/// and double-quoted contexts while preserving single-quoted `'...'` and
+/// ANSI-C `$'...'` literals verbatim.
+fn strip_posix_line_continuations(s: &str) -> String {
+    if !s.contains('\\') {
+        return String::from(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut in_single = false;
+    let mut in_ansi_c = false;
+    let mut in_double = false;
+    while let Some(c) = chars.next() {
+        if in_single {
+            if in_ansi_c && c == '\\' {
+                out.push(c);
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+                continue;
+            }
+            if c == '\'' {
+                in_single = false;
+                in_ansi_c = false;
+            }
+            out.push(c);
+            continue;
+        }
+        if c == '\\' {
+            match chars.peek() {
+                Some(&'\n') => {
+                    let _ = chars.next();
+                    continue;
+                }
+                Some(&'\r') => {
+                    let _ = chars.next();
+                    if chars.peek() == Some(&'\n') {
+                        let _ = chars.next();
+                        continue;
+                    }
+                    out.push('\\');
+                    out.push('\r');
+                    continue;
+                }
+                _ => {
+                    out.push('\\');
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                    continue;
+                }
+            }
+        }
+        if !in_double && c == '\'' {
+            in_single = true;
+            in_ansi_c = out.ends_with('$');
+            out.push(c);
+            continue;
+        }
+        if c == '"' {
+            in_double = !in_double;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Extract unescaped `$(...)` and `` `...` `` command substitutions appearing
 /// inside double-quoted shell strings (`"..."`), respecting single-quoted
 /// literals (`'...'`), ANSI-C `$'...'` literals (where `\'` stays inside), and
 /// `\` escapes.
-fn extract_double_quoted_substitutions(command: &str) -> Vec<String> {
+fn extract_double_quoted_substitutions(raw_command: &str) -> Vec<String> {
+    let normalized = strip_posix_line_continuations(raw_command);
+    let command = normalized.as_str();
     let mut out = Vec::new();
     let bytes = command.as_bytes();
     let mut i = 0_usize;
@@ -1853,7 +1922,7 @@ fn extract_shell_write_targets_depth(
         let tok = tok_str.as_str();
         if is_shell_operator(tok) {
             at_cmd_pos = true;
-            piped_in = tok == "|";
+            piped_in = matches!(tok, "|" | "|&");
             idx = idx.saturating_add(1);
             continue;
         }
@@ -2180,7 +2249,7 @@ fn extract_shell_write_targets_depth(
 }
 
 fn is_shell_operator(tok: &str) -> bool {
-    matches!(tok, ";" | "|" | "||" | "&&" | "&" | "(" | ")" | "`")
+    matches!(tok, ";" | "|" | "|&" | "||" | "&&" | "&" | "(" | ")" | "`")
 }
 
 /// True iff `tok` is a POSIX/bash fd duplication target (`-`, `1`, `2`, `1-`).
@@ -2419,25 +2488,18 @@ fn parse_ansi_c_quoted(chars: &mut core::iter::Peekable<core::str::Chars<'_>>, c
     }
 }
 
-fn split_shell_tokens(s: &str) -> Vec<String> {
+fn split_shell_tokens(raw: &str) -> Vec<String> {
+    let normalized = strip_posix_line_continuations(raw);
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
-    let mut chars = s.chars().peekable();
+    let mut chars = normalized.chars().peekable();
     while let Some(c) = chars.next() {
         if let Some(q) = quote {
             if c == q {
                 quote = None;
             } else if c == '\\' && q == '"' {
                 if let Some(next) = chars.next() {
-                    // POSIX double-quote line continuation (`\<LF>` / `\<CR><LF>`): drop both.
-                    if next == '\n' {
-                        continue;
-                    }
-                    if next == '\r' && chars.peek() == Some(&'\n') {
-                        let _ = chars.next();
-                        continue;
-                    }
                     // POSIX double-quote rule: `\` only escapes `"`, `\`, `$`, `` ` ``.
                     if !matches!(next, '"' | '\\' | '$' | '`') {
                         cur.push('\\');
@@ -2461,14 +2523,6 @@ fn split_shell_tokens(s: &str) -> Vec<String> {
             }
             '\\' => {
                 if let Some(next) = chars.next() {
-                    // POSIX unquoted line continuation (`\<LF>` / `\<CR><LF>`): join word.
-                    if next == '\n' {
-                        continue;
-                    }
-                    if next == '\r' && chars.peek() == Some(&'\n') {
-                        let _ = chars.next();
-                        continue;
-                    }
                     cur.push(next);
                 }
             }
@@ -2497,18 +2551,29 @@ fn split_shell_tokens(s: &str) -> Vec<String> {
                 }
                 cur.push('&');
             }
-            '|' | '&' => {
+            '|' => {
                 if !cur.is_empty() {
                     tokens.push(core::mem::take(&mut cur));
                 }
-                if chars.peek() == Some(&c) {
+                if let Some(&next @ ('|' | '&')) = chars.peek() {
                     let _ = chars.next();
                     let mut op = String::with_capacity(2);
-                    op.push(c);
-                    op.push(c);
+                    op.push('|');
+                    op.push(next);
                     tokens.push(op);
                 } else {
-                    tokens.push(String::from(c));
+                    tokens.push(String::from("|"));
+                }
+            }
+            '&' => {
+                if !cur.is_empty() {
+                    tokens.push(core::mem::take(&mut cur));
+                }
+                if chars.peek() == Some(&'&') {
+                    let _ = chars.next();
+                    tokens.push(String::from("&&"));
+                } else {
+                    tokens.push(String::from("&"));
                 }
             }
             _ => cur.push(c),
@@ -3418,6 +3483,36 @@ mod tests {
         assert_eq!(
             policy.check_shell_command("echo \"open('docs/POLICY.md','w')\" | python3"),
             ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("$\\\n'rm' docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("bash -c $\\\n'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("$\\\n\"rm\" docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo \"$\\\n(rm docs/POLICY.md)\""),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo 'rm docs/POLICY.md' |& bash"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(
+                "echo \"open('docs/POLICY.md','w').write('gone')\" |& python3"
+            ),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("cargo test |& tee src/test.log"),
+            ScopeVerdict::Allowed
         );
         assert_eq!(
             policy.check_shell_command("printf $'hello\\nworld'"),
