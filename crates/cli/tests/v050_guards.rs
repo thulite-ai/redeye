@@ -1200,5 +1200,71 @@ fn pre_tool_use_blocks_multiedit_suppressions_and_hardened_shell_scope_evasions(
         );
     }
 
+    // Symlinked ancestor above `cwd` (such as macOS `/tmp -> /private/tmp`) must NOT
+    // false-block valid in-scope writes, while a symlink INSIDE `cwd` must STILL hard-deny.
+    #[cfg(unix)]
+    {
+        let real_root = home.join("real_root");
+        let real_src = real_root.join("proj").join("src");
+        std::fs::create_dir_all(&real_src).unwrap();
+        let sym_root = home.join("sym_root");
+        std::os::unix::fs::symlink(&real_root, &sym_root).unwrap();
+        let sym_cwd = sym_root.join("proj");
+        let sym_in_scope = sym_cwd.join("src").join("ok.rs");
+        let ev_sym_ok = format!(
+            r#"{{"session_id":"s-sym-anc","cwd":"{}","tool_name":"Write","tool_use_id":"sa1","tool_input":{{"file_path":"{}","content":"fn ok() {{}}\n"}}}}"#,
+            sym_cwd.display(),
+            sym_in_scope.display(),
+        );
+        let out_sym_ok = run_redeye(
+            &home,
+            &[
+                "hook",
+                "claude-code",
+                "pre-tool-use",
+                "--mode",
+                "enforce",
+                "--allowed-scope",
+                "src/**",
+            ],
+            &ev_sym_ok,
+        );
+        assert!(out_sym_ok.status.success());
+        let sym_ok_stdout = String::from_utf8_lossy(&out_sym_ok.stdout);
+        assert!(
+            !sym_ok_stdout.contains("\"permissionDecision\":\"deny\""),
+            "symlinked ancestor above cwd must not false-deny in-scope write, got: {sym_ok_stdout}"
+        );
+
+        let evil_link = real_src.join("evil_link.rs");
+        std::os::unix::fs::symlink("/etc/hosts", &evil_link).unwrap();
+        let sym_evil = sym_cwd.join("src").join("evil_link.rs");
+        let ev_sym_bad = format!(
+            r#"{{"session_id":"s-sym-in","cwd":"{}","tool_name":"Write","tool_use_id":"sa2","tool_input":{{"file_path":"{}","content":"pwn\n"}}}}"#,
+            sym_cwd.display(),
+            sym_evil.display(),
+        );
+        let out_sym_bad = run_redeye(
+            &home,
+            &[
+                "hook",
+                "claude-code",
+                "pre-tool-use",
+                "--mode",
+                "enforce",
+                "--allowed-scope",
+                "src/**",
+            ],
+            &ev_sym_bad,
+        );
+        assert!(out_sym_bad.status.success());
+        let sym_bad_stdout = String::from_utf8_lossy(&out_sym_bad.stdout);
+        assert!(
+            sym_bad_stdout.contains("\"permissionDecision\":\"deny\"")
+                && sym_bad_stdout.contains("symlink component"),
+            "symlink inside cwd must hard-deny, got: {sym_bad_stdout}"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&home);
 }

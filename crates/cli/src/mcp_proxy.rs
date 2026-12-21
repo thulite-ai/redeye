@@ -2149,9 +2149,11 @@ fn is_patch_or_command_key(key: &str) -> bool {
 }
 
 /// Classify one candidate write path against `memory_guard` and inspect every
-/// existing component on disk without following symbolic links.
+/// existing component beneath `cwd` (or from root when `cwd` is absent) without
+/// following symbolic links.
 fn inspect_write_path_candidate(
     candidate: &str,
+    cwd: Option<&str>,
     protected_tag: &mut Option<String>,
 ) -> Result<(), &'static str> {
     match classify_protected_path(candidate) {
@@ -2160,7 +2162,7 @@ fn inspect_write_path_candidate(
             if norm.kind == MemoryTargetKind::RootEscape {
                 return Err("write path lexically escapes workspace root");
             }
-            if has_symlink_component(candidate) {
+            if has_symlink_component_in_cwd(candidate, cwd) {
                 return Err("symlink component on write path refused by memory shield");
             }
             if matches!(
@@ -2183,6 +2185,7 @@ fn detect_memory_shield_target(
     full_tool: &str,
     selected_effects: &[Name],
     raw_args: Option<&Value>,
+    cwd: Option<&str>,
 ) -> MemoryTargetDetection {
     // 1. Closed MCP persistent-memory tool stem list (screened even with no path).
     if is_protected_memory_tool(full_tool) {
@@ -2249,7 +2252,9 @@ fn detect_memory_shield_target(
                     } else {
                         raw_candidate
                     };
-                    if let Err(why) = inspect_write_path_candidate(candidate, &mut protected_tag) {
+                    if let Err(why) =
+                        inspect_write_path_candidate(candidate, cwd, &mut protected_tag)
+                    {
                         return MemoryTargetDetection::HardDeny(why);
                     }
                 }
@@ -2277,7 +2282,9 @@ fn detect_memory_shield_target(
                 }
                 Ok(extracted) if !extracted.is_empty() => {
                     for target in &extracted {
-                        if let Err(why) = inspect_write_path_candidate(target, &mut protected_tag) {
+                        if let Err(why) =
+                            inspect_write_path_candidate(target, cwd, &mut protected_tag)
+                        {
                             return MemoryTargetDetection::HardDeny(why);
                         }
                     }
@@ -2328,6 +2335,7 @@ pub(crate) fn call_needs_memory_shield_model(
     policy: &PolicyIr,
     full_tool: &str,
     raw_args: Option<&Value>,
+    cwd: Option<&str>,
 ) -> bool {
     let owned_args: Vec<(String, OwnedArg)> = raw_args
         .and_then(Value::as_object)
@@ -2352,7 +2360,7 @@ pub(crate) fn call_needs_memory_shield_model(
         _ => &[],
     };
     matches!(
-        detect_memory_shield_target(full_tool, selected_effects, raw_args),
+        detect_memory_shield_target(full_tool, selected_effects, raw_args, cwd),
         MemoryTargetDetection::Protected { .. }
     )
 }
@@ -2582,17 +2590,21 @@ impl ProxySession {
         raw_args: Option<&Value>,
         inspector: &TextInspector,
     ) -> MemoryShieldVerdict {
-        let (target_tag, payloads) =
-            match detect_memory_shield_target(full_tool, selected_effects, raw_args) {
-                MemoryTargetDetection::NotProtected => return MemoryShieldVerdict::AllowOrKeep,
-                MemoryTargetDetection::HardDeny(detail) => {
-                    return MemoryShieldVerdict::Deny { detail };
-                }
-                MemoryTargetDetection::Protected {
-                    target_tag,
-                    payloads,
-                } => (target_tag, payloads),
-            };
+        let (target_tag, payloads) = match detect_memory_shield_target(
+            full_tool,
+            selected_effects,
+            raw_args,
+            self.guards.cwd.as_deref(),
+        ) {
+            MemoryTargetDetection::NotProtected => return MemoryShieldVerdict::AllowOrKeep,
+            MemoryTargetDetection::HardDeny(detail) => {
+                return MemoryShieldVerdict::Deny { detail };
+            }
+            MemoryTargetDetection::Protected {
+                target_tag,
+                payloads,
+            } => (target_tag, payloads),
+        };
 
         // `--no-model` in enforce denies protected writes instead of skipping the screen.
         if !self.model_used {

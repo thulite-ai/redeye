@@ -3104,11 +3104,16 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 .get("tool_input")
                 .cloned()
                 .unwrap_or(Value::Object(Vec::new()));
+            let event_cwd_pre = event
+                .get("cwd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
             let full_tool_for_shield = format!("mcp/{server_name}/{tool_leaf}");
             let needs_mem_model = mcp_proxy::call_needs_memory_shield_model(
                 &policy_ir,
                 &full_tool_for_shield,
                 Some(&tool_input),
+                event_cwd_pre,
             );
             let pre_active_profile = profile.unwrap_or(if mode == ProxyMode::Enforce {
                 OperatingProfile::Balanced
