@@ -536,8 +536,12 @@ fn extract_git_write_targets(
     let mut cur = start;
     while let Some(arg_str) = tokens.get(cur) {
         let arg = arg_str.as_str();
-        if is_shell_operator(arg) || strip_redirect_prefix(arg).is_some() {
+        if is_shell_operator(arg) {
             break;
+        }
+        if let Some(next_cur) = skip_mid_command_redirect(tokens, cur, Some(out)) {
+            cur = next_cur;
+            continue;
         }
         if arg.starts_with('-') {
             if matches!(arg, "-C" | "-c" | "--git-dir" | "--work-tree") {
@@ -554,8 +558,12 @@ fn extract_git_write_targets(
             let mut sub_idx = cur.saturating_add(1);
             while let Some(sub_arg_str) = tokens.get(sub_idx) {
                 let sub_arg = sub_arg_str.as_str();
-                if is_shell_operator(sub_arg) || strip_redirect_prefix(sub_arg).is_some() {
+                if is_shell_operator(sub_arg) {
                     break;
+                }
+                if let Some(next_sub) = skip_mid_command_redirect(tokens, sub_idx, Some(out)) {
+                    sub_idx = next_sub;
+                    continue;
                 }
                 if sub_arg == "--" {
                     after_sep = true;
@@ -632,17 +640,11 @@ fn extract_patch_write_targets(
     let mut local_targets = Vec::new();
     while let Some(arg_str) = tokens.get(cur) {
         let arg = arg_str.as_str();
-        if is_shell_operator(arg) || strip_redirect_prefix(arg).is_some() {
+        if is_shell_operator(arg) {
             break;
         }
-        // Skip input redirections (`< file`, `<file`, `<<EOF`, `<<<str`) so
-        // the patch input file is never mistaken for `origfile`.
-        if arg == "<" || arg == "<<" || arg == "<<<" {
-            cur = cur.saturating_add(2);
-            continue;
-        }
-        if arg.starts_with('<') {
-            cur = cur.saturating_add(1);
+        if let Some(next_cur) = skip_mid_command_redirect(tokens, cur, Some(out)) {
+            cur = next_cur;
             continue;
         }
         if !end_of_flags && arg == "--" {
@@ -762,25 +764,81 @@ fn shell_single_quote(tok: &str) -> String {
     out
 }
 
+/// Decode GNU `env -S` / `--split-string` unquoted escape separators (`\_`,
+/// `\t`, `\n`, `\r`, `\f`, `\v`, `\c`) for downstream analysis and report
+/// whether the payload uses ANY GNU `-S` special syntax (`\`, `$`, `#`) that
+/// must fail closed under `--allowed-scope`.
+fn normalize_env_split_payload(payload: &str) -> (String, bool) {
+    let mut out = String::with_capacity(payload.len());
+    let mut has_special = false;
+    let mut quote: Option<char> = None;
+    let mut chars = payload.chars();
+    while let Some(c) = chars.next() {
+        if matches!(c, '$' | '#') {
+            has_special = true;
+        }
+        if let Some(q) = quote {
+            if c == '\\' {
+                has_special = true;
+                out.push(c);
+                if let Some(next) = chars.next() {
+                    if matches!(next, '$' | '#') {
+                        has_special = true;
+                    }
+                    out.push(next);
+                }
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            out.push(c);
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                out.push(c);
+            }
+            '\\' => {
+                has_special = true;
+                match chars.next() {
+                    Some('_' | 't' | 'n' | 'r' | 'f' | 'v') => out.push(' '),
+                    Some('c') | None => break,
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    (out, has_special)
+}
+
 /// Splice a GNU `env -S` / `--split-string` payload with all remaining tokens of
 /// the current simple command (up to the next shell operator) so `env -S "rm"
 /// docs/POLICY.md`, `env -S "git" apply fix.patch`, `env -S "-u FOO" git apply`,
 /// and `env -S "git commit" --no-verify` are all analyzed as one command.
+///
+/// Returns `(next_index_at_operator_or_end, fail_closed_on_env_s_syntax)`.
 fn push_env_split_cmd(
     tokens: &[String],
     after_s: usize,
     payload: &str,
     split_cmds: &mut Vec<String>,
-) -> usize {
+) -> (usize, bool) {
+    let (normalized, has_special) = normalize_env_split_payload(payload);
     let mut spliced = String::from("env ");
-    spliced.push_str(payload);
+    spliced.push_str(&normalized);
     let mut j = after_s;
     while let Some(t) = tokens.get(j) {
         if is_shell_operator(t) {
             break;
         }
         spliced.push(' ');
-        if let Some(after) = strip_redirect_prefix(t) {
+        if let Some((_, after)) = strip_redirect_prefix(t) {
             let prefix_len = t.len().saturating_sub(after.len());
             if let Some(prefix) = t.get(..prefix_len) {
                 spliced.push_str(prefix);
@@ -794,7 +852,7 @@ fn push_env_split_cmd(
         j = j.saturating_add(1);
     }
     split_cmds.push(spliced);
-    j
+    (j, has_special)
 }
 
 /// Outcome of inspecting a single wrapper flag token (`env`, `sudo`, `stdbuf`,
@@ -805,7 +863,7 @@ enum WrapperFlag {
     /// Known flag taking the next token as its value; advance by 2.
     Advance2,
     /// `env -S` / `--split-string` spliced the rest of the simple command; jump to `end`.
-    JumpTo(usize),
+    JumpTo { end: usize, fail_closed: bool },
     /// Unrecognized or directory-changing option: fail closed (`*opaque_write = true`).
     FailClosed { advance: usize },
 }
@@ -819,15 +877,17 @@ fn classify_env_long_flag(
     // GNU coreutils `env -S` / `--split-string` (unique prefix `--s`).
     match match_long_opt_abbrev(arg, "--split-string", "--s") {
         LongOptMatch::Inline(payload) => {
-            let end = push_env_split_cmd(tokens, pos.saturating_add(1), payload, split_cmds);
-            return WrapperFlag::JumpTo(end);
+            let (end, fail_closed) =
+                push_env_split_cmd(tokens, pos.saturating_add(1), payload, split_cmds);
+            return WrapperFlag::JumpTo { end, fail_closed };
         }
         LongOptMatch::FlagOnly => {
             if let Some(payload) = tokens.get(pos.saturating_add(1))
                 && !is_shell_operator(payload)
             {
-                let end = push_env_split_cmd(tokens, pos.saturating_add(2), payload, split_cmds);
-                return WrapperFlag::JumpTo(end);
+                let (end, fail_closed) =
+                    push_env_split_cmd(tokens, pos.saturating_add(2), payload, split_cmds);
+                return WrapperFlag::JumpTo { end, fail_closed };
             }
             return WrapperFlag::FailClosed { advance: 1 };
         }
@@ -917,20 +977,20 @@ fn classify_env_flag(
             b'S' => {
                 let after_s = k.saturating_add(1);
                 if let Some(inline_payload) = arg.get(after_s..).filter(|s| !s.is_empty()) {
-                    let end = push_env_split_cmd(
+                    let (end, fail_closed) = push_env_split_cmd(
                         tokens,
                         pos.saturating_add(1),
                         inline_payload,
                         split_cmds,
                     );
-                    return WrapperFlag::JumpTo(end);
+                    return WrapperFlag::JumpTo { end, fail_closed };
                 }
                 if let Some(payload) = tokens.get(pos.saturating_add(1))
                     && !is_shell_operator(payload)
                 {
-                    let end =
+                    let (end, fail_closed) =
                         push_env_split_cmd(tokens, pos.saturating_add(2), payload, split_cmds);
-                    return WrapperFlag::JumpTo(end);
+                    return WrapperFlag::JumpTo { end, fail_closed };
                 }
                 return WrapperFlag::FailClosed { advance: 1 };
             }
@@ -1141,6 +1201,7 @@ fn skip_command_prefix(
     idx: usize,
     split_cmds: &mut Vec<String>,
     opaque_write: &mut bool,
+    mut out: Option<&mut Vec<String>>,
 ) -> Option<usize> {
     let tok = tokens.get(idx)?.as_str();
     if is_shell_env_assignment(tok) {
@@ -1151,6 +1212,15 @@ fn skip_command_prefix(
         "command" | "exec" | "builtin" | "nohup" | "time" => {
             let mut next = idx.saturating_add(1);
             while let Some(arg) = tokens.get(next) {
+                if is_shell_operator(arg) {
+                    break;
+                }
+                if let Some(after_redir) =
+                    skip_mid_command_redirect(tokens, next, out.as_deref_mut())
+                {
+                    next = after_redir;
+                    continue;
+                }
                 if arg == "--" {
                     return Some(next.saturating_add(1));
                 }
@@ -1178,8 +1248,14 @@ fn skip_command_prefix(
             let mut next = idx.saturating_add(1);
             let mut skipped_duration = base != "timeout";
             while let Some(arg) = tokens.get(next) {
-                if is_shell_operator(arg) || strip_redirect_prefix(arg).is_some() {
+                if is_shell_operator(arg) {
                     break;
+                }
+                if let Some(after_redir) =
+                    skip_mid_command_redirect(tokens, next, out.as_deref_mut())
+                {
+                    next = after_redir;
+                    continue;
                 }
                 if arg == "--" {
                     return if base == "timeout" && !skipped_duration {
@@ -1197,7 +1273,12 @@ fn skip_command_prefix(
                     match action {
                         WrapperFlag::Advance1 => next = next.saturating_add(1),
                         WrapperFlag::Advance2 => next = next.saturating_add(2),
-                        WrapperFlag::JumpTo(end) => return Some(end),
+                        WrapperFlag::JumpTo { end, fail_closed } => {
+                            if fail_closed {
+                                *opaque_write = true;
+                            }
+                            return Some(end);
+                        }
                         WrapperFlag::FailClosed { advance } => {
                             *opaque_write = true;
                             next = next.saturating_add(advance);
@@ -1233,10 +1314,14 @@ fn extract_nested_c_scripts(command: &str, depth: usize, out: &mut Vec<String>) 
             idx = idx.saturating_add(1);
             continue;
         }
+        if let Some(after_redir) = skip_mid_command_redirect(&tokens, idx, None) {
+            idx = after_redir;
+            continue;
+        }
         if at_cmd_pos {
             let mut split_cmds = Vec::new();
             if let Some(next_idx) =
-                skip_command_prefix(&tokens, idx, &mut split_cmds, &mut ignored_opaque)
+                skip_command_prefix(&tokens, idx, &mut split_cmds, &mut ignored_opaque, None)
             {
                 for nested in split_cmds {
                     out.push(nested.clone());
@@ -1260,6 +1345,10 @@ fn extract_nested_c_scripts(command: &str, depth: usize, out: &mut Vec<String>) 
                 let arg = arg_str.as_str();
                 if is_shell_operator(arg) {
                     break;
+                }
+                if let Some(after_redir) = skip_mid_command_redirect(&tokens, cur, None) {
+                    cur = after_redir;
+                    continue;
                 }
                 let is_c_flag = arg == "-c"
                     || (arg.starts_with('-')
@@ -1307,25 +1396,15 @@ fn extract_shell_write_targets_depth(
             idx = idx.saturating_add(1);
             continue;
         }
-        // Redirections: `>file`, `>>file`, `>|file`, `[0-9]*>file`, `&>file`, `> file`, etc.
-        if let Some(after) = strip_redirect_prefix(tok) {
-            if !after.is_empty() {
-                if !is_dev_null_or_fd(after) {
-                    out.push(String::from(after));
-                }
-            } else if let Some(next_tok) = tokens.get(idx.saturating_add(1))
-                && !is_dev_null_or_fd(next_tok)
-                && !is_shell_operator(next_tok)
-            {
-                out.push(next_tok.clone());
-                idx = idx.saturating_add(1);
-            }
-            idx = idx.saturating_add(1);
+        // Redirections (output, read-write, or leading input) preserve `at_cmd_pos`.
+        if let Some(after_redir) = skip_mid_command_redirect(&tokens, idx, Some(out)) {
+            idx = after_redir;
             continue;
         }
         if at_cmd_pos {
             let mut split_cmds = Vec::new();
-            if let Some(next_idx) = skip_command_prefix(&tokens, idx, &mut split_cmds, opaque_write)
+            if let Some(next_idx) =
+                skip_command_prefix(&tokens, idx, &mut split_cmds, opaque_write, Some(out))
             {
                 for nested in split_cmds {
                     if depth >= MAX_SHELL_NEST_DEPTH {
@@ -1361,8 +1440,12 @@ fn extract_shell_write_targets_depth(
             let mut j = idx.saturating_add(1);
             while let Some(arg_str) = tokens.get(j) {
                 let arg = arg_str.as_str();
-                if is_shell_operator(arg) || strip_redirect_prefix(arg).is_some() {
+                if is_shell_operator(arg) {
                     break;
+                }
+                if let Some(after_redir) = skip_mid_command_redirect(&tokens, j, Some(out)) {
+                    j = after_redir;
+                    continue;
                 }
                 if !end_of_flags && arg == "--" {
                     end_of_flags = true;
@@ -1425,12 +1508,16 @@ fn extract_shell_write_targets_depth(
             let mut j = idx.saturating_add(1);
             while let Some(arg_str) = tokens.get(j) {
                 let arg = arg_str.as_str();
-                if is_shell_operator(arg) || strip_redirect_prefix(arg).is_some() {
+                if is_shell_operator(arg) {
                     break;
+                }
+                if let Some(after_redir) = skip_mid_command_redirect(&tokens, j, Some(out)) {
+                    j = after_redir;
+                    continue;
                 }
                 if let Some(dest) = arg.strip_prefix("of=").or_else(|| arg.strip_prefix("OF="))
                     && !dest.is_empty()
-                    && !is_dev_null_or_fd(dest)
+                    && dest != "/dev/null"
                 {
                     out.push(String::from(dest));
                 }
@@ -1447,8 +1534,12 @@ fn extract_shell_write_targets_depth(
             let mut j = idx.saturating_add(1);
             while let Some(arg_str) = tokens.get(j) {
                 let arg = arg_str.as_str();
-                if is_shell_operator(arg) || strip_redirect_prefix(arg).is_some() {
+                if is_shell_operator(arg) {
                     break;
+                }
+                if let Some(after_redir) = skip_mid_command_redirect(&tokens, j, Some(out)) {
+                    j = after_redir;
+                    continue;
                 }
                 if !end_of_flags && arg == "--" {
                     end_of_flags = true;
@@ -1535,8 +1626,12 @@ fn extract_shell_write_targets_depth(
             let mut j = idx.saturating_add(1);
             while let Some(arg_str) = tokens.get(j) {
                 let arg = arg_str.as_str();
-                if is_shell_operator(arg) || strip_redirect_prefix(arg).is_some() {
+                if is_shell_operator(arg) {
                     break;
+                }
+                if let Some(after_redir) = skip_mid_command_redirect(&tokens, j, Some(out)) {
+                    j = after_redir;
+                    continue;
                 }
                 let is_c_flag = arg == "-c"
                     || (arg.starts_with('-')
@@ -1570,8 +1665,12 @@ fn extract_shell_write_targets_depth(
             let mut j = idx.saturating_add(1);
             while let Some(arg_str) = tokens.get(j) {
                 let arg = arg_str.as_str();
-                if is_shell_operator(arg) || strip_redirect_prefix(arg).is_some() {
+                if is_shell_operator(arg) {
                     break;
+                }
+                if let Some(after_redir) = skip_mid_command_redirect(&tokens, j, Some(out)) {
+                    j = after_redir;
+                    continue;
                 }
                 if arg == "-c"
                     && let Some(script) = tokens.get(j.saturating_add(1))
@@ -1596,11 +1695,24 @@ fn is_shell_operator(tok: &str) -> bool {
     matches!(tok, ";" | "|" | "||" | "&&" | "&")
 }
 
-fn is_dev_null_or_fd(tok: &str) -> bool {
-    tok == "/dev/null" || tok.starts_with('&')
+/// True iff `tok` is a POSIX/bash fd duplication target (`-`, `1`, `2`, `1-`).
+fn is_fd_spec(tok: &str) -> bool {
+    if tok == "-" {
+        return true;
+    }
+    let digits = tok.strip_suffix('-').unwrap_or(tok);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn strip_redirect_prefix(tok: &str) -> Option<&str> {
+/// True iff a redirect target is `/dev/null` or (only on `>&` / `[0-9]+>&`) an fd spec.
+fn is_non_file_redirect_target(target: &str, is_fd_dup_op: bool) -> bool {
+    target == "/dev/null" || (is_fd_dup_op && is_fd_spec(target))
+}
+
+/// Match a POSIX/bash output or read-write redirection token (`>`, `>>`, `>|`,
+/// `>&`, `<>`, `&>`, `&>>`, optionally prefixed by an fd number).
+/// Returns `Some((is_fd_dup_op, inline_target))`.
+fn strip_redirect_prefix(tok: &str) -> Option<(bool, &str)> {
     let bytes = tok.as_bytes();
     let mut start = 0_usize;
     if bytes.first() == Some(&b'&') {
@@ -1612,13 +1724,83 @@ fn strip_redirect_prefix(tok: &str) -> Option<&str> {
     }
     let trimmed = tok.get(start..)?;
     if let Some(rest) = trimmed.strip_prefix(">>") {
-        return Some(rest);
+        return Some((false, rest));
     }
     if let Some(rest) = trimmed.strip_prefix(">|") {
-        return Some(rest);
+        return Some((false, rest));
+    }
+    if let Some(rest) = trimmed.strip_prefix(">&") {
+        return Some((true, rest));
+    }
+    if let Some(rest) = trimmed.strip_prefix("<>") {
+        return Some((false, rest));
     }
     if let Some(rest) = trimmed.strip_prefix('>') {
+        return Some((false, rest));
+    }
+    None
+}
+
+/// Match a leading POSIX/bash input redirection (`<`, `<<`, `<<<`, `[0-9]+<`)
+/// so leading input redirections before a command verb do not break `at_cmd_pos`.
+fn strip_input_redirect_prefix(tok: &str) -> Option<&str> {
+    let bytes = tok.as_bytes();
+    let mut start = 0_usize;
+    while bytes.get(start).is_some_and(u8::is_ascii_digit) {
+        start = start.saturating_add(1);
+    }
+    let trimmed = tok.get(start..)?;
+    if trimmed.starts_with("<>") {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("<<<") {
         return Some(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix("<<") {
+        return Some(rest);
+    }
+    trimmed.strip_prefix('<')
+}
+
+/// If `tokens[j]` is a write, read-write, or input redirection, push any
+/// non-`/dev/null`, non-fd-dup write target into `out` (when `Some`) and return
+/// the index past the redirection token (and its separate target token if bare).
+fn skip_mid_command_redirect(
+    tokens: &[String],
+    j: usize,
+    out: Option<&mut Vec<String>>,
+) -> Option<usize> {
+    let tok = tokens.get(j)?.as_str();
+    if let Some((is_fd_dup_op, after)) = strip_redirect_prefix(tok) {
+        if !after.is_empty() {
+            if let Some(targets) = out
+                && !is_non_file_redirect_target(after, is_fd_dup_op)
+            {
+                targets.push(String::from(after));
+            }
+            return Some(j.saturating_add(1));
+        }
+        if let Some(next_tok) = tokens.get(j.saturating_add(1))
+            && !is_shell_operator(next_tok)
+        {
+            if let Some(targets) = out
+                && !is_non_file_redirect_target(next_tok, is_fd_dup_op)
+            {
+                targets.push(next_tok.clone());
+            }
+            return Some(j.saturating_add(2));
+        }
+        return Some(j.saturating_add(1));
+    }
+    if let Some(after) = strip_input_redirect_prefix(tok) {
+        if after.is_empty()
+            && let Some(next_tok) = tokens.get(j.saturating_add(1))
+            && !is_shell_operator(next_tok)
+            && strip_redirect_prefix(next_tok).is_none()
+        {
+            return Some(j.saturating_add(2));
+        }
+        return Some(j.saturating_add(1));
     }
     None
 }
@@ -1634,6 +1816,10 @@ fn split_shell_tokens(s: &str) -> Vec<String> {
                 quote = None;
             } else if c == '\\' && q == '"' {
                 if let Some(next) = chars.next() {
+                    // POSIX double-quote rule: `\` only escapes `"`, `\`, `$`, `` ` ``, `\n`.
+                    if !matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                        cur.push('\\');
+                    }
                     cur.push(next);
                 }
             } else {
@@ -1659,16 +1845,39 @@ fn split_shell_tokens(s: &str) -> Vec<String> {
                 }
                 tokens.push(String::from(";"));
             }
-            '|' if cur.ends_with('>') => {
-                // Keep noclobber redirection `>|` / `3>|` intact as one token.
-                cur.push('|');
+            '<' if chars.peek() == Some(&'>') => {
+                // POSIX read-write redirection `<>` / `[0-9]+<>` (splits attached words).
+                let is_fd = cur.is_empty() || cur.bytes().all(|b| b.is_ascii_digit());
+                if !is_fd {
+                    tokens.push(core::mem::take(&mut cur));
+                }
+                cur.push('<');
+                if let Some(gt) = chars.next() {
+                    cur.push(gt);
+                }
+                tokens.push(core::mem::take(&mut cur));
             }
-            '&' if cur.is_empty() && chars.peek() == Some(&'>') => {
-                // Keep combined stdout/stderr redirection `&>` / `&>>` intact.
-                cur.push('&');
+            '>' => {
+                // Split attached output redirects (`echo hi>file`, `env -S 'echo hi'>file`)
+                // while preserving optional `[0-9]+` / `&` fd prefixes and `>>`, `>|`, `>&`.
+                let is_redir_prefix =
+                    cur.is_empty() || cur == "&" || cur.bytes().all(|b| b.is_ascii_digit());
+                if !is_redir_prefix {
+                    tokens.push(core::mem::take(&mut cur));
+                }
+                cur.push('>');
+                if matches!(chars.peek(), Some(&'>' | &'|' | &'&'))
+                    && let Some(op2) = chars.next()
+                {
+                    cur.push(op2);
+                }
+                tokens.push(core::mem::take(&mut cur));
             }
-            '&' if cur.ends_with('>') => {
-                // Keep fd duplication `2>&1` intact so `is_dev_null_or_fd` sees `&1`.
+            '&' if chars.peek() == Some(&'>') => {
+                // Combined stdout/stderr redirection `&>` / `&>>` (splits attached words).
+                if !cur.is_empty() {
+                    tokens.push(core::mem::take(&mut cur));
+                }
                 cur.push('&');
             }
             '|' | '&' => {
@@ -2306,6 +2515,115 @@ mod tests {
         assert_eq!(
             policy.check_shell_command("env -S 'echo hi' > docs/POLICY.md"),
             ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -S 'rm\\_docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -S \"rm\\_docs/POLICY.md\""),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -S 'git\\_apply\\_fix.patch'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env --split-string='rm\\_docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("timeout 30 env -S 'rm\\_docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("CMD=rm env -S '${CMD}' docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -S '${CMD}' docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi>docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi>>docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi&>docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi>&docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi<>docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi>1"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -S 'echo hi'>docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(">/dev/null rm docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("< /dev/null rm docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("rm >/dev/null docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("git >/dev/null apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("git </dev/null apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env >/dev/null git apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("sh >/dev/null -c 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("rm >/dev/null src/ok.rs"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi>/dev/null 2>&1"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi>src/out.txt"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("env -S 'echo hi'>src/out.txt"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("echo 'a>docs/POLICY.md'"),
+            ScopeVerdict::Allowed
+        );
+        assert_ne!(
+            scan_shell_suppressions("env -S 'git\\_commit\\_--no-verify\\_-m\\_x'").mask
+                & suppression_bits::GIT_HOOK_BYPASS,
+            0
         );
         assert_eq!(
             policy.check_shell_command("env -C docs git status"),

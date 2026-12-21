@@ -445,6 +445,44 @@ fn pre_tool_use_blocks_multiedit_suppressions_and_hardened_shell_scope_evasions(
             "env -S 'git commit' --no-verif''y -m x",
             "suppression-blocked",
         ),
+        (41, "env -S 'rm\\_docs/POLICY.md'", "scope-outside-allowed"),
+        (
+            42,
+            "env -S 'git\\_apply\\_fix.patch'",
+            "scope-outside-allowed",
+        ),
+        (
+            43,
+            "env --split-string='rm\\_docs/POLICY.md'",
+            "scope-outside-allowed",
+        ),
+        (
+            44,
+            "timeout 30 env -S 'rm\\_docs/POLICY.md'",
+            "scope-outside-allowed",
+        ),
+        (
+            45,
+            "CMD=rm env -S '${CMD}' docs/POLICY.md",
+            "scope-outside-allowed",
+        ),
+        (
+            46,
+            "env -S '${CMD}' docs/POLICY.md",
+            "scope-outside-allowed",
+        ),
+        (47, "echo hi>docs/POLICY.md", "scope-outside-allowed"),
+        (
+            48,
+            "env -S 'echo hi'>docs/POLICY.md",
+            "scope-outside-allowed",
+        ),
+        (49, "echo hi>&docs/POLICY.md", "scope-outside-allowed"),
+        (
+            50,
+            "env -S 'git\\_commit\\_--no-verify\\_-m\\_x'",
+            "scope-outside-allowed",
+        ),
     ] {
         let cmd_json = cmd.replace('\\', "\\\\").replace('"', "\\\"");
         let ev = format!(
@@ -471,6 +509,28 @@ fn pre_tool_use_blocks_multiedit_suppressions_and_hardened_shell_scope_evasions(
             "cmd `{cmd}` expected deny with {expect_reason}, got: {stdout}"
         );
     }
+
+    // Even without `--allowed-scope`, `--block-suppressions` catches GNU `env -S` `\_` bypasses.
+    let ev_sup_only = r#"{"session_id":"s-sh-sup-only","tool_name":"Bash","tool_use_id":"bsup","tool_input":{"command":"env -S 'git\\_commit\\_--no-verify\\_-m\\_x'"}}"#;
+    let out_sup_only = run_redeye(
+        &home,
+        &[
+            "hook",
+            "claude-code",
+            "pre-tool-use",
+            "--mode",
+            "enforce",
+            "--block-suppressions",
+        ],
+        ev_sup_only,
+    );
+    assert!(out_sup_only.status.success());
+    let stdout_sup_only = String::from_utf8_lossy(&out_sup_only.stdout);
+    assert!(
+        stdout_sup_only.contains("\"permissionDecision\":\"deny\"")
+            && stdout_sup_only.contains("suppression-blocked"),
+        "expected suppression-blocked deny without --allowed-scope, got: {stdout_sup_only}"
+    );
 
     let _ = std::fs::remove_dir_all(&home);
 }
