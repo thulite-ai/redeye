@@ -163,18 +163,12 @@ impl ScopePolicy {
         }
         let mut targets = Vec::new();
         let mut opaque_write = false;
-        let has_inline_patch = decoded.value.contains("+++ ")
+        extract_shell_write_targets_depth(&decoded.value, 0, &mut targets, &mut opaque_write);
+        if decoded.value.contains("+++ ")
             || decoded.value.contains("*** Update File:")
             || decoded.value.contains("*** Add File:")
-            || decoded.value.contains("*** Delete File:");
-        extract_shell_write_targets_depth(
-            &decoded.value,
-            0,
-            has_inline_patch,
-            &mut targets,
-            &mut opaque_write,
-        );
-        if has_inline_patch {
+            || decoded.value.contains("*** Delete File:")
+        {
             if let Ok(patch_targets) =
                 crate::memory_guard::extract_patch_target_paths(&decoded.value)
             {
@@ -443,19 +437,23 @@ fn extract_python_write_targets(script: &str, out: &mut Vec<String>, opaque_writ
             }
         } else if !prev_is_ident && rest.starts_with("Path(") {
             let arg_pos = skip_ascii_ws(bytes, pos.saturating_add(5));
-            if let Some((path, after_path)) = parse_quoted_literal(script, arg_pos) {
+            let is_path_write_tail = |from: usize| {
                 let tail = script
-                    .get(after_path..after_path.saturating_add(96).min(bytes.len()))
+                    .get(from..from.saturating_add(96).min(bytes.len()))
                     .unwrap_or("");
-                if tail.contains(".write_text(")
+                tail.contains(".write_text(")
                     || tail.contains(".write_bytes(")
                     || tail.contains(".unlink(")
                     || tail.contains(".touch(")
                     || tail.contains(".rename(")
                     || tail.contains(".replace(")
-                {
+            };
+            if let Some((path, after_path)) = parse_quoted_literal(script, arg_pos) {
+                if is_path_write_tail(after_path) {
                     out.push(String::from(path));
                 }
+            } else if is_path_write_tail(arg_pos) {
+                *opaque_write = true;
             }
         } else if !prev_is_ident {
             for fn_prefix in [
@@ -470,19 +468,38 @@ fn extract_python_write_targets(script: &str, out: &mut Vec<String>, opaque_writ
             ] {
                 if rest.starts_with(fn_prefix) {
                     let arg_pos = skip_ascii_ws(bytes, pos.saturating_add(fn_prefix.len()));
+                    let is_two_arg = matches!(
+                        fn_prefix,
+                        "os.rename("
+                            | "os.replace("
+                            | "shutil.move("
+                            | "shutil.copy("
+                            | "shutil.copy2("
+                            | "shutil.copyfile("
+                    );
+                    let is_two_arg_copy = fn_prefix.starts_with("shutil.copy");
                     if let Some((first_path, after_first)) = parse_quoted_literal(script, arg_pos) {
-                        let is_two_arg_copy = fn_prefix.starts_with("shutil.copy");
                         if !is_two_arg_copy {
                             out.push(String::from(first_path));
                         }
-                        let after_comma = skip_ascii_ws(bytes, after_first);
-                        if bytes.get(after_comma) == Some(&b',') {
-                            let second_pos = skip_ascii_ws(bytes, after_comma.saturating_add(1));
-                            if let Some((second_path, _)) = parse_quoted_literal(script, second_pos)
-                            {
-                                out.push(String::from(second_path));
+                        if is_two_arg {
+                            let after_comma = skip_ascii_ws(bytes, after_first);
+                            if bytes.get(after_comma) == Some(&b',') {
+                                let second_pos =
+                                    skip_ascii_ws(bytes, after_comma.saturating_add(1));
+                                if let Some((second_path, _)) =
+                                    parse_quoted_literal(script, second_pos)
+                                {
+                                    out.push(String::from(second_path));
+                                } else {
+                                    *opaque_write = true;
+                                }
+                            } else {
+                                *opaque_write = true;
                             }
                         }
+                    } else {
+                        *opaque_write = true;
                     }
                     break;
                 }
@@ -495,7 +512,6 @@ fn extract_python_write_targets(script: &str, out: &mut Vec<String>, opaque_writ
 fn extract_git_write_targets(
     tokens: &[String],
     start: usize,
-    has_inline_patch: bool,
     out: &mut Vec<String>,
     opaque_write: &mut bool,
 ) -> usize {
@@ -548,10 +564,12 @@ fn extract_git_write_targets(
                         {
                             out.push(String::from(dir));
                         }
-                    } else if matches!(
-                        sub_arg,
-                        "-s" | "--source" | "--conflict" | "--pathspec-from-file"
-                    ) {
+                    } else if sub_arg == "--pathspec-from-file" {
+                        *opaque_write = true;
+                        sub_idx = sub_idx.saturating_add(1);
+                    } else if sub_arg.starts_with("--pathspec-from-file=") {
+                        *opaque_write = true;
+                    } else if matches!(sub_arg, "-s" | "--source" | "--conflict") {
                         sub_idx = sub_idx.saturating_add(1);
                     }
                     sub_idx = sub_idx.saturating_add(1);
@@ -569,7 +587,7 @@ fn extract_git_write_targets(
                     out.push(String::from(path_arg));
                 }
             }
-            if sub == "apply" && !apply_dry_run && !has_inline_patch {
+            if sub == "apply" && !apply_dry_run {
                 *opaque_write = true;
             }
             cur = sub_idx;
@@ -582,7 +600,6 @@ fn extract_git_write_targets(
 fn extract_patch_write_targets(
     tokens: &[String],
     start: usize,
-    has_inline_patch: bool,
     out: &mut Vec<String>,
     opaque_write: &mut bool,
 ) -> usize {
@@ -670,7 +687,7 @@ fn extract_patch_write_targets(
     }
     if !dry_run {
         out.extend(local_targets);
-        if !has_explicit_target && !has_inline_patch {
+        if !has_explicit_target {
             *opaque_write = true;
         }
     }
@@ -734,7 +751,6 @@ fn extract_nested_c_scripts(command: &str, depth: usize, out: &mut Vec<String>) 
 fn extract_shell_write_targets_depth(
     command: &str,
     depth: usize,
-    has_inline_patch: bool,
     out: &mut Vec<String>,
     opaque_write: &mut bool,
 ) {
@@ -936,23 +952,11 @@ fn extract_shell_write_targets_depth(
             continue;
         }
         if verb_is_start && lower == "git" {
-            idx = extract_git_write_targets(
-                &tokens,
-                idx.saturating_add(1),
-                has_inline_patch,
-                out,
-                opaque_write,
-            );
+            idx = extract_git_write_targets(&tokens, idx.saturating_add(1), out, opaque_write);
             continue;
         }
         if verb_is_start && lower == "patch" {
-            idx = extract_patch_write_targets(
-                &tokens,
-                idx.saturating_add(1),
-                has_inline_patch,
-                out,
-                opaque_write,
-            );
+            idx = extract_patch_write_targets(&tokens, idx.saturating_add(1), out, opaque_write);
             continue;
         }
         if verb_is_start
@@ -978,7 +982,6 @@ fn extract_shell_write_targets_depth(
                         extract_shell_write_targets_depth(
                             nested,
                             depth.saturating_add(1),
-                            has_inline_patch,
                             out,
                             opaque_write,
                         );
@@ -1558,6 +1561,43 @@ mod tests {
         );
         assert_eq!(
             policy.check_shell_command("git apply --check fix.patch"),
+            ScopeVerdict::Allowed
+        );
+        // Trailing decoy patch-header substrings never excuse opaque apply/patch.
+        assert_eq!(
+            policy.check_shell_command("git apply fix.patch; echo +++ src/lib.rs"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("patch -p1; echo +++ src/lib.rs"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("git apply fix.patch; echo *** Update File: src/lib.rs"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("patch -p1; echo *** Add File: src/lib.rs"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("git checkout --pathspec-from-file docs/list"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("git checkout --pathspec-from-file=docs/list"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(
+                "python3 -c \"from pathlib import Path; Path(p).write_text('x')\""
+            ),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(
+                "python3 -c \"from pathlib import Path; Path(p).read_text()\""
+            ),
             ScopeVerdict::Allowed
         );
         // `**` only matches multiple segments when it is a whole path segment.
