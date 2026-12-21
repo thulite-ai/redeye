@@ -657,6 +657,36 @@ fn pre_tool_use_blocks_multiedit_suppressions_and_hardened_shell_scope_evasions(
             "cd / && echo 'rm docs/POLICY.md' | bash dev/stdin",
             "scope-outside-allowed",
         ),
+        (
+            101,
+            "{ source /tmp/any_symlink; } <<< 'rm docs/POLICY.md'",
+            "scope-outside-allowed",
+        ),
+        (
+            102,
+            "( source /tmp/any_symlink ) <<< 'rm docs/POLICY.md'",
+            "scope-outside-allowed",
+        ),
+        (
+            103,
+            "{ bash /proc/self/root/../dev/stdin; } <<< 'rm docs/POLICY.md'",
+            "scope-outside-allowed",
+        ),
+        (
+            104,
+            "exec < /tmp/payload.sh; bash /proc/self/root/../dev/stdin",
+            "scope-outside-allowed",
+        ),
+        (
+            105,
+            "(cd / && { bash /proc/self/cwd/dev/stdin; } <<< 'rm docs/POLICY.md')",
+            "scope-outside-allowed",
+        ),
+        (
+            106,
+            "echo \"open('docs/POLICY.md','w').write('x')\" | python3 -c 'import sys; exec(sys.stdin.read())'",
+            "scope-outside-allowed",
+        ),
     ] {
         let cmd_json = cmd
             .replace('\\', "\\\\")

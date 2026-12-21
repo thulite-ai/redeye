@@ -435,9 +435,34 @@ fn match_python_call(script: &str, pos: usize, name: &str) -> Option<usize> {
     }
 }
 
+const PYTHON_OPAQUE_EXEC_CALLS: [&str; 21] = [
+    "exec",
+    "eval",
+    "compile",
+    "__import__",
+    "builtins.exec",
+    "builtins.eval",
+    "os.system",
+    "os.popen",
+    "os.open",
+    "os.execv",
+    "os.execl",
+    "os.execve",
+    "os.execvp",
+    "os.execvpe",
+    "os.spawnv",
+    "os.spawnl",
+    "subprocess.run",
+    "subprocess.Popen",
+    "subprocess.call",
+    "subprocess.check_call",
+    "subprocess.check_output",
+];
+
 /// Bounded linear extractor for inline `python`/`python3 -c` file-write calls
 /// (`open(path, 'w'|'a'|'x'|'+')`, `Path(path).write_*`/`.unlink`/`.touch`/`.rename`/`.replace`,
-/// `os.remove`/`os.unlink`/`os.rename`/`os.replace`, `shutil.copy*`/`shutil.move`).
+/// `os.remove`/`os.unlink`/`os.rename`/`os.replace`, `shutil.copy*`/`shutil.move`,
+/// and opaque code/process execution such as `exec`/`eval`/`os.system`/`subprocess.*`).
 fn extract_python_write_targets(script: &str, out: &mut Vec<String>, opaque_write: &mut bool) {
     let bytes = script.as_bytes();
     let mut pos = 0_usize;
@@ -480,6 +505,14 @@ fn extract_python_write_targets(script: &str, out: &mut Vec<String>, opaque_writ
                 *opaque_write = true;
             }
         } else if !prev_is_ident {
+            if PYTHON_OPAQUE_EXEC_CALLS
+                .iter()
+                .any(|opaque_fn| match_python_call(script, pos, opaque_fn).is_some())
+            {
+                *opaque_write = true;
+                pos = pos.saturating_add(1);
+                continue;
+            }
             for fn_name in [
                 "os.remove",
                 "os.unlink",
@@ -1590,11 +1623,23 @@ fn matches_stdin_or_fd_segments(mut segs: &[&str]) -> bool {
     }
 }
 
-/// True iff `path` lexically resolves to stdin or an fd path (`/dev/stdin`,
-/// `/dev/fd/*`, `/proc/{self,thread-self,<pid>}/fd/*`, `/proc/*/root/...`,
-/// relative `dev/stdin` / `../../dev/stdin`, or `/dev`/`/proc` brace/glob forms).
+/// True iff `path` lexically references `/proc/...` (magic symlinks such as
+/// `/proc/self/root`, `/proc/self/cwd`, `/proc/*/fd/*`) or resolves to
+/// `/dev/stdin`, `/dev/fd/*`, relative `dev/stdin`, or `/dev`/`/proc` brace/glob
+/// patterns.
 fn is_stdin_or_fd_path(path: &str) -> bool {
     let lowered = path.to_ascii_lowercase().replace('\\', "/");
+    // Fail closed immediately on any `/proc/...` path before `..` collapsing,
+    // because `/proc/{self,thread-self,<pid>}/{root,cwd}` are kernel symlinks
+    // whose `..` traversal resolves at the symlink target rather than lexically.
+    if lowered.starts_with('/')
+        && lowered
+            .split('/')
+            .find(|seg| !seg.is_empty() && *seg != ".")
+            == Some("proc")
+    {
+        return true;
+    }
     let mut parts: Vec<&str> = Vec::new();
     for seg in lowered.split('/') {
         if seg.is_empty() || seg == "." {
@@ -2059,33 +2104,47 @@ fn extract_shell_write_targets_depth(
         }
     }
     let tokens = split_shell_tokens(command);
+    let cmd_line_has_input_redir =
+        (0..tokens.len()).any(|k| is_non_dev_null_input_redirect(&tokens, k));
     let mut idx = 0_usize;
     let mut at_cmd_pos = true;
     let mut piped_in = false;
-    let mut cmd_has_input = false;
+    let mut piped_group_stack: Vec<bool> = Vec::new();
     while let Some(tok_str) = tokens.get(idx) {
         let tok = tok_str.as_str();
         if is_shell_operator(tok) {
             at_cmd_pos = true;
-            piped_in = matches!(tok, "|" | "|&");
-            cmd_has_input = false;
+            if tok == "(" {
+                piped_group_stack.push(piped_in);
+            } else if tok == ")" {
+                let _ = piped_group_stack.pop();
+                piped_in = false;
+            } else {
+                piped_in = matches!(tok, "|" | "|&");
+            }
             idx = idx.saturating_add(1);
             continue;
         }
         // Redirections (output, read-write, or leading input) preserve `at_cmd_pos`.
-        if is_non_dev_null_input_redirect(&tokens, idx) {
-            cmd_has_input = true;
-        }
         if let Some(after_redir) = skip_mid_command_redirect(&tokens, idx, Some(out)) {
             idx = after_redir;
             continue;
         }
+        let effective_stdin = inherited_stdin
+            || piped_in
+            || cmd_line_has_input_redir
+            || piped_group_stack.iter().any(|&v| v);
         if at_cmd_pos {
+            if tok == "{" {
+                piped_group_stack.push(piped_in);
+            } else if tok == "}" {
+                let _ = piped_group_stack.pop();
+                piped_in = false;
+            }
             let mut split_cmds = Vec::new();
             if let Some(next_idx) =
                 skip_command_prefix(&tokens, idx, &mut split_cmds, opaque_write, Some(out))
             {
-                let nested_stdin = inherited_stdin || piped_in || cmd_has_input;
                 for nested in split_cmds {
                     if depth >= MAX_SHELL_NEST_DEPTH {
                         out.push(String::new());
@@ -2093,7 +2152,7 @@ fn extract_shell_write_targets_depth(
                         extract_shell_write_targets_depth(
                             &nested,
                             depth.saturating_add(1),
-                            nested_stdin,
+                            effective_stdin,
                             out,
                             opaque_write,
                         );
@@ -2337,28 +2396,26 @@ fn extract_shell_write_targets_depth(
             }
             if !parts.is_empty() {
                 let joined = parts.join(" ");
-                let nested_stdin = inherited_stdin || piped_in || cmd_has_input;
                 if depth >= MAX_SHELL_NEST_DEPTH {
                     out.push(String::new());
                 } else {
                     extract_shell_write_targets_depth(
                         &joined,
                         depth.saturating_add(1),
-                        nested_stdin,
+                        effective_stdin,
                         out,
                         opaque_write,
                     );
                 }
             }
             piped_in = false;
-            cmd_has_input = false;
             idx = j;
             continue;
         }
         if verb_is_start && matches!(lower.as_str(), "source" | ".") {
             let mut j = idx.saturating_add(1);
             let mut target_opt: Option<&str> = None;
-            let mut had_input = inherited_stdin || piped_in || cmd_has_input;
+            let mut had_input = effective_stdin;
             while let Some(arg_str) = tokens.get(j) {
                 let arg = arg_str.as_str();
                 if is_shell_operator(arg) {
@@ -2389,7 +2446,6 @@ fn extract_shell_write_targets_depth(
                 *opaque_write = true;
             }
             piped_in = false;
-            cmd_has_input = false;
             idx = j;
             continue;
         }
@@ -2402,12 +2458,11 @@ fn extract_shell_write_targets_depth(
             let (nested_opt, next_idx, nested_stdin) = parse_shell_invocation(
                 &tokens,
                 idx.saturating_add(1),
-                inherited_stdin || piped_in || cmd_has_input,
+                effective_stdin,
                 Some(out),
                 opaque_write,
             );
             piped_in = false;
-            cmd_has_input = false;
             if let Some(nested) = nested_opt {
                 if depth >= MAX_SHELL_NEST_DEPTH {
                     out.push(String::new());
@@ -2430,17 +2485,15 @@ fn extract_shell_write_targets_depth(
             let next_idx = parse_python_invocation(
                 &tokens,
                 idx.saturating_add(1),
-                inherited_stdin || piped_in || cmd_has_input,
+                effective_stdin,
                 out,
                 opaque_write,
             );
             piped_in = false;
-            cmd_has_input = false;
             idx = next_idx;
             continue;
         }
         piped_in = false;
-        cmd_has_input = false;
         idx = idx.saturating_add(1);
     }
 }
@@ -3816,6 +3869,58 @@ mod tests {
         assert_eq!(
             policy.check_shell_command("source /tmp/any_symlink <<< 'rm docs/POLICY.md'"),
             ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("{ source /tmp/any_symlink; } <<< 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("( source /tmp/any_symlink ) <<< 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(
+                "{ bash /proc/self/root/../dev/stdin; } <<< 'rm docs/POLICY.md'"
+            ),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(
+                "( bash /proc/self/root/../dev/stdin ) <<< 'rm docs/POLICY.md'"
+            ),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(
+                "{ python3 /proc/self/root/../dev/stdin; } <<< \"open('docs/POLICY.md','w')\""
+            ),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("exec < /tmp/payload.sh; bash /proc/self/root/../dev/stdin"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(
+                "(cd / && { bash /proc/self/cwd/dev/stdin; } <<< 'rm docs/POLICY.md')"
+            ),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy
+                .check_shell_command("echo 'rm docs/POLICY.md' | (cd / && bash /tmp/any_symlink)"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(
+                "echo \"open('docs/POLICY.md','w').write('x')\" | python3 -c 'import sys; exec(sys.stdin.read())'"
+            ),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy
+                .check_shell_command("source .venv/bin/activate && cargo test | tee src/test.log"),
+            ScopeVerdict::Allowed
         );
         assert_eq!(
             policy.check_shell_command("sh scripts/check.sh < /dev/null"),
