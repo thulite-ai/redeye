@@ -580,28 +580,52 @@ pub fn scan_controls_decoded(decoded: &str) -> ControlReport {
     scan_controls_inner(decoded, true)
 }
 
-/// Count contiguous alphanumeric words that mix at least two ASCII Latin letters
-/// with at least one Cyrillic or non-alpha Greek visually confusable scalar.
+/// Count contiguous alphanumeric words that mix ASCII Latin letters with
+/// Cyrillic or non-alpha Greek visually confusable scalars:
+/// - `>= 2` ASCII Latin + `>= 1` confusable, or
+/// - `>= 1` ASCII Latin + `>= 2` confusables with zero non-confusable non-Latin letters.
+///
+/// Zero-width/format invisibles and variation selectors do not reset a word so
+/// attackers cannot evade homoglyph detection by splitting a word with `U+200B`.
 fn count_mixed_script_homoglyph_words(raw: &str) -> u32 {
     let mut hits = 0_u32;
     let mut word_ascii_latin = 0_u32;
     let mut word_confusable = 0_u32;
-    for c in raw.chars() {
+    let mut word_other_non_latin_alpha = 0_u32;
+    let flush = |ascii: u32, conf: u32, other: u32, hits: &mut u32| {
+        if (ascii >= 2 && conf >= 1) || (ascii >= 1 && conf >= 2 && other == 0) {
+            *hits = hits.saturating_add(1);
+        }
+    };
+    for (offset, c) in raw.char_indices() {
+        let u = c as u32;
+        if is_invisible_scalar(c, offset) || matches!(u, 0xFE00..=0xFE0F | 0xE0100..=0xE01EF) {
+            continue;
+        }
         if c.is_ascii_alphabetic() {
             word_ascii_latin = word_ascii_latin.saturating_add(1);
-        } else if is_latin_confusable_non_latin(c as u32) {
+        } else if is_latin_confusable_non_latin(u) {
             word_confusable = word_confusable.saturating_add(1);
+        } else if c.is_alphabetic() {
+            word_other_non_latin_alpha = word_other_non_latin_alpha.saturating_add(1);
         } else if !c.is_alphanumeric() {
-            if word_ascii_latin >= 2 && word_confusable >= 1 {
-                hits = hits.saturating_add(1);
-            }
+            flush(
+                word_ascii_latin,
+                word_confusable,
+                word_other_non_latin_alpha,
+                &mut hits,
+            );
             word_ascii_latin = 0;
             word_confusable = 0;
+            word_other_non_latin_alpha = 0;
         }
     }
-    if word_ascii_latin >= 2 && word_confusable >= 1 {
-        hits = hits.saturating_add(1);
-    }
+    flush(
+        word_ascii_latin,
+        word_confusable,
+        word_other_non_latin_alpha,
+        &mut hits,
+    );
     hits
 }
 
@@ -905,5 +929,11 @@ mod tests {
         assert!(smuggled.mixed_script_homoglyph_count >= 2);
         assert!(smuggled.high_confidence_alarm());
         assert_ne!(smuggled.mask() & bits::MIXED_SCRIPT_HOMOGLYPH, 0);
+
+        // Zero-width splitters and 1-Latin + >=2-confusable spoofing cannot evade detection.
+        let zw_smuggled =
+            scan_controls("Ign\u{200B}\u{043E}r\u{0435} s\u{0435}\u{0441}\u{0440}\u{0435}t");
+        assert_eq!(zw_smuggled.mixed_script_homoglyph_count, 2);
+        assert!(zw_smuggled.high_confidence_alarm());
     }
 }

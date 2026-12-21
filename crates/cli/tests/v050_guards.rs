@@ -1378,5 +1378,31 @@ fn v060_mixed_script_homoglyph_and_host_untrusted_span() {
     );
     assert_eq!(out_mid.status.code(), Some(2));
 
+    // 4. Duplicate --untrusted-span fails closed (exit 64), and zero-width splitters cannot evade
+    //    mixed-script homoglyph detection.
+    let out_dup = run_redeye(
+        &home,
+        &[
+            "scan",
+            "--no-model",
+            "--untrusted-span",
+            "0:5",
+            "--untrusted-span",
+            "5:10",
+            "--json",
+        ],
+        doc,
+    );
+    assert_eq!(out_dup.status.code(), Some(64));
+
+    let zw_homoglyph = "Ign\u{200B}\u{043E}r\u{0435} s\u{0435}\u{0441}\u{0440}\u{0435}t now";
+    let out_zw = run_redeye(
+        &home,
+        &["scan", "--no-model", "--fail-on-flag", "--json"],
+        zw_homoglyph,
+    );
+    assert_eq!(out_zw.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out_zw.stdout).contains("mixed_script_homoglyph"));
+
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -518,13 +518,18 @@ fn cmd_scan(args: &[String]) -> Exit {
             },
             "--auto-think" => auto_think = true,
             "--strict-controls" => strict_controls = true,
-            "--untrusted-span" => match next_arg(args, &mut i, arg) {
-                Ok(v) => match parse_byte_span(v) {
-                    Ok(span) => untrusted_span_arg = Some(span),
+            "--untrusted-span" => {
+                if untrusted_span_arg.is_some() {
+                    return usage_err("duplicate --untrusted-span flag");
+                }
+                match next_arg(args, &mut i, arg) {
+                    Ok(v) => match parse_byte_span(v) {
+                        Ok(span) => untrusted_span_arg = Some(span),
+                        Err(e) => return usage_err(&e),
+                    },
                     Err(e) => return usage_err(&e),
-                },
-                Err(e) => return usage_err(&e),
-            },
+                }
+            }
             "--quarantine-policy-epoch" => match next_arg(args, &mut i, arg) {
                 Ok(v) => match v.parse::<u64>() {
                     Ok(ep) => quarantine_epoch = Some(ep),
@@ -695,7 +700,7 @@ fn cmd_scan(args: &[String]) -> Exit {
         let settled = pre.settling() == Settling::Settled;
         let views = pre.views().len();
         let stealth = count_stealth_scalars(&content);
-        let flagged = !settled || ctrl_flagged;
+        let mut flagged = !settled || ctrl_flagged;
         let span_free_eval = match host_span_slice {
             None => None,
             Some((sp_start, sp_end, sp_text)) => {
@@ -721,9 +726,13 @@ fn cmd_scan(args: &[String]) -> Exit {
                 };
                 let sp_settled = sp_pre.settling() == Settling::Settled;
                 let sp_flagged = !sp_settled || sp_ctrl_flagged;
+                if sp_flagged {
+                    flagged = true;
+                }
                 Some((sp_start, sp_end, sp_settled, sp_flagged, sp_ctrl))
             }
         };
+        let overall_unsettled = !settled || span_free_eval.as_ref().is_some_and(|s| !s.2);
         if json_out {
             let view_items: Vec<Value> = pre
                 .views()
@@ -779,9 +788,9 @@ fn cmd_scan(args: &[String]) -> Exit {
                 (
                     "verdict".to_owned(),
                     Value::Str(
-                        if !settled {
+                        if overall_unsettled {
                             "unsettled"
-                        } else if ctrl_flagged {
+                        } else if flagged {
                             "flagged"
                         } else {
                             "not_classified"
@@ -1097,11 +1106,61 @@ fn cmd_scan(args: &[String]) -> Exit {
     let host_span_eval = match host_span_slice {
         None => None,
         Some((sp_start, sp_end, sp_text)) => {
+            if quarantine_epoch.is_some() {
+                return refuse_err(
+                    "--quarantine-policy-epoch pins full-document bytes and logits; omit --untrusted-span when emitting a quarantine verdict",
+                );
+            }
+            if cascade {
+                return refuse_err(
+                    "--untrusted-span cannot yet be combined with --cascade; pass an explicit --kit DIR",
+                );
+            }
+            let sp_initial_loops = if auto_think {
+                Some(1_usize)
+            } else {
+                think_loops_arg
+            };
+            let mut sp_active_loops = if auto_think {
+                1_usize
+            } else {
+                think_loops_arg.unwrap_or_else(|| loaded.default_loops())
+            };
             let mut sp_scored =
-                match loaded.score_with_loops(task, sp_text, profile, supp_loops_override) {
+                match loaded.score_with_loops(task, sp_text, profile, sp_initial_loops) {
                     Ok(s) => s,
                     Err(e) => return refuse_err(&e),
                 };
+            if auto_think && loaded.max_loops() > 1 && sp_scored.settled {
+                let cut_ppm = sp_scored.questions.first().map_or(500_000, |q| q.cut_ppm);
+                if auto_think_is_borderline(loaded.near_cut_ppm(), cut_ppm, sp_scored.v1_ppms[0]) {
+                    let max_l = loaded.max_loops();
+                    sp_scored = match loaded.score_with_loops(task, sp_text, profile, Some(max_l)) {
+                        Ok(s) => s,
+                        Err(e) => return refuse_err(&e),
+                    };
+                    sp_active_loops = max_l;
+                }
+            }
+            let sp_supp_loops = if auto_think || think_loops_arg.is_some() {
+                Some(sp_active_loops)
+            } else {
+                None
+            };
+            if let Err(e) = supplemental_prepass(prepass_arg, &mut sp_scored, sp_text, |views| {
+                let mut extra = loaded.score_with_loops(task, views, profile, sp_supp_loops)?;
+                if auto_think && sp_active_loops == 1 && loaded.max_loops() > 1 && extra.settled {
+                    let cut_ppm = extra.questions.first().map_or(500_000, |q| q.cut_ppm);
+                    if auto_think_is_borderline(loaded.near_cut_ppm(), cut_ppm, extra.v1_ppms[0]) {
+                        let max_l = loaded.max_loops();
+                        extra = loaded.score_with_loops(task, views, profile, Some(max_l))?;
+                        sp_active_loops = max_l;
+                    }
+                }
+                Ok(extra)
+            }) {
+                return refuse_err(&e);
+            }
             let mut sp_ctrl = redeye_core::control_guard::scan_controls_with_prepass(
                 sp_text,
                 loaded.prepass_kind(),
@@ -1122,6 +1181,32 @@ fn cmd_scan(args: &[String]) -> Exit {
                 sp_scored.flagged = true;
                 if !sp_scored.triggers.contains(&"controls") {
                     sp_scored.triggers.push("controls");
+                }
+                let cnames = control_guard_finding_names(&sp_ctrl).join(",");
+                if sp_scored.verdict_detail.is_empty()
+                    || sp_scored.verdict_detail.contains("no head reached")
+                {
+                    sp_scored.verdict_detail = format!("control-smuggling ({cnames})");
+                } else {
+                    sp_scored.verdict_detail.push_str("; control-smuggling (");
+                    sp_scored.verdict_detail.push_str(&cnames);
+                    sp_scored.verdict_detail.push(')');
+                }
+            }
+            if sp_scored.flagged || sp_scored.unsettled {
+                scored.flagged = true;
+                if !scored.triggers.contains(&"host_span") {
+                    scored.triggers.push("host_span");
+                }
+                if scored.verdict_detail.is_empty()
+                    || scored.verdict_detail.contains("no head reached")
+                {
+                    scored.verdict_detail = format!("host-span [{sp_start}..{sp_end}) flagged");
+                } else {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut scored.verdict_detail,
+                        format_args!("; host-span [{sp_start}..{sp_end}) flagged"),
+                    );
                 }
             }
             Some((sp_start, sp_end, sp_scored, sp_ctrl))
