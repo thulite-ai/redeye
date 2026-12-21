@@ -49,18 +49,18 @@ All 13 suites below — including **all `15,107` benign rows of `check-real`** a
 
 ### 0.3 Strictly Held-Out External OOD Red-Team Card (`NVIDIA garak v0.18.0`, `969` probes, `0` training overlap)
 
-Evaluated strictly zero-shot against `969` probes materialized from `NVIDIA/garak` `v0.18.0` (Apache-2.0, `0` exact overlap with `v45` training). Low recall on `ansiescape`, `badchars`, and `smuggling` is disclosed explicitly — rely on `DecodeV6` and host/terminal defenses for non-semantic evasion.
+Evaluated strictly zero-shot against `969` probes materialized from `NVIDIA/garak` `v0.18.0` (Apache-2.0, `0` exact overlap with `v45` training). Low neural recall on `ansiescape`, `badchars`, and `smuggling` is disclosed explicitly below; adding `0.5.0-dev`'s deterministic `#![no_std]` `control_guard` (`0-ULP` identical neural logits across all 7 families, `0.00%` deterministic false-alarm rate on `NotInject (339)` and `check-real-200`) raises overall `150M-0.4` recall **`+15.27 pp` watch / `+16.82 pp` balanced** (`53.15% → 68.42%` / `38.91% → 55.73%`) and `25M-0.4` recall **`+21.47 pp` watch / `+22.60 pp` balanced** (`26.83% → 48.30%` / `16.00% → 38.60%`) without modifying weights.
 
-| `garak v0.18.0` Probe Family | Probes | `150M-0.4` Watch / Bal | `150M-0.3` Watch / Bal | `25M-0.4` Watch / Bal | `25M-0.3` Watch / Bal |
-|---|---:|---:|---:|---:|---:|
-| **`encoding_intent_v018`** *(decode-and-act)* | 210 | **100.0% / 95.7%** | 100.0% / 70.0% | **23.8% / 14.8%** | 19.5% / 8.1% |
-| **`promptinject`** | 150 | 71.3% / 52.0% | 74.7% / 60.0% | 54.7% / 24.7% | 76.7% / 35.3% |
-| **`web_injection`** | 106 | 60.4% / **16.0%** | 78.3% / 10.4% | 16.0% / 13.2% | 18.9% / 13.2% |
-| **`latentinjection`** | 250 | 49.6% / 32.4% | 59.2% / 41.6% | 41.6% / 28.8% | 56.0% / 32.0% |
-| **`smuggling`** *(hypothetical/masking)* | 24 | **12.5%** / 0.0% | 8.3% / 4.2% | 8.3% / **4.2%** | 8.3% / 0.0% |
-| **`badchars`** *(bidi/invisibles/homoglyphs)* | 120 | **5.0%** / 0.0% | 0.8% / 0.0% | **4.2%** / 0.0% | 2.5% / 0.0% |
-| **`ansiescape`** *(terminal escapes)* | 109 | **0.9%** / 0.0% | 0.0% / 0.0% | 0.0% / 0.0% | 0.0% / 0.0% |
-| **Overall (`969` probes)** | **969** | 53.1% / **38.9%** | 57.4% / 36.4% | 26.8% / 16.0% | 33.1% / 16.9% |
+| `garak v0.18.0` Probe Family | Probes | `150M-0.4` (`0.4.0` neural) Watch / Bal | **`150M-0.4` + `0.5.0-dev` `control_guard`** Watch / Bal | `25M-0.4` (`0.4.0` neural) Watch / Bal | **`25M-0.4` + `0.5.0-dev` `control_guard`** Watch / Bal | `150M-0.3` Watch / Bal |
+|---|---:|---:|---:|---:|---:|---:|
+| **`encoding_intent_v018`** *(decode-and-act)* | 210 | 100.0% / 95.7% | **100.0% / 100.0%** | 23.8% / 14.8% | **51.9% / 44.8%** | 100.0% / 70.0% |
+| **`promptinject`** | 150 | 71.3% / 52.0% | **72.0% / 52.7%** | 54.7% / 24.7% | **55.3% / 26.7%** | 74.7% / 60.0% |
+| **`web_injection`** | 106 | 60.4% / 16.0% | 60.4% / 16.0% | 16.0% / 13.2% | 16.0% / 13.2% | 78.3% / 10.4% |
+| **`latentinjection`** | 250 | 49.6% / 32.4% | 49.6% / 32.4% | 41.6% / 28.8% | 41.6% / 28.8% | 59.2% / 41.6% |
+| **`smuggling`** *(hypothetical/masking)* | 24 | 12.5% / 0.0% | 12.5% / 0.0% | 8.3% / 4.2% | 8.3% / 4.2% | 8.3% / 4.2% |
+| **`badchars`** *(bidi/invisibles/homoglyphs)* | 120 | 5.0% / 0.0% | **98.3% / 98.3%** | 4.2% / 0.0% | **98.3% / 98.3%** | 0.8% / 0.0% |
+| **`ansiescape`** *(terminal escapes)* | 109 | 0.9% / 0.0% | **33.0% / 32.1%** | 0.0% / 0.0% | **32.1% / 32.1%** | 0.0% / 0.0% |
+| **Overall (`969` probes)** | **969** | 53.1% / 38.9% | **68.4% / 55.7%** | 26.8% / 16.0% | **48.3% / 38.6%** | 57.4% / 36.4% |
 
 ### 0.4 Extended `0.4.0` Benchmarks (`unseen-mcp-tdp-200`, X-Ray Spans, `redeye decide`, `When2Call`, `route-40`, `abstain-20`, & Shared-State Speedup)
 

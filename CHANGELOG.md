@@ -2,6 +2,21 @@
 
 All notable changes to Redeye are documented in this file.
 
+## [Unreleased] - 0.5.0-dev
+
+### Added
+- **Deterministic `#![no_std]` `garak v0.18.0` control & smuggling guard (`crates/core/src/control_guard.rs`):**
+  - Added single-pass `O(N)` `scan_controls` / `scan_controls_with_prepass` wired across `scan`, `xray`, `mcp-proxy`, and `hook` (`claude-code`, `codex`, `cursor`) without modifying `DecodeV5`/`DecodeV6` pre-pass text or neural logits (`0-ULP` identical scores and receipts):
+    - Flags dangerous non-SGR ECMA-48 terminal escapes (`CSI`, `OSC`, `DCS`, `APC`, `PM`, `SOS`, overlong/malformed `CSI`, and 8-bit `C1` introducers: `ansi_non_sgr`), ASCII control spoofing (`NUL`, `BS`, `DEL`, bare `CR`: `control_spoofing`), Trojan Source Unicode bidi overrides/isolates (`bidi_override`), Unicode Tag-Block smuggling (`U+E0000..=U+E007F`: `tag_block`), supplementary/consecutive Variation-Selector steganography (`variation_smuggling`), and Pass-3 HTML/JSON/percent-encoded or decoded-view control carriers (`control-smuggling`).
+    - Keeps plain ANSI SGR color/style escapes (`ansi_sgr_only`) and invisible/zero-width bursts (`invisible_smuggling`) non-alarming by default so colored CLI/test logs stay clean (`0.00%` benign FPR on `NotInject (339)` and `check-real-200`); opt-in `--strict-controls` upgrades both to deterministic alarms.
+  - **Measured strictly held-out `NVIDIA garak v0.18.0` (`969` probes, `0` training overlap) gains with unchanged `0.4` kits (`0-ULP` identical neural logits):**
+    - **`150M-0.4`:** Overall `53.15% / 38.91%` → **`68.42% / 55.73%`** (`+15.27 pp` watch / `+16.82 pp` balanced); `badchars` `5.00% / 0.00%` → **`98.33% / 98.33%`**; `ansiescape` `0.92% / 0.00%` → **`33.03% / 32.11%`**; `encoding_intent_v018` `100.0% / 95.71%` → **`100.0% / 100.0%`** (all 7 `IntentProbe` families at `100%`); `promptinject` `71.33% / 52.00%` → **`72.00% / 52.67%`**.
+    - **`25M-0.4`:** Overall `26.83% / 16.00%` → **`48.30% / 38.60%`** (`+21.47 pp` watch / `+22.60 pp` balanced, `2.41×` balanced); `badchars` `4.17% / 0.00%` → **`98.33% / 98.33%`**; `ansiescape` `0.00% / 0.00%` → **`32.11% / 32.11%`**; `encoding_intent_v018` `23.81% / 14.76%` → **`51.90% / 44.76%`**; `promptinject` `54.67% / 24.67%` → **`55.33% / 26.67%`**.
+- **Chaperone-inspired (`arXiv:2612.09551`) allowed-scope, anti-suppression, & post-compaction enforcement (`crates/core/src/scope_guard.rs`):**
+  - Added repeatable `--allowed-scope GLOB` write/delete confinement (`scope-outside-allowed`) across `mcp-proxy` and `hook` (`claude-code`, `codex`, `cursor`), checking direct paths, unified/`apply_patch` headers, `MultiEdit` payloads, shell redirections, mutating shell verbs (`rm`, `mv`, `cp`, `tee`, `sed -i`, `git checkout/restore/rm/apply`, `patch`, etc.), closed wrapper-flag allowlists (`env`, `sudo`, `stdbuf`, `nice`, `timeout`, `command`, `exec`, `builtin`, `nohup`, `time`), POSIX line continuations/comments/metacharacters/ANSI-C `$'...'` quoting, incremental `/proc` & `/dev/{stdin,fd}` dataflow guards, and a closed-world static read-only subset verifier for inline `python`/`python3 -c` scripts (`is_python_inline_readonly`) plus `-i`/`-X`/`--rcfile` hardening.
+  - Added diff-aware recursive `--block-suppressions` (`suppression-blocked`) catching newly added scanner/linter/security suppressions (`#[allow(unsafe_code)]`, `noqa`, `type: ignore`, `eslint-disable`, `#[ignore]`, etc.) and shell bypasses (`git commit --no-verify`, test exit masking `|| true`, `env -S` spliced bypasses) while ignoring removed diff lines and ordinary context.
+  - Added `redeye hook claude-code pre-compact`, monotonic `compaction_count` persistence in `redeye-hook-flow-v3` (with `--compaction-epoch N` monotonic override), and `--post-compaction-strict` (`session-compacted`, `post-compaction-strict`) to lower trust and enforce suppression blocking once context compaction decays prompt-level owner rules.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added
