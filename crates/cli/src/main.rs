@@ -333,13 +333,20 @@ fn run(args: &[String]) -> Exit {
     }
 }
 
-/// Parse a host-authoritative UTF-8 byte range `START:END` (`start < end`).
+/// Parse a host-authoritative UTF-8 byte range `START:END` (`start < end`,
+/// canonical unsigned decimal digits only).
 fn parse_byte_span(raw: &str) -> Result<(usize, usize), String> {
     let Some((a, b)) = raw.split_once(':') else {
         return Err("invalid --untrusted-span (expected START:END byte offsets)".to_owned());
     };
-    if b.contains(':') {
-        return Err("invalid --untrusted-span (expected START:END byte offsets)".to_owned());
+    if a.is_empty()
+        || b.is_empty()
+        || !a.bytes().all(|c| c.is_ascii_digit())
+        || !b.bytes().all(|c| c.is_ascii_digit())
+    {
+        return Err(
+            "invalid --untrusted-span (expected canonical START:END byte offsets)".to_owned(),
+        );
     }
     let start = a
         .parse::<usize>()
@@ -636,6 +643,33 @@ fn cmd_scan(args: &[String]) -> Exit {
             "--quarantine-policy-epoch requires a verified model kit (cannot combine with --no-model)",
         );
     }
+    if no_model && (cascade || deep_kit_arg.is_some()) {
+        return usage_err(
+            "--cascade and --deep-kit require a verified model kit (cannot combine with --no-model)",
+        );
+    }
+    if no_model && daemon_mode == DaemonMode::Require {
+        return refuse_err(
+            "--no-model cannot be combined with --daemon require (model-free scan runs locally without a daemon)",
+        );
+    }
+    if untrusted_span_arg.is_some() {
+        if cascade || deep_kit_arg.is_some() || deep_socket_arg.is_some() {
+            return refuse_err(
+                "--untrusted-span cannot be combined with --cascade, --deep-kit, or --deep-socket",
+            );
+        }
+        if quarantine_epoch.is_some() {
+            return refuse_err(
+                "--quarantine-policy-epoch pins full-document bytes and logits; omit --untrusted-span when emitting a quarantine verdict",
+            );
+        }
+        if receipt_arg.is_some() {
+            return refuse_err(
+                "--receipt pins full-document scoring; omit --untrusted-span when emitting a receipt",
+            );
+        }
+    }
     if receipt_arg.is_some() && (think_loops_arg.is_some() || auto_think) {
         return usage_err(
             "--receipt pins the kit's default loop depth; cannot combine with --think-loops or --auto-think",
@@ -682,25 +716,17 @@ fn cmd_scan(args: &[String]) -> Exit {
             Ok(p) => p,
             Err(r) => return refuse_err(&format!("pre-pass refused: {}", r.name())),
         };
-        let mut ctrl = redeye_core::control_guard::scan_controls(&content);
-        if pre.text() != content {
-            ctrl.merge(redeye_core::control_guard::scan_controls_decoded(
-                pre.text(),
-            ));
-        }
-        for v in pre.views() {
-            ctrl.merge(redeye_core::control_guard::scan_controls_decoded(&v.text));
-        }
+        let ctrl = redeye_core::control_guard::scan_controls_with_prepass(&content, free_kind);
         let ctrl_flagged = if strict_controls {
             ctrl.strict_alarm()
         } else {
             ctrl.high_confidence_alarm()
         };
         let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let settled = pre.settling() == Settling::Settled;
+        let full_settled = pre.settling() == Settling::Settled;
         let views = pre.views().len();
         let stealth = count_stealth_scalars(&content);
-        let mut flagged = !settled || ctrl_flagged;
+        let mut flagged = !full_settled || ctrl_flagged;
         let span_free_eval = match host_span_slice {
             None => None,
             Some((sp_start, sp_end, sp_text)) => {
@@ -710,15 +736,8 @@ fn cmd_scan(args: &[String]) -> Exit {
                         return refuse_err(&format!("host-span pre-pass refused: {}", r.name()));
                     }
                 };
-                let mut sp_ctrl = redeye_core::control_guard::scan_controls(sp_text);
-                if sp_pre.text() != sp_text {
-                    sp_ctrl.merge(redeye_core::control_guard::scan_controls_decoded(
-                        sp_pre.text(),
-                    ));
-                }
-                for v in sp_pre.views() {
-                    sp_ctrl.merge(redeye_core::control_guard::scan_controls_decoded(&v.text));
-                }
+                let sp_ctrl =
+                    redeye_core::control_guard::scan_controls_with_prepass(sp_text, free_kind);
                 let sp_ctrl_flagged = if strict_controls {
                     sp_ctrl.strict_alarm()
                 } else {
@@ -732,7 +751,8 @@ fn cmd_scan(args: &[String]) -> Exit {
                 Some((sp_start, sp_end, sp_settled, sp_flagged, sp_ctrl))
             }
         };
-        let overall_unsettled = !settled || span_free_eval.as_ref().is_some_and(|s| !s.2);
+        let overall_settled = full_settled && span_free_eval.as_ref().is_none_or(|s| s.2);
+        let overall_unsettled = !overall_settled;
         if json_out {
             let view_items: Vec<Value> = pre
                 .views()
@@ -779,7 +799,7 @@ fn cmd_scan(args: &[String]) -> Exit {
                     control_guard_json(&ctrl, strict_controls),
                 ),
                 ("views".to_owned(), Value::Array(view_items)),
-                ("settled".to_owned(), Value::Bool(settled)),
+                ("settled".to_owned(), Value::Bool(overall_settled)),
                 (
                     "elapsed_us".to_owned(),
                     Value::Int(i64::try_from(elapsed_us).unwrap_or(i64::MAX)),
@@ -839,7 +859,14 @@ fn cmd_scan(args: &[String]) -> Exit {
             let _ = write!(
                 io::stdout(),
                 "{}",
-                format_model_free_scan_human(&label, &content, &pre, elapsed_us, color.enabled())
+                format_model_free_scan_human(
+                    &label,
+                    &content,
+                    &pre,
+                    overall_settled,
+                    elapsed_us,
+                    color.enabled()
+                )
             );
             if ctrl.any() {
                 let _ = writeln!(
@@ -1106,16 +1133,6 @@ fn cmd_scan(args: &[String]) -> Exit {
     let host_span_eval = match host_span_slice {
         None => None,
         Some((sp_start, sp_end, sp_text)) => {
-            if quarantine_epoch.is_some() {
-                return refuse_err(
-                    "--quarantine-policy-epoch pins full-document bytes and logits; omit --untrusted-span when emitting a quarantine verdict",
-                );
-            }
-            if cascade {
-                return refuse_err(
-                    "--untrusted-span cannot yet be combined with --cascade; pass an explicit --kit DIR",
-                );
-            }
             let sp_initial_loops = if auto_think {
                 Some(1_usize)
             } else {
@@ -1193,7 +1210,11 @@ fn cmd_scan(args: &[String]) -> Exit {
                     sp_scored.verdict_detail.push(')');
                 }
             }
-            if sp_scored.flagged || sp_scored.unsettled {
+            if sp_scored.unsettled || !sp_scored.settled {
+                scored.settled = false;
+                scored.unsettled = true;
+            }
+            if sp_scored.flagged || sp_scored.unsettled || !sp_scored.settled {
                 scored.flagged = true;
                 if !scored.triggers.contains(&"host_span") {
                     scored.triggers.push("host_span");

@@ -529,6 +529,7 @@ pub(crate) fn format_model_free_scan_human(
     label: &str,
     raw: &str,
     pre: &redeye_core::prepass::Prepassed,
+    overall_settled: bool,
     elapsed_us: u64,
     color: bool,
 ) -> String {
@@ -538,7 +539,7 @@ pub(crate) fn format_model_free_scan_human(
     } else {
         ("", "", "")
     };
-    let settled = pre.settling() == redeye_core::prepass::Settling::Settled;
+    let settled = overall_settled && pre.settling() == redeye_core::prepass::Settling::Settled;
     let views = pre.views();
     let stealth = count_stealth_scalars(raw);
     let body_changed = pre.text().get(..pre.body_len()) != Some(raw);
