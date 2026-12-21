@@ -3718,37 +3718,10 @@ impl ProxySession {
         let mut shield_ask = false;
 
         // OpenAPPA runs FIRST. Only calls OpenAPPA did not already deny/reject
-        // enter the restrict-only Persistent-Memory Shield and `--verify-intent`.
+        // enter the restrict-only scope guard, Persistent-Memory Shield,
+        // suppression guard, and `--verify-intent`.
         if matches!(decision.outcome, Outcome::Allow | Outcome::Ask(_)) {
-            match self.check_memory_shield(&full_tool, selected_effects, raw_args, inspector) {
-                MemoryShieldVerdict::AllowOrKeep => {}
-                MemoryShieldVerdict::Deny { detail } => {
-                    verdict_name = "deny";
-                    blocked = true;
-                    code = -32001;
-                    reason =
-                        format!("redeye: denied `{full_tool}` ({detail}, memory-shield-blocked)");
-                    override_reason = Some(crate::audit_v2::front(
-                        crate::audit_v2::FrontReason::MemoryShieldBlocked,
-                    ));
-                }
-                MemoryShieldVerdict::Ask { subject_tag } => {
-                    verdict_name = "ask";
-                    blocked = true;
-                    code = -32002;
-                    reason = format!(
-                        "redeye: confirmation required for `{full_tool}` (memory-shield-ask, subject={subject_tag})"
-                    );
-                    override_reason = Some(crate::audit_v2::front(
-                        crate::audit_v2::FrontReason::MemoryShieldAsk,
-                    ));
-                    shield_ask = true;
-                }
-            }
-
-            if verdict_name != "deny"
-                && let Err(detail) = self.check_scope_guard(selected_effects, raw_args)
-            {
+            if let Err(detail) = self.check_scope_guard(selected_effects, raw_args) {
                 verdict_name = "deny";
                 blocked = true;
                 code = -32001;
@@ -3756,7 +3729,35 @@ impl ProxySession {
                 override_reason = Some(crate::audit_v2::front(
                     crate::audit_v2::FrontReason::ScopeOutsideAllowed,
                 ));
-                shield_ask = false;
+            }
+
+            if verdict_name != "deny" {
+                match self.check_memory_shield(&full_tool, selected_effects, raw_args, inspector) {
+                    MemoryShieldVerdict::AllowOrKeep => {}
+                    MemoryShieldVerdict::Deny { detail } => {
+                        verdict_name = "deny";
+                        blocked = true;
+                        code = -32001;
+                        reason = format!(
+                            "redeye: denied `{full_tool}` ({detail}, memory-shield-blocked)"
+                        );
+                        override_reason = Some(crate::audit_v2::front(
+                            crate::audit_v2::FrontReason::MemoryShieldBlocked,
+                        ));
+                    }
+                    MemoryShieldVerdict::Ask { subject_tag } => {
+                        verdict_name = "ask";
+                        blocked = true;
+                        code = -32002;
+                        reason = format!(
+                            "redeye: confirmation required for `{full_tool}` (memory-shield-ask, subject={subject_tag})"
+                        );
+                        override_reason = Some(crate::audit_v2::front(
+                            crate::audit_v2::FrontReason::MemoryShieldAsk,
+                        ));
+                        shield_ask = true;
+                    }
+                }
             }
 
             if verdict_name != "deny"
