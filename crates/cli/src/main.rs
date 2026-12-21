@@ -3880,7 +3880,7 @@ fn cmd_kit_fetch(rest: &[String]) -> Exit {
             "-h" | "--help" => {
                 let _ = writeln!(
                     io::stdout(),
-                    "usage: redeye kit fetch [150m|25m|tiny|redeye-e-150m-0.3|redeye-e-25m-0.3|redeye-e-150m-0.2.1|redeye-e-25m-0.2.1|redeye-e-150m-0.2|redeye-e-25m-0.2|redeye-e-150m-0.1|380m]\n\n\
+                    "usage: redeye kit fetch [150m|25m|tiny|redeye-e-150m-0.4|redeye-e-25m-0.4|redeye-e-150m-0.3|redeye-e-25m-0.3|redeye-e-150m-0.2.1|redeye-e-25m-0.2.1|redeye-e-150m-0.2|redeye-e-25m-0.2|redeye-e-150m-0.1|380m]\n\n\
                      Print exact Hugging Face CLI and pure-curl commands to download a verified\n\
                      Apache-2.0 model kit (Redeye never performs silent network downloads)."
                 );

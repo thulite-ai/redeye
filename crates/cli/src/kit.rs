@@ -255,16 +255,20 @@ pub(crate) fn resolve_kit_dir_for(explicit: Option<&str>, deep: bool) -> Option<
     let order: &[&str] = if deep {
         &[
             "redeye-e-380m-0.1",
+            "redeye-e-150m-0.4",
             "redeye-e-150m-0.3",
             "redeye-e-150m-0.2.1",
             "redeye-e-150m-0.2",
             "redeye-e-150m-0.1",
+            "redeye-e-25m-0.4",
             "redeye-e-25m-0.3",
             "redeye-e-25m-0.2.1",
             "redeye-e-25m-0.2",
         ]
     } else {
         &[
+            "redeye-e-150m-0.4",
+            "redeye-e-25m-0.4",
             "redeye-e-150m-0.3",
             "redeye-e-25m-0.3",
             "redeye-e-150m-0.2.1",
@@ -3049,7 +3053,7 @@ fn write_kit_thresholds(out: &mut String, cuts: &KitCuts) {
 
 /// Format offline-friendly `redeye kit fetch` instructions (never performs hidden network I/O).
 ///
-/// Validates `name` against the released 0.3.0, immutable 0.2.1 / 0.2.0, and legacy 0.1.0 kits
+/// Validates `name` against the released 0.4.0, immutable 0.3.0 / 0.2.1 / 0.2.0, and legacy 0.1.0 kits
 /// (accepting short aliases `150m`, `25m`, `tiny`, and `380m`).
 ///
 /// # Errors
@@ -3057,8 +3061,10 @@ fn write_kit_thresholds(out: &mut String, cuts: &KitCuts) {
 /// Returns an error message when `name` does not match a known released kit.
 pub(crate) fn format_kit_fetch(name: Option<&str>) -> Result<String, String> {
     let target = match name {
-        None | Some("150m" | "redeye-e-150m-0.3") => "redeye-e-150m-0.3",
-        Some("25m" | "tiny" | "redeye-e-25m-0.3") => "redeye-e-25m-0.3",
+        None | Some("150m" | "redeye-e-150m-0.4") => "redeye-e-150m-0.4",
+        Some("25m" | "tiny" | "redeye-e-25m-0.4") => "redeye-e-25m-0.4",
+        Some("redeye-e-150m-0.3") => "redeye-e-150m-0.3",
+        Some("redeye-e-25m-0.3") => "redeye-e-25m-0.3",
         Some("redeye-e-150m-0.2.1") => "redeye-e-150m-0.2.1",
         Some("redeye-e-25m-0.2.1") => "redeye-e-25m-0.2.1",
         Some("redeye-e-150m-0.2") => "redeye-e-150m-0.2",
@@ -3067,7 +3073,7 @@ pub(crate) fn format_kit_fetch(name: Option<&str>) -> Result<String, String> {
         Some("380m" | "redeye-e-380m-0.1") => "redeye-e-380m-0.1",
         Some(other) => {
             return Err(format!(
-                "unknown model kit `{other}` (expected `150m`, `25m`, `tiny`, `redeye-e-150m-0.3`, `redeye-e-25m-0.3`, `redeye-e-150m-0.2.1`, `redeye-e-25m-0.2.1`, `redeye-e-150m-0.2`, `redeye-e-25m-0.2`, `redeye-e-150m-0.1`, or `380m`)"
+                "unknown model kit `{other}` (expected `150m`, `25m`, `tiny`, `redeye-e-150m-0.4`, `redeye-e-25m-0.4`, `redeye-e-150m-0.3`, `redeye-e-25m-0.3`, `redeye-e-150m-0.2.1`, `redeye-e-25m-0.2.1`, `redeye-e-150m-0.2`, `redeye-e-25m-0.2`, `redeye-e-150m-0.1`, or `380m`)"
             ));
         }
     };
@@ -3092,9 +3098,12 @@ pub(crate) fn format_kit_fetch(name: Option<&str>) -> Result<String, String> {
             "    done)\n\n",
             "Verify SHA-256 manifest, model card, and 0-ULP golden probe offline:\n",
             "  redeye kit verify \"{dest_s}\"\n\n",
-            "Available 0.3.0 sovereign from-scratch kits (Apache-2.0, recommended):\n",
-            "  - redeye-e-150m-0.3    (alias: 150m · Redeye-Base-150M Q8 + X-Ray + shared-state Decide-LoRA, ~229 MiB)\n",
-            "  - redeye-e-25m-0.3     (alias: 25m, tiny · Redeye-Tiny-25M Q8 fast cascade tier + cascade.json + Decide-LoRA, ~63 MiB)\n\n",
+            "Available 0.4.0 sovereign from-scratch kits (Apache-2.0, recommended):\n",
+            "  - redeye-e-150m-0.4    (alias: 150m · Redeye-Base-150M Q8 + tap fusion + looped depth + X-Ray + r=48 Decide-LoRA, ~235 MiB)\n",
+            "  - redeye-e-25m-0.4     (alias: 25m, tiny · Redeye-Tiny-25M Q8 fast cascade tier + tap fusion + looped depth + r=32 Decide-LoRA, ~65 MiB)\n\n",
+            "Immutable 0.3.0 sovereign kits:\n",
+            "  - redeye-e-150m-0.3    (Redeye-Base-150M v0.3.0 Q8 + r=24 Decide-LoRA, ~229 MiB)\n",
+            "  - redeye-e-25m-0.3     (Redeye-Tiny-25M v0.3.0 Q8 + r=16 Decide-LoRA, ~63 MiB)\n\n",
             "Immutable 0.2.1 sovereign kits:\n",
             "  - redeye-e-150m-0.2.1  (Redeye-Base-150M v0.2.1 Q8, ~222 MiB)\n",
             "  - redeye-e-25m-0.2.1   (Redeye-Tiny-25M v0.2.1 Q8, ~62 MiB)\n\n",
