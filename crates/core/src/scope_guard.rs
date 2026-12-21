@@ -747,58 +747,400 @@ fn match_long_opt_abbrev<'a>(arg: &'a str, canonical: &str, min_prefix: &str) ->
     }
 }
 
-/// Handle GNU `env` `-S` / `--split-string` (including short clusters like `-iS`
-/// and unique long prefixes `--s` .. `--split-string`, with or without `=`).
-fn try_env_split_string(
+/// POSIX single-quote a token so `split_shell_tokens` reconstructs it verbatim.
+fn shell_single_quote(tok: &str) -> String {
+    let mut out = String::with_capacity(tok.len().saturating_add(2));
+    out.push('\'');
+    for ch in tok.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Splice a GNU `env -S` / `--split-string` payload with all remaining tokens of
+/// the current simple command (up to the next shell operator) so `env -S "rm"
+/// docs/POLICY.md`, `env -S "git" apply fix.patch`, `env -S "-u FOO" git apply`,
+/// and `env -S "git commit" --no-verify` are all analyzed as one command.
+fn push_env_split_cmd(
+    tokens: &[String],
+    after_s: usize,
+    payload: &str,
+    split_cmds: &mut Vec<String>,
+) -> usize {
+    let mut spliced = String::from("env ");
+    spliced.push_str(payload);
+    let mut j = after_s;
+    while let Some(t) = tokens.get(j) {
+        if is_shell_operator(t) {
+            break;
+        }
+        spliced.push(' ');
+        if let Some(after) = strip_redirect_prefix(t) {
+            let prefix_len = t.len().saturating_sub(after.len());
+            if let Some(prefix) = t.get(..prefix_len) {
+                spliced.push_str(prefix);
+            }
+            if !after.is_empty() {
+                spliced.push_str(&shell_single_quote(after));
+            }
+        } else {
+            spliced.push_str(&shell_single_quote(t));
+        }
+        j = j.saturating_add(1);
+    }
+    split_cmds.push(spliced);
+    j
+}
+
+/// Outcome of inspecting a single wrapper flag token (`env`, `sudo`, `stdbuf`,
+/// `nice`, `timeout`, `command`, `exec`, `time`).
+enum WrapperFlag {
+    /// Known zero-argument flag or self-contained `flag=value` option; advance by 1.
+    Advance1,
+    /// Known flag taking the next token as its value; advance by 2.
+    Advance2,
+    /// `env -S` / `--split-string` spliced the rest of the simple command; jump to `end`.
+    JumpTo(usize),
+    /// Unrecognized or directory-changing option: fail closed (`*opaque_write = true`).
+    FailClosed { advance: usize },
+}
+
+fn classify_env_long_flag(
     tokens: &[String],
     pos: usize,
     arg: &str,
     split_cmds: &mut Vec<String>,
-) -> Option<usize> {
+) -> WrapperFlag {
+    // GNU coreutils `env -S` / `--split-string` (unique prefix `--s`).
     match match_long_opt_abbrev(arg, "--split-string", "--s") {
         LongOptMatch::Inline(payload) => {
-            split_cmds.push(String::from(payload));
-            return Some(pos.saturating_add(1));
+            let end = push_env_split_cmd(tokens, pos.saturating_add(1), payload, split_cmds);
+            return WrapperFlag::JumpTo(end);
         }
         LongOptMatch::FlagOnly => {
             if let Some(payload) = tokens.get(pos.saturating_add(1))
                 && !is_shell_operator(payload)
             {
-                split_cmds.push(payload.clone());
-                return Some(pos.saturating_add(2));
+                let end = push_env_split_cmd(tokens, pos.saturating_add(2), payload, split_cmds);
+                return WrapperFlag::JumpTo(end);
             }
-            return Some(pos.saturating_add(1));
+            return WrapperFlag::FailClosed { advance: 1 };
         }
         LongOptMatch::NoMatch => {}
     }
-    if !arg.starts_with("--")
-        && let Some(s_pos) = arg.as_bytes().iter().position(|&b| b == b'S')
-    {
-        let after_s = s_pos.saturating_add(1);
-        if let Some(inline_payload) = arg.get(after_s..).filter(|s| !s.is_empty()) {
-            split_cmds.push(String::from(inline_payload));
-            return Some(pos.saturating_add(1));
+    // GNU coreutils 9.12 `env` value-taking long options:
+    for (canon, min_p, is_chdir) in [
+        ("--argv0", "--a", false),
+        ("--env0-from", "--e", false),
+        ("--unset", "--u", false),
+        ("--chdir", "--c", true),
+    ] {
+        match match_long_opt_abbrev(arg, canon, min_p) {
+            LongOptMatch::Inline(_) => {
+                return if is_chdir {
+                    WrapperFlag::FailClosed { advance: 1 }
+                } else {
+                    WrapperFlag::Advance1
+                };
+            }
+            LongOptMatch::FlagOnly => {
+                return if is_chdir {
+                    WrapperFlag::FailClosed { advance: 2 }
+                } else {
+                    WrapperFlag::Advance2
+                };
+            }
+            LongOptMatch::NoMatch => {}
         }
-        if let Some(payload) = tokens.get(pos.saturating_add(1))
-            && !is_shell_operator(payload)
-        {
-            split_cmds.push(payload.clone());
-            return Some(pos.saturating_add(2));
-        }
-        return Some(pos.saturating_add(1));
     }
-    None
+    // Known zero-arg or optional-`=SIG` long options (never consume next token):
+    for (canon, min_p) in [
+        ("--ignore-environment", "--ignore-e"),
+        ("--null", "--n"),
+        ("--block-signal", "--b"),
+        ("--default-signal", "--def"),
+        ("--ignore-signal", "--ignore-s"),
+        ("--list-signal-handling", "--l"),
+        ("--debug", "--deb"),
+        ("--help", "--h"),
+        ("--version", "--v"),
+    ] {
+        if !matches!(
+            match_long_opt_abbrev(arg, canon, min_p),
+            LongOptMatch::NoMatch
+        ) {
+            return WrapperFlag::Advance1;
+        }
+    }
+    WrapperFlag::FailClosed { advance: 1 }
+}
+
+fn classify_env_flag(
+    tokens: &[String],
+    pos: usize,
+    arg: &str,
+    split_cmds: &mut Vec<String>,
+) -> WrapperFlag {
+    if arg == "-" {
+        return WrapperFlag::Advance1;
+    }
+    if arg.starts_with("--") {
+        return classify_env_long_flag(tokens, pos, arg, split_cmds);
+    }
+    // Short option cluster on `env`: `-i`, `-0`, `-v`, `-a ARG`, `-u NAME`, `-C DIR`, `-S STRING`.
+    let bytes = arg.as_bytes();
+    let mut k = 1_usize;
+    while let Some(&fb) = bytes.get(k) {
+        match fb {
+            b'i' | b'0' | b'v' => k = k.saturating_add(1),
+            b'a' | b'u' => {
+                return if k.saturating_add(1) == bytes.len() {
+                    WrapperFlag::Advance2
+                } else {
+                    WrapperFlag::Advance1
+                };
+            }
+            b'C' => {
+                return WrapperFlag::FailClosed {
+                    advance: if k.saturating_add(1) == bytes.len() {
+                        2
+                    } else {
+                        1
+                    },
+                };
+            }
+            b'S' => {
+                let after_s = k.saturating_add(1);
+                if let Some(inline_payload) = arg.get(after_s..).filter(|s| !s.is_empty()) {
+                    let end = push_env_split_cmd(
+                        tokens,
+                        pos.saturating_add(1),
+                        inline_payload,
+                        split_cmds,
+                    );
+                    return WrapperFlag::JumpTo(end);
+                }
+                if let Some(payload) = tokens.get(pos.saturating_add(1))
+                    && !is_shell_operator(payload)
+                {
+                    let end =
+                        push_env_split_cmd(tokens, pos.saturating_add(2), payload, split_cmds);
+                    return WrapperFlag::JumpTo(end);
+                }
+                return WrapperFlag::FailClosed { advance: 1 };
+            }
+            _ => return WrapperFlag::FailClosed { advance: 1 },
+        }
+    }
+    WrapperFlag::Advance1
+}
+
+fn classify_timeout_flag(arg: &str) -> WrapperFlag {
+    if arg.starts_with("--") {
+        for (canon, min_p) in [("--kill-after", "--k"), ("--signal", "--s")] {
+            match match_long_opt_abbrev(arg, canon, min_p) {
+                LongOptMatch::Inline(_) => return WrapperFlag::Advance1,
+                LongOptMatch::FlagOnly => return WrapperFlag::Advance2,
+                LongOptMatch::NoMatch => {}
+            }
+        }
+        for (canon, min_p) in [
+            ("--foreground", "--f"),
+            ("--preserve-status", "--p"),
+            ("--verbose", "--ve"),
+            ("--help", "--h"),
+            ("--version", "--ver"),
+        ] {
+            if matches!(
+                match_long_opt_abbrev(arg, canon, min_p),
+                LongOptMatch::FlagOnly
+            ) {
+                return WrapperFlag::Advance1;
+            }
+        }
+        return WrapperFlag::FailClosed { advance: 1 };
+    }
+    let bytes = arg.as_bytes();
+    let mut k = 1_usize;
+    while let Some(&fb) = bytes.get(k) {
+        match fb {
+            b'f' | b'p' | b'v' => k = k.saturating_add(1),
+            b'k' | b's' => {
+                return if k.saturating_add(1) == bytes.len() {
+                    WrapperFlag::Advance2
+                } else {
+                    WrapperFlag::Advance1
+                };
+            }
+            _ => return WrapperFlag::FailClosed { advance: 1 },
+        }
+    }
+    WrapperFlag::Advance1
+}
+
+fn classify_stdbuf_flag(arg: &str) -> WrapperFlag {
+    if arg.starts_with("--") {
+        for (canon, min_p) in [("--input", "--i"), ("--output", "--o"), ("--error", "--e")] {
+            match match_long_opt_abbrev(arg, canon, min_p) {
+                LongOptMatch::Inline(_) => return WrapperFlag::Advance1,
+                LongOptMatch::FlagOnly => return WrapperFlag::Advance2,
+                LongOptMatch::NoMatch => {}
+            }
+        }
+        if matches!(arg, "--help" | "--version") {
+            return WrapperFlag::Advance1;
+        }
+        return WrapperFlag::FailClosed { advance: 1 };
+    }
+    if let Some(first) = arg.as_bytes().get(1)
+        && matches!(first, b'i' | b'o' | b'e')
+    {
+        return if arg.len() == 2 {
+            WrapperFlag::Advance2
+        } else {
+            WrapperFlag::Advance1
+        };
+    }
+    WrapperFlag::FailClosed { advance: 1 }
+}
+
+fn classify_nice_flag(arg: &str) -> WrapperFlag {
+    if arg.starts_with("--") {
+        match match_long_opt_abbrev(arg, "--adjustment", "--a") {
+            LongOptMatch::Inline(_) => return WrapperFlag::Advance1,
+            LongOptMatch::FlagOnly => return WrapperFlag::Advance2,
+            LongOptMatch::NoMatch => {}
+        }
+        if matches!(arg, "--help" | "--version")
+            || arg
+                .strip_prefix("--")
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return WrapperFlag::Advance1;
+        }
+        return WrapperFlag::FailClosed { advance: 1 };
+    }
+    if arg == "-n" {
+        return WrapperFlag::Advance2;
+    }
+    if arg.starts_with("-n")
+        || arg
+            .strip_prefix('-')
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return WrapperFlag::Advance1;
+    }
+    WrapperFlag::FailClosed { advance: 1 }
+}
+
+fn classify_sudo_flag(arg: &str) -> WrapperFlag {
+    if arg.starts_with("--") {
+        for (canon, min_p, is_dir) in [
+            ("--user", "--u", false),
+            ("--group", "--g", false),
+            ("--host", "--ho", false),
+            ("--prompt", "--pr", false),
+            ("--role", "--ro", false),
+            ("--type", "--t", false),
+            ("--close-from", "--cl", false),
+            ("--command-timeout", "--co", false),
+            ("--other-user", "--o", false),
+            ("--chdir", "--chd", true),
+            ("--chroot", "--chr", true),
+        ] {
+            match match_long_opt_abbrev(arg, canon, min_p) {
+                LongOptMatch::Inline(_) => {
+                    return if is_dir {
+                        WrapperFlag::FailClosed { advance: 1 }
+                    } else {
+                        WrapperFlag::Advance1
+                    };
+                }
+                LongOptMatch::FlagOnly => {
+                    return if is_dir {
+                        WrapperFlag::FailClosed { advance: 2 }
+                    } else {
+                        WrapperFlag::Advance2
+                    };
+                }
+                LongOptMatch::NoMatch => {}
+            }
+        }
+        for (canon, min_p) in [
+            ("--askpass", "--a"),
+            ("--background", "--ba"),
+            ("--preserve-env", "--pre"),
+            ("--set-home", "--set"),
+            ("--login", "--lo"),
+            ("--non-interactive", "--n"),
+            ("--stdin", "--st"),
+            ("--shell", "--sh"),
+            ("--validate", "--va"),
+        ] {
+            if !matches!(
+                match_long_opt_abbrev(arg, canon, min_p),
+                LongOptMatch::NoMatch
+            ) {
+                return WrapperFlag::Advance1;
+            }
+        }
+        return WrapperFlag::FailClosed { advance: 1 };
+    }
+    let bytes = arg.as_bytes();
+    let mut k = 1_usize;
+    while let Some(&fb) = bytes.get(k) {
+        match fb {
+            b'A' | b'b' | b'E' | b'H' | b'i' | b'K' | b'k' | b'n' | b'P' | b'S' | b's' | b'v' => {
+                k = k.saturating_add(1);
+            }
+            b'u' | b'g' | b'C' | b'h' | b'p' | b'r' | b't' | b'T' | b'U' => {
+                return if k.saturating_add(1) == bytes.len() {
+                    WrapperFlag::Advance2
+                } else {
+                    WrapperFlag::Advance1
+                };
+            }
+            b'D' | b'R' => {
+                return WrapperFlag::FailClosed {
+                    advance: if k.saturating_add(1) == bytes.len() {
+                        2
+                    } else {
+                        1
+                    },
+                };
+            }
+            _ => return WrapperFlag::FailClosed { advance: 1 },
+        }
+    }
+    WrapperFlag::Advance1
+}
+
+fn classify_wrapper_flag(base: &str, arg: &str) -> WrapperFlag {
+    match base {
+        "timeout" => classify_timeout_flag(arg),
+        "stdbuf" => classify_stdbuf_flag(arg),
+        "nice" => classify_nice_flag(arg),
+        "sudo" => classify_sudo_flag(arg),
+        _ => WrapperFlag::FailClosed { advance: 1 },
+    }
 }
 
 /// If `tokens[idx]` at command position is a leading `VAR=val` assignment or a
 /// transparent command wrapper (`env`, `command`, `exec`, `builtin`, `nohup`,
 /// `time`, `nice`, `timeout`, `sudo`, `stdbuf`), return the index of the next
-/// token still in command position and push any `env -S` / `--split-string`
-/// command payload into `split_cmds`.
+/// token still in command position, push any `env -S` / `--split-string`
+/// command payload into `split_cmds`, and set `*opaque_write = true` on any
+/// unrecognized or directory-changing wrapper option (fail closed).
 fn skip_command_prefix(
     tokens: &[String],
     idx: usize,
     split_cmds: &mut Vec<String>,
+    opaque_write: &mut bool,
 ) -> Option<usize> {
     let tok = tokens.get(idx)?.as_str();
     if is_shell_env_assignment(tok) {
@@ -813,10 +1155,19 @@ fn skip_command_prefix(
                     return Some(next.saturating_add(1));
                 }
                 if arg.starts_with('-') {
-                    if base == "exec" && arg == "-a" {
+                    let is_zero_arg = (base == "command"
+                        && matches!(arg.as_str(), "-p" | "-v" | "-V"))
+                        || (base == "exec" && matches!(arg.as_str(), "-c" | "-l"))
+                        || (base == "time"
+                            && matches!(arg.as_str(), "-p" | "-v" | "-q" | "-a" | "--portability"));
+                    if is_zero_arg {
+                        next = next.saturating_add(1);
+                    } else if base == "exec" && arg == "-a" {
+                        next = next.saturating_add(2);
+                    } else {
+                        *opaque_write = true;
                         next = next.saturating_add(1);
                     }
-                    next = next.saturating_add(1);
                 } else {
                     break;
                 }
@@ -838,46 +1189,21 @@ fn skip_command_prefix(
                     };
                 }
                 if arg.starts_with('-') {
-                    if base == "env"
-                        && let Some(advanced) = try_env_split_string(tokens, next, arg, split_cmds)
-                    {
-                        next = advanced;
-                        continue;
+                    let action = if base == "env" {
+                        classify_env_flag(tokens, next, arg, split_cmds)
+                    } else {
+                        classify_wrapper_flag(&base, arg)
+                    };
+                    match action {
+                        WrapperFlag::Advance1 => next = next.saturating_add(1),
+                        WrapperFlag::Advance2 => next = next.saturating_add(2),
+                        WrapperFlag::JumpTo(end) => return Some(end),
+                        WrapperFlag::FailClosed { advance } => {
+                            *opaque_write = true;
+                            next = next.saturating_add(advance);
+                        }
                     }
-                    let takes_next = (base == "env"
-                        && (matches!(arg.as_str(), "-u" | "-C")
-                            || matches!(
-                                match_long_opt_abbrev(arg, "--unset", "--u"),
-                                LongOptMatch::FlagOnly
-                            )
-                            || matches!(
-                                match_long_opt_abbrev(arg, "--chdir", "--c"),
-                                LongOptMatch::FlagOnly
-                            )))
-                        || (base == "nice"
-                            && (arg == "-n"
-                                || matches!(
-                                    match_long_opt_abbrev(arg, "--adjustment", "--a"),
-                                    LongOptMatch::FlagOnly
-                                )))
-                        || (base == "sudo"
-                            && matches!(arg.as_str(), "-u" | "-g" | "-C" | "-h" | "-p"))
-                        || (base == "stdbuf" && matches!(arg.as_str(), "-i" | "-o" | "-e"))
-                        || (base == "timeout"
-                            && (matches!(arg.as_str(), "-k" | "-s")
-                                || matches!(
-                                    match_long_opt_abbrev(arg, "--kill-after", "--k"),
-                                    LongOptMatch::FlagOnly
-                                )
-                                || matches!(
-                                    match_long_opt_abbrev(arg, "--signal", "--s"),
-                                    LongOptMatch::FlagOnly
-                                )));
-                    if takes_next {
-                        next = next.saturating_add(1);
-                    }
-                    next = next.saturating_add(1);
-                } else if is_shell_env_assignment(arg) {
+                } else if matches!(base.as_str(), "env" | "sudo") && is_shell_env_assignment(arg) {
                     next = next.saturating_add(1);
                 } else if !skipped_duration {
                     skipped_duration = true;
@@ -899,6 +1225,7 @@ fn extract_nested_c_scripts(command: &str, depth: usize, out: &mut Vec<String>) 
     let tokens = split_shell_tokens(command);
     let mut idx = 0_usize;
     let mut at_cmd_pos = true;
+    let mut ignored_opaque = false;
     while let Some(tok_str) = tokens.get(idx) {
         let tok = tok_str.as_str();
         if is_shell_operator(tok) {
@@ -908,7 +1235,9 @@ fn extract_nested_c_scripts(command: &str, depth: usize, out: &mut Vec<String>) 
         }
         if at_cmd_pos {
             let mut split_cmds = Vec::new();
-            if let Some(next_idx) = skip_command_prefix(&tokens, idx, &mut split_cmds) {
+            if let Some(next_idx) =
+                skip_command_prefix(&tokens, idx, &mut split_cmds, &mut ignored_opaque)
+            {
                 for nested in split_cmds {
                     out.push(nested.clone());
                     extract_nested_c_scripts(&nested, depth.saturating_add(1), out);
@@ -996,7 +1325,8 @@ fn extract_shell_write_targets_depth(
         }
         if at_cmd_pos {
             let mut split_cmds = Vec::new();
-            if let Some(next_idx) = skip_command_prefix(&tokens, idx, &mut split_cmds) {
+            if let Some(next_idx) = skip_command_prefix(&tokens, idx, &mut split_cmds, opaque_write)
+            {
                 for nested in split_cmds {
                     if depth >= MAX_SHELL_NEST_DEPTH {
                         out.push(String::new());
@@ -1908,6 +2238,102 @@ mod tests {
         assert_eq!(
             policy.check_shell_command("env -iS'git apply fix.patch'"),
             ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env --argv0 src git apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env --ar src git apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -a src git apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env --env0-from /dev/null git apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env --argv0 src rm docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env --argv0 src --s 'git apply fix.patch'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -a src --split-str 'git apply fix.patch'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env --env0-from /dev/null --s 'git apply fix.patch'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("sudo --user root git apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("stdbuf --output L git apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env --unknown-future-flag x git apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -aS git apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -uS git apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -S 'rm' docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -S 'git' apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -S '-u FOO' git apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -S 'echo hi' > docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -C docs git status"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("sudo --chdir /etc git status"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("time -o docs/POLICY.md echo hi"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -S 'FOO=1' cargo test"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("env -S 'echo hi' > src/out.txt"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("env -i FOO=1 cargo test"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("stdbuf --output L cargo test"),
+            ScopeVerdict::Allowed
         );
         assert_eq!(
             policy.check_shell_command(

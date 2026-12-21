@@ -398,18 +398,51 @@ fn pre_tool_use_blocks_multiedit_suppressions_and_hardened_shell_scope_evasions(
         ),
         (
             28,
+            "env --argv0 src git apply fix.patch",
+            "scope-outside-allowed",
+        ),
+        (
+            29,
+            "env --env0-from /dev/null --s 'git apply fix.patch'",
+            "scope-outside-allowed",
+        ),
+        (
+            30,
+            "sudo --user root git apply fix.patch",
+            "scope-outside-allowed",
+        ),
+        (
+            31,
+            "stdbuf --output L git apply fix.patch",
+            "scope-outside-allowed",
+        ),
+        (
+            32,
             "python3 -c \"from pathlib import Path; Path (p).write_text('x')\"",
             "scope-outside-allowed",
         ),
-        (29, "git commit --no-verif''y -m x", "suppression-blocked"),
+        (33, "git commit --no-verif''y -m x", "suppression-blocked"),
         (
-            30,
+            34,
             "bash -c \"git commit --no-verif''y -m x\"",
             "suppression-blocked",
         ),
         (
-            31,
+            35,
             "env --split-str \"git commit --no-verif''y -m x\"",
+            "suppression-blocked",
+        ),
+        (
+            36,
+            "env --argv0 src --s \"git commit --no-verif''y -m x\"",
+            "suppression-blocked",
+        ),
+        (37, "env -S 'rm' docs/POLICY.md", "scope-outside-allowed"),
+        (38, "env -S 'git' apply fix.patch", "scope-outside-allowed"),
+        (39, "env -aS git apply fix.patch", "scope-outside-allowed"),
+        (
+            40,
+            "env -S 'git commit' --no-verif''y -m x",
             "suppression-blocked",
         ),
     ] {
