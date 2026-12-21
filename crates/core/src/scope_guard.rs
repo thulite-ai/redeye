@@ -1462,10 +1462,12 @@ fn scan_dq_backtick(command: &str, start: usize, out: &mut Vec<String>) -> usize
 }
 
 /// Remove POSIX/bash line continuations (`\<LF>` and `\<CR><LF>`) in unquoted
-/// and double-quoted contexts while preserving single-quoted `'...'` and
-/// ANSI-C `$'...'` literals verbatim.
+/// and double-quoted contexts, and strip unquoted word-start `# ...` comments
+/// up to (not including) the terminating physical `\n`, while preserving
+/// single-quoted `'...'` and true ANSI-C `$'...'` literals (never mistaking an
+/// escaped `\$'` for ANSI-C).
 fn strip_posix_line_continuations(s: &str) -> String {
-    if !s.contains('\\') {
+    if !s.contains('\\') && !s.contains('#') {
         return String::from(s);
     }
     let mut out = String::with_capacity(s.len());
@@ -1473,6 +1475,8 @@ fn strip_posix_line_continuations(s: &str) -> String {
     let mut in_single = false;
     let mut in_ansi_c = false;
     let mut in_double = false;
+    let mut at_word_start = true;
+    let mut prev_unescaped_dollar = false;
     while let Some(c) = chars.next() {
         if in_single {
             if in_ansi_c && c == '\\' {
@@ -1489,6 +1493,16 @@ fn strip_posix_line_continuations(s: &str) -> String {
             out.push(c);
             continue;
         }
+        if !in_double && at_word_start && c == '#' {
+            prev_unescaped_dollar = false;
+            while let Some(&next) = chars.peek() {
+                if next == '\n' {
+                    break;
+                }
+                let _ = chars.next();
+            }
+            continue;
+        }
         if c == '\\' {
             match chars.peek() {
                 Some(&'\n') => {
@@ -1503,6 +1517,8 @@ fn strip_posix_line_continuations(s: &str) -> String {
                     }
                     out.push('\\');
                     out.push('\r');
+                    prev_unescaped_dollar = false;
+                    at_word_start = false;
                     continue;
                 }
                 _ => {
@@ -1510,22 +1526,44 @@ fn strip_posix_line_continuations(s: &str) -> String {
                     if let Some(next) = chars.next() {
                         out.push(next);
                     }
+                    prev_unescaped_dollar = false;
+                    at_word_start = false;
                     continue;
                 }
             }
         }
         if !in_double && c == '\'' {
             in_single = true;
-            in_ansi_c = out.ends_with('$');
+            in_ansi_c = prev_unescaped_dollar;
+            prev_unescaped_dollar = false;
+            at_word_start = false;
             out.push(c);
             continue;
         }
         if c == '"' {
             in_double = !in_double;
+            prev_unescaped_dollar = false;
+            at_word_start = false;
+            out.push(c);
+            continue;
+        }
+        prev_unescaped_dollar = !in_double && c == '$';
+        if !in_double {
+            at_word_start = c.is_ascii_whitespace()
+                || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '`');
         }
         out.push(c);
     }
     out
+}
+
+/// True iff `path` reads commands/scripts dynamically from stdin or an fd path.
+fn is_stdin_or_fd_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower == "/dev/stdin"
+        || lower.starts_with("/dev/fd/")
+        || lower.starts_with("/proc/self/fd/")
+        || lower.starts_with("/proc/thread-self/fd/")
 }
 
 /// Extract unescaped `$(...)` and `` `...` `` command substitutions appearing
@@ -1685,6 +1723,8 @@ fn parse_shell_invocation(
         if seen_c {
             c_script = Some(String::from(arg));
             j = j.saturating_add(1);
+        } else if is_stdin_or_fd_path(arg) {
+            *opaque_write = true;
         } else {
             has_script_file = true;
         }
@@ -1790,6 +1830,9 @@ fn parse_python_invocation(
             }
             j = j.saturating_add(step);
             continue;
+        }
+        if is_stdin_or_fd_path(arg) {
+            *opaque_write = true;
         }
         has_target = true;
         break;
@@ -2197,6 +2240,36 @@ fn extract_shell_write_targets_depth(
                     );
                 }
             }
+            idx = j;
+            continue;
+        }
+        if verb_is_start && matches!(lower.as_str(), "source" | ".") {
+            let mut j = idx.saturating_add(1);
+            let mut target_opt: Option<&str> = None;
+            while let Some(arg_str) = tokens.get(j) {
+                let arg = arg_str.as_str();
+                if is_shell_operator(arg) {
+                    if arg == "`" {
+                        *opaque_write = true;
+                    }
+                    break;
+                }
+                if let Some(after_redir) = skip_mid_command_redirect(&tokens, j, Some(out)) {
+                    j = after_redir;
+                    continue;
+                }
+                if arg == "--" {
+                    j = j.saturating_add(1);
+                    continue;
+                }
+                target_opt = Some(arg);
+                j = j.saturating_add(1);
+                break;
+            }
+            if piped_in || target_opt.is_none_or(is_stdin_or_fd_path) {
+                *opaque_write = true;
+            }
+            piped_in = false;
             idx = j;
             continue;
         }
@@ -3512,6 +3585,46 @@ mod tests {
         );
         assert_eq!(
             policy.check_shell_command("cargo test |& tee src/test.log"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi # comment\\\nrm docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi # it's\\\nrm docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi # it's\nrm docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("\\$'x\\'; r\\\nm docs/POLICY.md; echo ''"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo 'rm docs/POLICY.md' | source /dev/stdin"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo 'rm docs/POLICY.md' |& . /dev/stdin"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo 'rm docs/POLICY.md' | bash /dev/stdin"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo \"open('docs/POLICY.md','w')\" | python3 /dev/stdin"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("source .venv/bin/activate && cargo test"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("echo foo#bar\ncargo test"),
             ScopeVerdict::Allowed
         );
         assert_eq!(
