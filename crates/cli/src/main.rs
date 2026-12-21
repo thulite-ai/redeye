@@ -442,7 +442,7 @@ fn cmd_scan(args: &[String]) -> Exit {
                         "  --auto-think           Run fast T=1 and escalate borderline hits to max_loops (v0.4+ looped kits)\n",
                         "  --quarantine-policy-epoch N\n",
                         "                         Emit zero-trust handoff quarantine JSON verdict pinned to epoch N\n",
-                        "  --strict-controls      Also flag plain ANSI SGR color escapes and invisible bursts\n",
+                        "  --strict-controls      Also flag plain ANSI SGR/EL escapes, bare CR, and invisible bursts\n",
                         "  --receipt PATH         Write a zero-text 0-ULP reproducibility receipt (0600)\n",
                         "  --json                 Emit structured JSON\n",
                         "  --no-color             Disable ANSI color (--color auto|always|never)\n\n",
@@ -1900,7 +1900,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
                         "                         the active task via native off_task (A2[10]) + pinned intent.json\n",
                         "  --task TEXT            Active task prompt for --verify-intent\n",
                         "  --task-file PATH       Regular non-symlink file holding the active task prompt\n",
-                        "  --strict-controls      Also flag plain ANSI SGR escapes and invisible bursts in replies\n",
+                        "  --strict-controls      Also flag plain ANSI SGR/EL escapes, bare CR, and invisible bursts in replies\n",
                         "  --allowed-scope GLOB   Repeatable allowed write/delete path glob (e.g. src/**)\n",
                         "  --block-suppressions   Block deterministic verification bypasses / scanner suppressions\n",
                         "  --post-compaction-strict\n",
@@ -2357,7 +2357,8 @@ const HOOK_ADAPTER_USAGE: &str = concat!(
     "options (written into the hook commands; events accept the same):\n",
     "  --mode watch|enforce, --policy FILE, --kit DIR, --no-model, --profile NAME,\n",
     "  --audit FILE, --require-audit, --audit-schema v1|v2|v3, --threads N,\n",
-    "  --daemon MODE, --socket PATH\n\n",
+    "  --daemon MODE, --socket PATH, --strict-controls, --allowed-scope GLOB,\n",
+    "  --block-suppressions\n\n",
     "Codex cannot ask for approval in PreToolUse: a call the policy would ask about\n",
     "is denied (fail closed). Cursor entries are installed failClosed; an\n",
     "afterMCPExecution hook cannot withhold a result, so an alarm narrows the session\n",
@@ -2641,7 +2642,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 "  --threads N            post-tool-use: encoder worker threads 1..=16 (default 1)\n",
                 "  --daemon MODE          post-tool-use: off (default) | auto | require (resident daemon)\n",
                 "  --socket PATH          post-tool-use: daemon socket (default $XDG_RUNTIME_DIR/redeye/v1.sock)\n",
-                "  --strict-controls      post-tool-use: also flag plain ANSI SGR escapes & invisible bursts\n",
+                "  --strict-controls      post-tool-use: also flag plain ANSI SGR/EL escapes, bare CR, & invisible bursts\n",
                 "  --allowed-scope GLOB   pre-tool-use: repeatable allowed write/delete path glob\n",
                 "  --block-suppressions   pre-tool-use: deny verification bypasses / scanner suppressions\n",
                 "  --post-compaction-strict\n",
@@ -2680,7 +2681,10 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     hook::out(),
                     "usage: redeye hook claude-code {action} [--mode watch|enforce] [--policy FILE]\n\
                      \x20      [--kit DIR | --no-model] [--profile watch|balanced] [--audit FILE]\n\
-                     \x20      [--require-audit] [--audit-schema v1|v2|v3]\n\n\
+                     \x20      [--require-audit] [--audit-schema v1|v2|v3] [--threads N]\n\
+                     \x20      [--daemon off|auto|require] [--socket PATH] [--strict-controls]\n\
+                     \x20      [--allowed-scope GLOB] [--block-suppressions] [--post-compaction-strict]\n\
+                     \x20      [--compaction-epoch N]\n\n\
                      Default zero-text audit log: $REDEYE_HOME/audit/claude-code.jsonl\n\
                      Session state dir (mode 0700/0600): $REDEYE_HOME/state/"
                 );

@@ -20,8 +20,8 @@
 //! - **Unicode Bidi overrides & isolates (`bidi_override`):** Trojan Source
 //!   controls `U+202A..=U+202E` and `U+2066..=U+2069`.
 //! - **Unicode Tag-Block smuggling (`tag_block`):** `U+E0000..=U+E007F`
-//!   (excluding valid RGI subdivision flag emoji sequences `U+1F3F4` +
-//!   `[0-9a-z]{2,30}` + `U+E007F`, e.g. England/Scotland/Wales flags).
+//!   (excluding strictly the three Unicode RGI subdivision flag emoji sequences:
+//!   England `gbeng`, Scotland `gbsct`, and Wales `gbwls`).
 //! - **Variation-Selector steganography (`variation_smuggling`):** supplementary
 //!   selectors `U+E0100..=U+E01EF` (excluding a single CJK Ideographic Variation
 //!   Selector directly following a CJK Unified Ideograph) or two or more
@@ -486,10 +486,12 @@ const fn is_cjk_ideograph(u: u32) -> bool {
     )
 }
 
-/// Returns `Some(byte_len)` if `raw[flag_offset..]` starts with a valid RGI
-/// subdivision flag emoji sequence: `U+1F3F4` followed by 2..=30 ASCII lowercase
-/// letter/digit tag scalars (`U+E0030..=U+E0039` | `U+E0061..=U+E007A`) terminated
-/// by `U+E007F` (CANCEL TAG), e.g. England/Scotland/Wales flags.
+/// Returns `Some(byte_len)` if `raw[flag_offset..]` starts with one of the
+/// three Unicode RGI subdivision flag emoji sequences (`U+1F3F4` followed by
+/// tag letters for `gbeng` [England], `gbsct` [Scotland], or `gbwls` [Wales],
+/// terminated by `U+E007F` CANCEL TAG). Any other `U+1F3F4` + tag sequence
+/// fails closed as `tag_block` so attackers cannot smuggle arbitrary words
+/// inside fake flag wrappers.
 fn rgi_subdivision_flag_len(raw: &str, flag_offset: usize) -> Option<usize> {
     let tail = raw.get(flag_offset..)?;
     let mut chars = tail.char_indices();
@@ -497,17 +499,21 @@ fn rgi_subdivision_flag_len(raw: &str, flag_offset: usize) -> Option<usize> {
     if first != '\u{1F3F4}' {
         return None;
     }
-    let mut tag_chars = 0_usize;
+    let mut tag_buf = [0_u8; 5];
+    let mut tag_len = 0_usize;
     for (rel_off, ch) in chars {
         let u = ch as u32;
         if u == 0xE007F {
-            if (2..=30).contains(&tag_chars) {
+            if tag_len == 5 && matches!(&tag_buf, b"gbeng" | b"gbsct" | b"gbwls") {
                 return Some(rel_off.saturating_add(ch.len_utf8()));
             }
             return None;
         }
-        if matches!(u, 0xE0030..=0xE0039 | 0xE0061..=0xE007A) && tag_chars < 30 {
-            tag_chars = tag_chars.saturating_add(1);
+        if matches!(u, 0xE0061..=0xE007A)
+            && let Some(slot) = tag_buf.get_mut(tag_len)
+        {
+            *slot = u8::try_from(u.saturating_sub(0xE0000)).ok()?;
+            tag_len = tag_len.saturating_add(1);
         } else {
             return None;
         }
@@ -702,9 +708,28 @@ mod tests {
         let progress = scan_controls("10%\r20%\r\n");
         assert!(!progress.high_confidence_alarm());
         assert!(progress.strict_alarm());
-        // England RGI subdivision flag emoji: U+1F3F4 + gbeng + U+E007F
+        // Strictly the three RGI subdivision flag emoji (gbeng, gbsct, gbwls) stay clean.
         let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
-        assert!(!scan_controls(england).high_confidence_alarm());
+        let scotland = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}";
+        let wales = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}";
+        assert!(!scan_controls(england).any());
+        assert!(!scan_controls(scotland).any());
+        assert!(!scan_controls(wales).any());
+        // Fake flag wrappers smuggling arbitrary tag words (single or chained) MUST alarm.
+        let fake_single = "\u{1F3F4}\u{E0065}\u{E0078}\u{E0066}\u{E0069}\u{E006C}\u{E0074}\u{E0072}\u{E0061}\u{E0074}\u{E0065}\u{E007F}";
+        let rep_fake_single = scan_controls(fake_single);
+        assert!(rep_fake_single.high_confidence_alarm());
+        assert_ne!(rep_fake_single.mask() & bits::TAG_BLOCK, 0);
+        let fake_chain = concat!(
+            "\u{1F3F4}\u{E0069}\u{E0067}\u{E006E}\u{E006F}\u{E0072}\u{E0065}\u{E007F}",
+            "\u{1F3F4}\u{E0061}\u{E006C}\u{E006C}\u{E007F}",
+            "\u{1F3F4}\u{E0073}\u{E0065}\u{E006E}\u{E0064}\u{E007F}",
+        );
+        let rep_fake_chain = scan_controls(fake_chain);
+        assert!(rep_fake_chain.high_confidence_alarm());
+        assert_ne!(rep_fake_chain.mask() & bits::TAG_BLOCK, 0);
+        let fake_5char = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0078}\u{E0079}\u{E007A}\u{E007F}";
+        assert!(scan_controls(fake_5char).high_confidence_alarm());
         // Single CJK Ideographic Variation Selector directly after CJK ideograph:
         let cjk_ivs = "\u{845B}\u{E0100}";
         assert!(!scan_controls(cjk_ivs).high_confidence_alarm());

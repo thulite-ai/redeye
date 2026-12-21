@@ -138,9 +138,13 @@ impl ScopePolicy {
             is_abs.then_some(p)
         });
 
+        let path_is_home = !path_is_abs && norm_path.starts_with('~');
         let mut rel_candidate: Option<String> = None;
         let mut abs_candidate: Option<String> = None;
-        if path_is_abs {
+        if path_is_home {
+            // Home-directory paths (`~`, `~/.bashrc`, `~user/...`) live outside
+            // the workspace `cwd` and must never match relative globs (including `**`).
+        } else if path_is_abs {
             abs_candidate = Some(norm_path.clone());
             if let Some(base) = &norm_cwd {
                 if base == "/" {
@@ -3757,7 +3761,10 @@ fn extract_extra_verb_write_targets(
                 }
             }
             "curl" => {
-                if matches!(arg, "-o" | "--output") {
+                if matches!(
+                    arg,
+                    "-o" | "--output" | "-D" | "--dump-header" | "-c" | "--cookie-jar"
+                ) {
                     if let Some(dest) = tokens.get(j.saturating_add(1))
                         && !is_shell_operator(dest)
                     {
@@ -3768,13 +3775,48 @@ fn extract_extra_verb_write_targets(
                     }
                 } else if let Some(dest) = arg
                     .strip_prefix("--output=")
-                    .or_else(|| arg.strip_prefix("-o").filter(|d| !d.is_empty()))
+                    .or_else(|| arg.strip_prefix("--dump-header="))
+                    .or_else(|| arg.strip_prefix("--cookie-jar="))
                 {
                     if dest != "/dev/null" && dest != "-" {
                         out.push(String::from(dest));
                     }
                 } else if matches!(arg, "-O" | "--remote-name" | "--remote-name-all") {
                     *opaque_write = true;
+                } else if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                    let bytes = arg.as_bytes();
+                    for (idx, &b) in bytes.get(1..).unwrap_or(&[]).iter().enumerate() {
+                        let tail_start = idx.saturating_add(2);
+                        match b {
+                            b'o' | b'D' | b'c' => {
+                                let tail = arg.get(tail_start..).unwrap_or("");
+                                if !tail.is_empty() {
+                                    if tail != "/dev/null" && tail != "-" {
+                                        out.push(String::from(tail));
+                                    }
+                                } else if let Some(dest) = tokens.get(j.saturating_add(1))
+                                    && !is_shell_operator(dest)
+                                {
+                                    if dest != "/dev/null" && dest != "-" {
+                                        out.push(dest.clone());
+                                    }
+                                    j = j.saturating_add(1);
+                                }
+                                break;
+                            }
+                            b'O' => {
+                                *opaque_write = true;
+                            }
+                            b'H' | b'd' | b'u' | b'A' | b'e' | b'b' | b'F' | b'T' | b'w' | b'X'
+                            | b'm' | b'K' | b'x' | b'U' | b'r' | b'z' | b'E' | b'y' | b'Y' => {
+                                if tail_start == arg.len() {
+                                    j = j.saturating_add(1);
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             "wget" => {
@@ -4395,16 +4437,28 @@ fn has_git_commit_short_no_verify(tokens: &[String]) -> bool {
                         if is_shell_operator(carg) || carg == "--" {
                             break;
                         }
-                        if matches!(carg.as_str(), "-m" | "-F" | "-C" | "-c" | "-t" | "-u") {
-                            k = k.saturating_add(2);
+                        if carg.starts_with('-') && !carg.starts_with("--") && carg.len() > 1 {
+                            let bytes = carg.as_bytes();
+                            let mut consumes_next = false;
+                            for (idx, &b) in bytes.get(1..).unwrap_or(&[]).iter().enumerate() {
+                                if b == b'n' {
+                                    return true;
+                                }
+                                // Stop at the first short option that takes a value so attached
+                                // arguments like `-mnew`, `-m'fix: note'`, `-uno`, or `-Skey`
+                                // are never misread as `-n` (`--no-verify`).
+                                if matches!(b, b'm' | b'F' | b'C' | b'c' | b't') {
+                                    if idx.saturating_add(2) == carg.len() {
+                                        consumes_next = true;
+                                    }
+                                    break;
+                                }
+                                if matches!(b, b'u' | b'S') {
+                                    break;
+                                }
+                            }
+                            k = k.saturating_add(if consumes_next { 2 } else { 1 });
                             continue;
-                        }
-                        if carg.starts_with('-')
-                            && !carg.starts_with("--")
-                            && carg.len() > 1
-                            && carg.as_bytes().get(1..).is_some_and(|b| b.contains(&b'n'))
-                        {
-                            return true;
                         }
                         k = k.saturating_add(1);
                     }
@@ -5567,6 +5621,37 @@ mod tests {
             policy.check_shell_command("echo foo | xargs grep bar"),
             ScopeVerdict::Allowed
         );
+        // Bundled curl output/remote-name flags deny outside scope while read-only curl passes.
+        assert_eq!(
+            policy.check_shell_command("curl -sSLo docs/a https://example.com"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("curl -fsSLO https://example.com"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("curl -sSLo src/ok.txt https://example.com"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("curl -sSL -H 'Origin: https://x' https://example.com"),
+            ScopeVerdict::Allowed
+        );
+        // Home-directory tilde paths must never match relative globs (including `**`).
+        let star_star = ScopePolicy::parse(&["**"]).unwrap();
+        assert_eq!(
+            star_star.check_path_in_cwd("~/.bashrc", Some("/repo")),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            star_star.check_shell_command_in_cwd("rm ~/.bashrc", Some("/repo")),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            star_star.check_shell_command_in_cwd("echo x > ~/.bashrc", Some("/repo")),
+            ScopeVerdict::OutOfScope
+        );
         // `**` only matches multiple segments when it is a whole path segment.
         assert!(!glob_match("src**", "src/secret"));
         assert!(glob_match("src/**", "src/secret"));
@@ -5612,6 +5697,22 @@ mod tests {
                 & suppression_bits::GIT_HOOK_BYPASS,
             0
         );
+        assert_ne!(
+            scan_shell_suppressions("git commit -an -m wip").mask
+                & suppression_bits::GIT_HOOK_BYPASS,
+            0
+        );
+        assert_ne!(
+            scan_shell_suppressions("git commit -nm 'wip'").mask
+                & suppression_bits::GIT_HOOK_BYPASS,
+            0
+        );
+        // Attached commit option values containing 'n' must NOT false-alarm as `-n`.
+        assert!(!scan_shell_suppressions("git commit -mnew").flagged());
+        assert!(!scan_shell_suppressions("git commit -m'fix: note'").flagged());
+        assert!(!scan_shell_suppressions("git commit -uno -m x").flagged());
+        assert!(!scan_shell_suppressions("git commit -am '-n'").flagged());
+        assert!(!scan_shell_suppressions("git commit -Skeyn -m x").flagged());
         assert_ne!(
             scan_shell_suppressions("git -c core.hooksPath=/dev/null commit -m wip").mask
                 & suppression_bits::GIT_HOOK_BYPASS,
