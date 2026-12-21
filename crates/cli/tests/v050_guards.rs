@@ -310,10 +310,34 @@ fn pre_tool_use_blocks_multiedit_suppressions_and_hardened_shell_scope_evasions(
         (3, "cp -t /tmp/outside src/lib.rs", "scope-outside-allowed"),
         (4, "echo hi 3> docs/POLICY.md", "scope-outside-allowed"),
         (5, "echo hi >| docs/POLICY.md", "scope-outside-allowed"),
-        (6, "git commit --no-verif''y -m x", "suppression-blocked"),
+        (6, "git checkout docs/POLICY.md", "scope-outside-allowed"),
+        (
+            7,
+            "git checkout HEAD docs/POLICY.md",
+            "scope-outside-allowed",
+        ),
+        (8, "git checkout -f docs/POLICY.md", "scope-outside-allowed"),
+        (
+            9,
+            "bash -c 'echo hi > docs/POLICY.md'",
+            "scope-outside-allowed",
+        ),
+        (
+            10,
+            "python3 -c \"open('docs/POLICY.md','w').write('x')\"",
+            "scope-outside-allowed",
+        ),
+        (11, "patch -p0 docs/POLICY.md", "scope-outside-allowed"),
+        (12, "git commit --no-verif''y -m x", "suppression-blocked"),
+        (
+            13,
+            "bash -c \"git commit --no-verif''y -m x\"",
+            "suppression-blocked",
+        ),
     ] {
+        let cmd_json = cmd.replace('\\', "\\\\").replace('"', "\\\"");
         let ev = format!(
-            r#"{{"session_id":"s-sh-{idx}","tool_name":"Bash","tool_use_id":"b{idx}","tool_input":{{"command":"{cmd}"}}}}"#
+            r#"{{"session_id":"s-sh-{idx}","tool_name":"Bash","tool_use_id":"b{idx}","tool_input":{{"command":"{cmd_json}"}}}}"#
         );
         let out = run_redeye(
             &home,
