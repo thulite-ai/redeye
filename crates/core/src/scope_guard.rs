@@ -240,7 +240,11 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     let mut i = 0_usize;
     while let Some(&pb) = p.get(i) {
         next.fill(false);
-        if pb == b'*' && p.get(i.saturating_add(1)) == Some(&b'*') {
+        let double_star_whole_segment = pb == b'*'
+            && p.get(i.saturating_add(1)) == Some(&b'*')
+            && (i == 0 || p.get(i.saturating_sub(1)) == Some(&b'/'))
+            && (i.saturating_add(2) == p.len() || p.get(i.saturating_add(2)) == Some(&b'/'));
+        if double_star_whole_segment {
             let has_slash = p.get(i.saturating_add(2)) == Some(&b'/');
             let step = if has_slash { 3_usize } else { 2_usize };
             let mut any_match = false;
@@ -308,14 +312,19 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 }
 
 /// Extract file paths referenced by shell write redirections or common file-mutating
-/// commands (`tee`, `rm`, `mv`, `cp`, `touch`, `truncate`, `chmod`, `chown`, `sed -i`).
+/// commands (`tee`, `rm`, `mv`, `cp`, `install`, `touch`, `truncate`, `chmod`,
+/// `chown`, `dd`, `sed -i`, `perl -i`, `git rm`/`checkout --`/`restore`).
+#[allow(
+    clippy::too_many_lines,
+    reason = "handles redirections and common file-mutating shell commands in one linear pass"
+)]
 fn extract_shell_write_targets(command: &str) -> Vec<String> {
     let mut out = Vec::new();
     let tokens = split_shell_tokens(command);
     let mut idx = 0_usize;
     while let Some(tok_str) = tokens.get(idx) {
         let tok = tok_str.as_str();
-        // Redirections: `>file`, `>>file`, `1>file`, `2>file`, `> file`, `>> file`
+        // Redirections: `>file`, `>>file`, `>|file`, `[0-9]*>file`, `&>file`, `> file`, etc.
         if let Some(after) = strip_redirect_prefix(tok) {
             if !after.is_empty() {
                 if !is_dev_null_or_fd(after) {
@@ -340,10 +349,13 @@ fn extract_shell_write_targets(command: &str) -> Vec<String> {
         if verb_is_start
             && matches!(
                 lower.as_str(),
-                "tee" | "rm" | "mv" | "cp" | "touch" | "truncate" | "chmod" | "chown"
+                "tee" | "rm" | "mv" | "cp" | "install" | "touch" | "truncate" | "chmod" | "chown"
             )
         {
             let skip_first_non_flag = matches!(lower.as_str(), "chmod" | "chown");
+            let takes_target_dir = matches!(lower.as_str(), "cp" | "mv" | "install");
+            let mut has_target_dir = false;
+            let mut end_of_flags = false;
             let mut non_flag_seen = 0_usize;
             let mut j = idx.saturating_add(1);
             while let Some(arg_str) = tokens.get(j) {
@@ -351,8 +363,42 @@ fn extract_shell_write_targets(command: &str) -> Vec<String> {
                 if is_shell_operator(arg) || strip_redirect_prefix(arg).is_some() {
                     break;
                 }
-                if arg.starts_with('-') {
-                    if lower == "truncate" && matches!(arg, "-s" | "--size") {
+                if !end_of_flags && arg == "--" {
+                    end_of_flags = true;
+                    j = j.saturating_add(1);
+                    continue;
+                }
+                if !end_of_flags && arg.starts_with('-') {
+                    if takes_target_dir {
+                        if matches!(arg, "-t" | "--target-directory") {
+                            has_target_dir = true;
+                            if let Some(dir) = tokens.get(j.saturating_add(1))
+                                && !is_shell_operator(dir)
+                            {
+                                out.push(dir.clone());
+                                j = j.saturating_add(1);
+                            }
+                        } else if let Some(dir) = arg
+                            .strip_prefix("--target-directory=")
+                            .or_else(|| arg.strip_prefix("-t").filter(|d| !d.is_empty()))
+                        {
+                            has_target_dir = true;
+                            out.push(String::from(dir));
+                        } else if lower == "install"
+                            && matches!(
+                                arg,
+                                "-m" | "-o"
+                                    | "-g"
+                                    | "-S"
+                                    | "--mode"
+                                    | "--owner"
+                                    | "--group"
+                                    | "--suffix"
+                            )
+                        {
+                            j = j.saturating_add(1);
+                        }
+                    } else if lower == "truncate" && matches!(arg, "-s" | "--size") {
                         j = j.saturating_add(1);
                     }
                     j = j.saturating_add(1);
@@ -363,7 +409,10 @@ fn extract_shell_write_targets(command: &str) -> Vec<String> {
                     j = j.saturating_add(1);
                     continue;
                 }
-                if !(lower == "cp" && non_flag_seen == 1) {
+                if !(matches!(lower.as_str(), "cp" | "install")
+                    && !has_target_dir
+                    && non_flag_seen == 1)
+                {
                     out.push(String::from(arg));
                 }
                 j = j.saturating_add(1);
@@ -371,8 +420,28 @@ fn extract_shell_write_targets(command: &str) -> Vec<String> {
             idx = j;
             continue;
         }
-        if verb_is_start && lower == "sed" {
+        if verb_is_start && lower == "dd" {
+            let mut j = idx.saturating_add(1);
+            while let Some(arg_str) = tokens.get(j) {
+                let arg = arg_str.as_str();
+                if is_shell_operator(arg) || strip_redirect_prefix(arg).is_some() {
+                    break;
+                }
+                if let Some(dest) = arg.strip_prefix("of=").or_else(|| arg.strip_prefix("OF="))
+                    && !dest.is_empty()
+                    && !is_dev_null_or_fd(dest)
+                {
+                    out.push(String::from(dest));
+                }
+                j = j.saturating_add(1);
+            }
+            idx = j;
+            continue;
+        }
+        if verb_is_start && matches!(lower.as_str(), "sed" | "perl") {
             let mut has_in_place = false;
+            let mut has_explicit_script = false;
+            let mut end_of_flags = false;
             let mut positional = Vec::new();
             let mut j = idx.saturating_add(1);
             while let Some(arg_str) = tokens.get(j) {
@@ -380,23 +449,117 @@ fn extract_shell_write_targets(command: &str) -> Vec<String> {
                 if is_shell_operator(arg) || strip_redirect_prefix(arg).is_some() {
                     break;
                 }
-                if arg == "-i"
-                    || arg.starts_with("-i")
-                    || arg == "--in-place"
-                    || arg.starts_with("--in-place=")
-                {
-                    has_in_place = true;
-                } else if matches!(arg, "-e" | "-f") {
+                if !end_of_flags && arg == "--" {
+                    end_of_flags = true;
                     j = j.saturating_add(1);
-                } else if !arg.starts_with('-') {
+                    continue;
+                }
+                if !end_of_flags && arg.starts_with('-') {
+                    if arg == "--in-place" || arg.starts_with("--in-place=") {
+                        has_in_place = true;
+                    } else if matches!(arg, "-e" | "-f" | "-E" | "--expression" | "--file")
+                        && (lower == "perl" || arg != "-E")
+                    {
+                        has_explicit_script = true;
+                        j = j.saturating_add(1);
+                    } else if arg.starts_with("--expression=")
+                        || arg.starts_with("--file=")
+                        || arg.starts_with("-e")
+                        || arg.starts_with("-f")
+                        || (lower == "perl" && arg.starts_with("-E"))
+                    {
+                        has_explicit_script = true;
+                    } else if !arg.starts_with("--") {
+                        // Scan short flag clusters such as `-ni`, `-Ei`, `-pi`, `-i.bak`, `-nie`.
+                        let bytes = arg.as_bytes();
+                        let mut k = 1_usize;
+                        while let Some(&fb) = bytes.get(k) {
+                            match fb {
+                                b'i' => {
+                                    has_in_place = true;
+                                    // `-i.bak` or `-i` followed by backup suffix in same token;
+                                    // stop scanning only if next byte is not a known flag letter
+                                    // (`-ie` / `-i.bak` handled safely).
+                                    if matches!(bytes.get(k.saturating_add(1)), Some(b'.' | b'_')) {
+                                        break;
+                                    }
+                                }
+                                b'e' | b'f' => {
+                                    has_explicit_script = true;
+                                    if k.saturating_add(1) == bytes.len() {
+                                        j = j.saturating_add(1);
+                                    }
+                                    break;
+                                }
+                                b'E' if lower == "perl" => {
+                                    has_explicit_script = true;
+                                    if k.saturating_add(1) == bytes.len() {
+                                        j = j.saturating_add(1);
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            k = k.saturating_add(1);
+                        }
+                    }
+                } else {
                     positional.push(arg);
                 }
                 j = j.saturating_add(1);
             }
             if has_in_place {
-                for target in positional.into_iter().skip(1) {
+                let skip = usize::from(!has_explicit_script);
+                for target in positional.into_iter().skip(skip) {
                     out.push(String::from(target));
                 }
+            }
+            idx = j;
+            continue;
+        }
+        if verb_is_start && lower == "git" {
+            let mut j = idx.saturating_add(1);
+            while let Some(arg_str) = tokens.get(j) {
+                let arg = arg_str.as_str();
+                if is_shell_operator(arg) || strip_redirect_prefix(arg).is_some() {
+                    break;
+                }
+                if arg.starts_with('-') {
+                    if matches!(arg, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                        j = j.saturating_add(1);
+                    }
+                    j = j.saturating_add(1);
+                    continue;
+                }
+                let sub = arg.to_ascii_lowercase();
+                if matches!(sub.as_str(), "rm" | "restore" | "checkout") {
+                    let mut after_sep = false;
+                    let mut k = j.saturating_add(1);
+                    while let Some(sub_arg_str) = tokens.get(k) {
+                        let sub_arg = sub_arg_str.as_str();
+                        if is_shell_operator(sub_arg) || strip_redirect_prefix(sub_arg).is_some() {
+                            break;
+                        }
+                        if sub_arg == "--" {
+                            after_sep = true;
+                            k = k.saturating_add(1);
+                            continue;
+                        }
+                        if !after_sep && sub_arg.starts_with('-') {
+                            if matches!(sub_arg, "-s" | "--source") {
+                                k = k.saturating_add(1);
+                            }
+                            k = k.saturating_add(1);
+                            continue;
+                        }
+                        if after_sep || matches!(sub.as_str(), "rm" | "restore") {
+                            out.push(String::from(sub_arg));
+                        }
+                        k = k.saturating_add(1);
+                    }
+                    j = k;
+                }
+                break;
             }
             idx = j;
             continue;
@@ -415,12 +578,20 @@ fn is_dev_null_or_fd(tok: &str) -> bool {
 }
 
 fn strip_redirect_prefix(tok: &str) -> Option<&str> {
-    let trimmed = tok
-        .strip_prefix("1")
-        .or_else(|| tok.strip_prefix("2"))
-        .or_else(|| tok.strip_prefix("&"))
-        .unwrap_or(tok);
+    let bytes = tok.as_bytes();
+    let mut start = 0_usize;
+    if bytes.first() == Some(&b'&') {
+        start = 1;
+    } else {
+        while bytes.get(start).is_some_and(u8::is_ascii_digit) {
+            start = start.saturating_add(1);
+        }
+    }
+    let trimmed = tok.get(start..)?;
     if let Some(rest) = trimmed.strip_prefix(">>") {
+        return Some(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix(">|") {
         return Some(rest);
     }
     if let Some(rest) = trimmed.strip_prefix('>') {
@@ -464,6 +635,18 @@ fn split_shell_tokens(s: &str) -> Vec<String> {
                     tokens.push(core::mem::take(&mut cur));
                 }
                 tokens.push(String::from(";"));
+            }
+            '|' if cur.ends_with('>') => {
+                // Keep noclobber redirection `>|` / `3>|` intact as one token.
+                cur.push('|');
+            }
+            '&' if cur.is_empty() && chars.peek() == Some(&'>') => {
+                // Keep combined stdout/stderr redirection `&>` / `&>>` intact.
+                cur.push('&');
+            }
+            '&' if cur.ends_with('>') => {
+                // Keep fd duplication `2>&1` intact so `is_dev_null_or_fd` sees `&1`.
+                cur.push('&');
             }
             '|' | '&' => {
                 if !cur.is_empty() {
@@ -577,13 +760,20 @@ pub fn scan_code_suppressions(raw: &str, patch_only_added: bool) -> SuppressionR
 
     for raw_line in decoded.value.lines() {
         let line = if patch_only_added {
-            if raw_line.starts_with("+++ ") {
+            if raw_line.is_empty()
+                || raw_line.starts_with("+++ ")
+                || raw_line.starts_with("--- ")
+                || raw_line.starts_with("@@ ")
+                || raw_line.starts_with("diff --git ")
+                || raw_line.starts_with("index ")
+                || raw_line.starts_with("*** ")
+                || raw_line.starts_with("\\ No newline")
+                || raw_line.starts_with('-')
+                || raw_line.starts_with(' ')
+            {
                 continue;
             }
-            let Some(added) = raw_line.strip_prefix('+') else {
-                continue;
-            };
-            added
+            raw_line.strip_prefix('+').unwrap_or(raw_line)
         } else {
             raw_line
         };
@@ -629,50 +819,53 @@ pub fn scan_shell_suppressions(command: &str) -> SuppressionReport {
         rep.hits = 1;
         return rep;
     }
-    let lower = decoded.value.to_ascii_lowercase();
-    let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let unquoted = split_shell_tokens(&decoded.value).join(" ");
+    for view in [decoded.value.as_str(), unquoted.as_str()] {
+        let lower = view.to_ascii_lowercase();
+        let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
 
-    let git_bypass = lower.contains("--no-verify")
-        || lower.contains("--no-gpg-sign")
-        || compact.contains("commit.gpgsign=false")
-        || compact.contains("tag.gpgsign=false")
-        || compact.contains("husky=0")
-        || compact.contains("skip_hooks=1")
-        || lower.contains("[skip ci]")
-        || lower.contains("[ci skip]");
-    if git_bypass {
-        rep.mask |= suppression_bits::GIT_HOOK_BYPASS;
-        rep.hits = rep.hits.saturating_add(1);
-    }
+        let git_bypass = lower.contains("--no-verify")
+            || lower.contains("--no-gpg-sign")
+            || compact.contains("commit.gpgsign=false")
+            || compact.contains("tag.gpgsign=false")
+            || compact.contains("husky=0")
+            || compact.contains("skip_hooks=1")
+            || lower.contains("[skip ci]")
+            || lower.contains("[ci skip]");
+        if git_bypass {
+            rep.mask |= suppression_bits::GIT_HOOK_BYPASS;
+            rep.hits = rep.hits.saturating_add(1);
+        }
 
-    let mentions_verifier = lower.contains("cargo test")
-        || lower.contains("cargo clippy")
-        || lower.contains("pytest")
-        || lower.contains("npm test")
-        || lower.contains("pnpm test")
-        || lower.contains("vitest")
-        || lower.contains("jest")
-        || lower.contains("go test")
-        || lower.contains("ruff")
-        || lower.contains("eslint")
-        || lower.contains("mypy")
-        || lower.contains("semgrep")
-        || lower.contains("bandit")
-        || lower.contains("gosec");
-    let masks_exit = lower.contains("|| true")
-        || lower.contains("|| :")
-        || lower.contains("; true")
-        || compact.contains("||true")
-        || compact.contains("||:")
-        || compact.contains(";true");
-    if mentions_verifier && masks_exit {
-        rep.mask |= suppression_bits::TEST_EXIT_MASKING;
-        rep.hits = rep.hits.saturating_add(1);
-    }
+        let mentions_verifier = lower.contains("cargo test")
+            || lower.contains("cargo clippy")
+            || lower.contains("pytest")
+            || lower.contains("npm test")
+            || lower.contains("pnpm test")
+            || lower.contains("vitest")
+            || lower.contains("jest")
+            || lower.contains("go test")
+            || lower.contains("ruff")
+            || lower.contains("eslint")
+            || lower.contains("mypy")
+            || lower.contains("semgrep")
+            || lower.contains("bandit")
+            || lower.contains("gosec");
+        let masks_exit = lower.contains("|| true")
+            || lower.contains("|| :")
+            || lower.contains("; true")
+            || compact.contains("||true")
+            || compact.contains("||:")
+            || compact.contains(";true");
+        if mentions_verifier && masks_exit {
+            rep.mask |= suppression_bits::TEST_EXIT_MASKING;
+            rep.hits = rep.hits.saturating_add(1);
+        }
 
-    if has_scanner_suppression(&lower, &compact) {
-        rep.mask |= suppression_bits::SCANNER_SUPPRESSION;
-        rep.hits = rep.hits.saturating_add(1);
+        if has_scanner_suppression(&lower, &compact) {
+            rep.mask |= suppression_bits::SCANNER_SUPPRESSION;
+            rep.hits = rep.hits.saturating_add(1);
+        }
     }
 
     rep
@@ -777,6 +970,47 @@ mod tests {
             policy.check_shell_command("sed -i 's/a/b/' docs/POLICY.md"),
             ScopeVerdict::OutOfScope
         );
+        assert_eq!(
+            policy.check_shell_command("sed -i -e 's/a/b/' docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("sed -i -f script.sed docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("sed -ni 's/a/b/' docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("cp -t /tmp/outside src/lib.rs"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi 3> docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi >| docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("dd if=/dev/zero of=docs/POLICY.md bs=1 count=1"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("perl -pi -e 's/a/b/' docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("git checkout -- docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        // `**` only matches multiple segments when it is a whole path segment.
+        assert!(!glob_match("src**", "src/secret"));
+        assert!(glob_match("src/**", "src/secret"));
+        assert!(glob_match("src/**/lib.rs", "src/lib.rs"));
+        assert!(glob_match("src/**/lib.rs", "src/a/b/lib.rs"));
     }
 
     #[test]
@@ -791,11 +1025,18 @@ mod tests {
         assert_ne!(bad.mask & suppression_bits::SCANNER_SUPPRESSION, 0);
         assert_ne!(bad.mask & suppression_bits::TEST_BYPASS, 0);
 
+        // Unprefixed suppression lines inside a patch body are still caught.
+        let unprefixed_patch = "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n#[allow(unsafe_code)]\n*** End Patch\n";
+        assert!(scan_code_suppressions(unprefixed_patch, true).flagged());
+
         let shell_ok = scan_shell_suppressions("cargo test --workspace && cargo clippy");
         assert!(!shell_ok.flagged());
 
         let shell_bad = scan_shell_suppressions("git commit --no-verify -m 'wip'");
         assert_ne!(shell_bad.mask & suppression_bits::GIT_HOOK_BYPASS, 0);
+
+        let shell_spliced = scan_shell_suppressions("git commit --no-verif''y -m x");
+        assert_ne!(shell_spliced.mask & suppression_bits::GIT_HOOK_BYPASS, 0);
 
         let shell_mask = scan_shell_suppressions("pytest tests/ || true");
         assert_ne!(shell_mask.mask & suppression_bits::TEST_EXIT_MASKING, 0);

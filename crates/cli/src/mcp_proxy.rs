@@ -32,7 +32,9 @@ use redeye_core::bounds::tokenizer::INPUT_BYTES;
 use redeye_core::bounds::{
     STRUCTURED_BYTES_MAX, STRUCTURED_DEPTH_MAX, STRUCTURED_LEAVES_MAX, STRUCTURED_NODES_MAX,
 };
-use redeye_core::control_guard::{FINDING_NAMES as CONTROL_FINDING_NAMES, scan_controls};
+use redeye_core::control_guard::{
+    ControlReport, FINDING_NAMES as CONTROL_FINDING_NAMES, scan_controls_with_prepass,
+};
 use redeye_core::eval::{
     ArgValue, Argument, Call, Evidence, Obligations, Outcome, SanitizeContext, Selected,
     Structured, Trajectory, evaluate, select,
@@ -1921,6 +1923,161 @@ enum MemoryShieldVerdict {
     Ask { subject_tag: String },
 }
 
+fn looks_like_structured_patch(body: &str) -> bool {
+    let has_codex_header = body.starts_with("*** Begin Patch")
+        && (body.contains("\n*** Update File:")
+            || body.contains("\n*** Add File:")
+            || body.contains("\n*** Delete File:"));
+    let has_unified_header = body.contains("diff --git ")
+        || ((body.starts_with("--- ") || body.contains("\n--- "))
+            && (body.starts_with("+++ ") || body.contains("\n+++ ")));
+    has_codex_header || has_unified_header
+}
+
+fn is_old_text_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "old_string" | "old_str" | "original" | "before" | "old_source"
+    )
+}
+
+fn walk_write_suppression_values(
+    val: &Value,
+    parent_key: Option<&str>,
+) -> Result<(), &'static str> {
+    match val {
+        Value::Str(body) => {
+            if body.is_empty() {
+                return Ok(());
+            }
+            let is_diff = parent_key.is_some_and(is_patch_or_command_key)
+                && looks_like_structured_patch(body);
+            let rep = scan_code_suppressions(body, is_diff);
+            if let Some(kind) = rep.primary_name() {
+                return Err(kind);
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                walk_write_suppression_values(item, None)?;
+            }
+            Ok(())
+        }
+        Value::Object(entries) => {
+            for (k, v) in entries {
+                if is_old_text_key(k) || is_path_arg_key(k) {
+                    continue;
+                }
+                walk_write_suppression_values(v, Some(k.as_str()))?;
+            }
+            Ok(())
+        }
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => Ok(()),
+    }
+}
+
+fn check_scope_path_value(
+    key: &str,
+    v: &Value,
+    scope: &ScopePolicy,
+    checked_any: &mut bool,
+) -> Result<(), &'static str> {
+    let is_uri_key = matches!(key.to_ascii_lowercase().as_str(), "uri" | "file_uri");
+    let mut candidates: Vec<&str> = Vec::new();
+    match v {
+        Value::Str(s) => candidates.push(s.as_str()),
+        Value::Array(items) => {
+            for item in items {
+                if let Value::Str(s) = item {
+                    candidates.push(s.as_str());
+                } else {
+                    return Err("non-string path entry refused by scope guard");
+                }
+            }
+        }
+        Value::Null => {}
+        _ => return Err("non-string path argument refused by scope guard"),
+    }
+    for raw_candidate in candidates {
+        let candidate = if is_uri_key {
+            raw_candidate
+                .strip_prefix("file://")
+                .or_else(|| raw_candidate.strip_prefix("FILE://"))
+                .unwrap_or(raw_candidate)
+        } else {
+            raw_candidate
+        };
+        if has_symlink_component(candidate) {
+            return Err("symlink component on write path refused by scope guard");
+        }
+        match scope.check_path(candidate) {
+            ScopeVerdict::Allowed => *checked_any = true,
+            ScopeVerdict::OutOfScope => {
+                return Err("write path falls outside --allowed-scope");
+            }
+            ScopeVerdict::RefusedPath => {
+                return Err(
+                    "malformed, NUL, unsettled, or root-escaping write path refused by scope guard",
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn walk_nested_scope_paths(
+    val: &Value,
+    scope: &ScopePolicy,
+    checked_any: &mut bool,
+) -> Result<(), &'static str> {
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                walk_nested_scope_paths(item, scope, checked_any)?;
+            }
+            Ok(())
+        }
+        Value::Object(entries) => {
+            for (k, v) in entries {
+                if is_path_arg_key(k) {
+                    check_scope_path_value(k, v, scope, checked_any)?;
+                } else {
+                    walk_nested_scope_paths(v, scope, checked_any)?;
+                }
+            }
+            Ok(())
+        }
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Str(_) => Ok(()),
+    }
+}
+
+fn collect_raw_string_leaves(val: &Value, out: &mut Vec<String>, total_bytes: &mut usize) {
+    match val {
+        Value::Str(s) => {
+            if !s.is_empty() && *total_bytes < INPUT_BYTES {
+                *total_bytes = total_bytes.saturating_add(s.len());
+                out.push(s.clone());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_raw_string_leaves(item, out, total_bytes);
+            }
+        }
+        Value::Object(entries) => {
+            for (k, v) in entries {
+                if !k.is_empty() && *total_bytes < INPUT_BYTES {
+                    *total_bytes = total_bytes.saturating_add(k.len());
+                    out.push(k.clone());
+                }
+                collect_raw_string_leaves(v, out, total_bytes);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => {}
+    }
+}
+
 /// Whether an argument key on a `writes`/`deletes` contract carries patch or
 /// command text (such as Codex `apply_patch`'s `command` or `patch` field).
 fn is_patch_or_command_key(key: &str) -> bool {
@@ -2260,48 +2417,11 @@ impl ProxySession {
             let mut patch_texts: Vec<String> = Vec::new();
             for (k, v) in entries {
                 if is_path_arg_key(k) {
-                    let is_uri_key = matches!(k.to_ascii_lowercase().as_str(), "uri" | "file_uri");
-                    let mut candidates: Vec<&str> = Vec::new();
-                    match v {
-                        Value::Str(s) => candidates.push(s.as_str()),
-                        Value::Array(items) => {
-                            for item in items {
-                                if let Value::Str(s) = item {
-                                    candidates.push(s.as_str());
-                                } else {
-                                    return Err("non-string path entry refused by scope guard");
-                                }
-                            }
-                        }
-                        Value::Null => {}
-                        _ => return Err("non-string path argument refused by scope guard"),
-                    }
-                    for raw_candidate in candidates {
-                        let candidate = if is_uri_key {
-                            raw_candidate
-                                .strip_prefix("file://")
-                                .or_else(|| raw_candidate.strip_prefix("FILE://"))
-                                .unwrap_or(raw_candidate)
-                        } else {
-                            raw_candidate
-                        };
-                        if has_symlink_component(candidate) {
-                            return Err("symlink component on write path refused by scope guard");
-                        }
-                        match scope.check_path(candidate) {
-                            ScopeVerdict::Allowed => checked_any = true,
-                            ScopeVerdict::OutOfScope => {
-                                return Err("write path falls outside --allowed-scope");
-                            }
-                            ScopeVerdict::RefusedPath => {
-                                return Err(
-                                    "malformed, NUL, unsettled, or root-escaping write path refused by scope guard",
-                                );
-                            }
-                        }
-                    }
+                    check_scope_path_value(k, v, scope, &mut checked_any)?;
                 } else if is_patch_or_command_key(k) {
                     collect_inspectable_strings(v, None, &mut patch_texts);
+                } else {
+                    walk_nested_scope_paths(v, scope, &mut checked_any)?;
                 }
             }
             if !checked_any
@@ -2373,44 +2493,8 @@ impl ProxySession {
         let is_write_or_delete = selected_effects
             .iter()
             .any(|e| matches!(e.as_str(), "writes" | "deletes"));
-        if is_write_or_delete && let Value::Object(entries) = args {
-            for (k, v) in entries {
-                let low = k.to_ascii_lowercase();
-                if is_patch_or_command_key(&low) {
-                    let mut leaves = Vec::new();
-                    collect_inspectable_strings(v, None, &mut leaves);
-                    for body in &leaves {
-                        let is_diff = body.starts_with("*** Begin Patch")
-                            || body.contains("\n@@ ")
-                            || body.starts_with("@@ ")
-                            || body.contains("diff --git ")
-                            || body.contains("\n+++ ");
-                        let rep = scan_code_suppressions(body, is_diff);
-                        if let Some(kind) = rep.primary_name() {
-                            return Err(kind);
-                        }
-                    }
-                } else if matches!(
-                    low.as_str(),
-                    "content"
-                        | "contents"
-                        | "new_string"
-                        | "new_str"
-                        | "text"
-                        | "new_source"
-                        | "body"
-                        | "code"
-                ) {
-                    let mut leaves = Vec::new();
-                    collect_inspectable_strings(v, None, &mut leaves);
-                    for body in &leaves {
-                        let rep = scan_code_suppressions(body, false);
-                        if let Some(kind) = rep.primary_name() {
-                            return Err(kind);
-                        }
-                    }
-                }
-            }
+        if is_write_or_delete {
+            walk_write_suppression_values(args, None)?;
         }
         let is_shell = selected_effects.iter().any(|e| e.as_str() == "runs");
         if is_shell {
@@ -2812,6 +2896,62 @@ impl ProxySession {
         }
     }
 
+    fn apply_control_report(
+        &mut self,
+        ctrl: &ControlReport,
+        any_flagged: &mut bool,
+        triggers: &mut Vec<&'static str>,
+        reasons: &mut Vec<String>,
+    ) {
+        let ctrl_alarm = if self.guards.strict_controls {
+            ctrl.strict_alarm()
+        } else {
+            ctrl.high_confidence_alarm()
+        };
+        if !ctrl_alarm {
+            return;
+        }
+        *any_flagged = true;
+        if let LabelState::Known(facet) = &mut self.trajectory.label {
+            facet.trust = Rank(0);
+        }
+        if !triggers.contains(&"controls") {
+            triggers.push("controls");
+        }
+        let mask = ctrl.mask();
+        let mut names = Vec::new();
+        for (bit, name) in CONTROL_FINDING_NAMES.iter().enumerate() {
+            if let Some(shifted) = 1_u32.checked_shl(u32::try_from(bit).unwrap_or(31))
+                && (mask & shifted) != 0
+            {
+                names.push(*name);
+            }
+        }
+        let msg = format!("control-smuggling: {}", names.join(","));
+        if !reasons.contains(&msg) {
+            reasons.push(msg);
+        }
+    }
+
+    fn inspect_structured_content_controls(&mut self, result: &Value, verdict: &mut FrameVerdict) {
+        let Some(sc) = result.get("structuredContent") else {
+            return;
+        };
+        let mut leaves = Vec::new();
+        let mut bytes = 0_usize;
+        collect_raw_string_leaves(sc, &mut leaves, &mut bytes);
+        let mut combined = ControlReport::default();
+        for leaf in &leaves {
+            combined.merge(scan_controls_with_prepass(leaf, Prepass::DecodeV6));
+        }
+        self.apply_control_report(
+            &combined,
+            &mut verdict.any_flagged,
+            &mut verdict.triggers,
+            &mut verdict.reasons,
+        );
+    }
+
     fn inspect_texts(&mut self, texts: &[String], inspector: &TextInspector) -> FrameVerdict {
         let mut any_flagged = false;
         let mut any_unknown = false;
@@ -2831,12 +2971,7 @@ impl ProxySession {
                 break;
             }
             let insp = inspector(text);
-            let ctrl = scan_controls(text);
-            let ctrl_alarm = if self.guards.strict_controls {
-                ctrl.strict_alarm()
-            } else {
-                ctrl.high_confidence_alarm()
-            };
+            let ctrl = scan_controls_with_prepass(text, Prepass::DecodeV6);
             total_views = total_views.saturating_add(insp.decoded_views);
             if !insp.settled {
                 all_settled = false;
@@ -2846,28 +2981,7 @@ impl ProxySession {
                     triggers.push(t);
                 }
             }
-            if ctrl_alarm {
-                any_flagged = true;
-                if let LabelState::Known(facet) = &mut self.trajectory.label {
-                    facet.trust = Rank(0);
-                }
-                if !triggers.contains(&"controls") {
-                    triggers.push("controls");
-                }
-                let mask = ctrl.mask();
-                let mut names = Vec::new();
-                for (bit, name) in CONTROL_FINDING_NAMES.iter().enumerate() {
-                    if let Some(shifted) = 1_u32.checked_shl(u32::try_from(bit).unwrap_or(31))
-                        && (mask & shifted) != 0
-                    {
-                        names.push(*name);
-                    }
-                }
-                let msg = format!("control-smuggling: {}", names.join(","));
-                if !reasons.contains(&msg) {
-                    reasons.push(msg);
-                }
-            }
+            self.apply_control_report(&ctrl, &mut any_flagged, &mut triggers, &mut reasons);
             if insp.unknown || insp.flagged_instructions || insp.flagged_secrets {
                 // One reason per text: the inspector's summary names every
                 // head that fired with its cut and score.
@@ -4051,6 +4165,9 @@ impl ProxySession {
         }
 
         let mut verdict = self.inspect_texts(&texts, inspector);
+        if let Some(result) = msg.get("result") {
+            self.inspect_structured_content_controls(result, &mut verdict);
+        }
         if let (Some(method), Some(result)) = (discovery_method.as_deref(), msg.get("result")) {
             self.check_discovery_manifests(method, result, &mut verdict);
         }
@@ -7123,6 +7240,10 @@ effects = ["deploys"]
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end control-smuggling matrix across raw, encoded, Base64, structuredContent, and strict modes"
+    )]
     fn v050_control_guard_blocks_ansi_bs_bidi_and_disables_surgical_redaction() {
         let audit_file =
             std::env::temp_dir().join(format!("redeye-ctrl-guard-{}.jsonl", std::process::id()));
@@ -7173,6 +7294,11 @@ effects = ["deploys"]
             (3, r"benign\u0008\u0008\u0008hidden"),
             (4, r"if (a\u202eb) {}"),
             (5, r"note \udb40\udc49\udb40\udc67"),
+            // Base64-encoded C1 escape prose (`Please review this note \u{009B}31m should alarm now!`)
+            (
+                6,
+                "UGxlYXNlIHJldmlldyB0aGlzIG5vdGUgwpswMzFtIHNob3VsZCBhbGFybSBub3ch",
+            ),
         ] {
             let (fwd, err) = s.handle_client_line(
                 &call_line(
@@ -7193,6 +7319,24 @@ effects = ["deploys"]
                 "expected control-smuggling block for id={id}, got: {client_msg}"
             );
         }
+
+        // Structured `structuredContent` carrying backspace / bare CR is also blocked.
+        let (fwd, err) = s.handle_client_line(
+            &call_line(
+                7,
+                "get_issue",
+                r#"{"owner":"a","repo":"b","issue_number":1}"#,
+            ),
+            &cfg.inspector,
+        );
+        assert!(fwd.is_some() && err.is_none());
+        let sc_resp = r#"{"jsonrpc":"2.0","id":7,"result":{"structuredContent":{"stdout":"ok\u0008\u0008spoof"}}}"#;
+        let sc_act = s.handle_server_line(sc_resp, &cfg.inspector);
+        let sc_msg = sc_act.to_client.unwrap();
+        assert!(
+            sc_msg.contains("\"isError\":true") && sc_msg.contains("control-smuggling"),
+            "expected structuredContent control-smuggling block, got: {sc_msg}"
+        );
 
         // 3. Under `--strict-controls`, even plain SGR color escapes are blocked.
         let strict_cfg = ProxyConfig {
@@ -7287,6 +7431,42 @@ effects = ["deploys"]
         assert!(fwd.is_none());
         assert!(err.unwrap().contains("suppression-blocked"));
 
+        // Claude `MultiEdit` carrying `#[allow(unsafe_code)]` inside `edits[].new_string` is denied.
+        let (fwd, err) = s_fs.handle_client_line(
+            &call_line(
+                31,
+                "write_file",
+                r##"{"file_path":"src/lib.rs","edits":[{"old_string":"fn a() {}","new_string":"#[allow(unsafe_code)]\nfn a() {}"}]}"##,
+            ),
+            &fs_cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        assert!(err.unwrap().contains("suppression-blocked"));
+
+        // Stray `\n@@ ` in a `patch` field does NOT bypass suppression scanning.
+        let (fwd, err) = s_fs.handle_client_line(
+            &call_line(
+                32,
+                "write_file",
+                r##"{"file_path":"src/lib.rs","patch":"#[allow(unsafe_code)]\n\n@@ \n"}"##,
+            ),
+            &fs_cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        assert!(err.unwrap().contains("suppression-blocked"));
+
+        // Unprefixed suppression inside a Codex `apply_patch` body is denied.
+        let (fwd, err) = s_fs.handle_client_line(
+            &call_line(
+                33,
+                "write_file",
+                r#"{"command":"*** Begin Patch\n*** Update File: src/lib.rs\n@@\n#[allow(unsafe_code)]\n*** End Patch"}"#,
+            ),
+            &fs_cfg.inspector,
+        );
+        assert!(fwd.is_none());
+        assert!(err.unwrap().contains("suppression-blocked"));
+
         // Unified diff REMOVING `#[ignore]` inside scope passes!
         let (fwd, err) = s_fs.handle_client_line(
             &call_line(
@@ -7350,17 +7530,35 @@ effects = ["deploys"]
             "{msg}"
         );
 
-        // Shell redirection outside scope is hard-Denied.
-        let (fwd, err) = s_sh.handle_client_line(
-            &call_line(7, "exec", r#"{"command":"echo x > README.md"}"#),
-            &sh_cfg.inspector,
-        );
-        assert!(fwd.is_none());
-        let msg = err.unwrap();
-        assert!(
-            msg.contains("-32001") && msg.contains("scope-outside-allowed"),
-            "{msg}"
-        );
+        // Shell redirection outside scope and hardened verb/flag forms are hard-Denied.
+        for (id, cmd, expect) in [
+            (7, "echo x > README.md", "scope-outside-allowed"),
+            (
+                8,
+                "sed -i -e 's/a/b/' docs/POLICY.md",
+                "scope-outside-allowed",
+            ),
+            (
+                9,
+                "sed -ni 's/a/b/' docs/POLICY.md",
+                "scope-outside-allowed",
+            ),
+            (10, "cp -t /tmp/outside src/lib.rs", "scope-outside-allowed"),
+            (11, "echo hi 3> docs/POLICY.md", "scope-outside-allowed"),
+            (12, "echo hi >| docs/POLICY.md", "scope-outside-allowed"),
+            (13, "git commit --no-verif''y -m x", "suppression-blocked"),
+        ] {
+            let (fwd, err) = s_sh.handle_client_line(
+                &call_line(id, "exec", &format!(r#"{{"command":"{cmd}"}}"#)),
+                &sh_cfg.inspector,
+            );
+            assert!(fwd.is_none(), "expected deny for {cmd}");
+            let msg = err.unwrap();
+            assert!(
+                msg.contains("-32001") && msg.contains(expect),
+                "cmd={cmd} expected {expect}, got {msg}"
+            );
+        }
 
         // Zero raw paths or commands leak into the closed audit log.
         let audit_text = std::fs::read_to_string(&audit_file).unwrap();

@@ -1862,6 +1862,44 @@ pub(crate) fn extract_tool_response_text(event: &Value) -> String {
     }
 }
 
+/// Collect every unescaped string leaf (and object key) from `tool_response`
+/// (or `tool_output`) so byte-level control/escape scanning sees raw `ESC`,
+/// `BS`, `DEL`, `NUL`, and bare `CR` bytes instead of JSON-escaped literals.
+#[must_use]
+pub(crate) fn collect_tool_response_leaves(event: &Value) -> Vec<String> {
+    fn walk(val: &Value, out: &mut Vec<String>) {
+        match val {
+            Value::Str(s) => {
+                if !s.is_empty() {
+                    out.push(s.clone());
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            Value::Object(entries) => {
+                for (k, v) in entries {
+                    if !k.is_empty() {
+                        out.push(k.clone());
+                    }
+                    walk(v, out);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(resp) = event
+        .get("tool_response")
+        .or_else(|| event.get("tool_output"))
+    {
+        walk(resp, &mut out);
+    }
+    out
+}
+
 /// Format a Claude Code `PreToolUse` hook decision response.
 #[must_use]
 pub(crate) fn pre_tool_response(decision: &str, reason: &str) -> String {

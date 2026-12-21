@@ -195,20 +195,27 @@ const fn is_c1_escape_introducer(u: u32) -> bool {
     matches!(u, 0x0090 | 0x0098 | 0x009B | 0x009D | 0x009E | 0x009F)
 }
 
-/// If `bytes[esc_idx..]` begins with a bounded plain SGR sequence
-/// `ESC [ [0-9;:]{0,MAX_SGR_PARAM_BYTES} m`, return the byte length of that
-/// sequence so the scanner can advance past it. Otherwise return `None`.
-fn plain_sgr_len(bytes: &[u8], esc_idx: usize) -> Option<usize> {
-    if bytes.get(esc_idx) != Some(&0x1B) || bytes.get(esc_idx.checked_add(1)?) != Some(&b'[') {
+/// If `bytes[after_esc..]` begins with a bounded plain SGR parameter body
+/// `[ [0-9;:]{0,MAX_SGR_PARAM_BYTES} m` (or `%5b ... m` when `allow_pct` is
+/// true), return the number of bytes consumed after `ESC`.
+fn plain_sgr_tail_len(bytes: &[u8], after_esc: usize, allow_pct: bool) -> Option<usize> {
+    let start = if bytes.get(after_esc) == Some(&b'[') {
+        after_esc.checked_add(1)?
+    } else if allow_pct
+        && bytes.get(after_esc) == Some(&b'%')
+        && bytes.get(after_esc.checked_add(1)?) == Some(&b'5')
+        && matches!(bytes.get(after_esc.checked_add(2)?), Some(b'b' | b'B'))
+    {
+        after_esc.checked_add(3)?
+    } else {
         return None;
-    }
-    let start = esc_idx.checked_add(2)?;
+    };
     let max_end = start.saturating_add(MAX_SGR_PARAM_BYTES).min(bytes.len());
     let mut i = start;
     while i < max_end {
         let b = *bytes.get(i)?;
         if b == b'm' {
-            return Some(i.saturating_sub(esc_idx).saturating_add(1));
+            return Some(i.saturating_sub(after_esc).saturating_add(1));
         }
         if !matches!(b, b'0'..=b'9' | b';' | b':') {
             return None;
@@ -216,9 +223,211 @@ fn plain_sgr_len(bytes: &[u8], esc_idx: usize) -> Option<usize> {
         i = i.saturating_add(1);
     }
     if bytes.get(max_end) == Some(&b'm') {
-        return Some(max_end.saturating_sub(esc_idx).saturating_add(1));
+        return Some(max_end.saturating_sub(after_esc).saturating_add(1));
     }
     None
+}
+
+/// If `bytes[esc_idx..]` begins with a bounded plain SGR sequence
+/// `ESC [ [0-9;:]{0,MAX_SGR_PARAM_BYTES} m`, return the byte length of that
+/// sequence so the scanner can advance past it. Otherwise return `None`.
+fn plain_sgr_len(bytes: &[u8], esc_idx: usize) -> Option<usize> {
+    if bytes.get(esc_idx) != Some(&0x1B) {
+        return None;
+    }
+    let tail = plain_sgr_tail_len(bytes, esc_idx.checked_add(1)?, false)?;
+    tail.checked_add(1)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some(u32::from(b.saturating_sub(b'0'))),
+        b'a'..=b'f' => Some(u32::from(b.saturating_sub(b'a')).saturating_add(10)),
+        b'A'..=b'F' => Some(u32::from(b.saturating_sub(b'A')).saturating_add(10)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn parse_pct_byte(bytes: &[u8], idx: usize) -> Option<u8> {
+    if bytes.get(idx) != Some(&b'%') {
+        return None;
+    }
+    let hi = hex_nibble(*bytes.get(idx.checked_add(1)?)?)?;
+    let lo = hex_nibble(*bytes.get(idx.checked_add(2)?)?)?;
+    u8::try_from((hi << 4) | lo).ok()
+}
+
+fn record_encoded_scalar(
+    rep: &mut ControlReport,
+    scalar: u32,
+    bytes: &[u8],
+    next_idx: usize,
+    allow_pct: bool,
+) {
+    match scalar {
+        0x1B => {
+            if plain_sgr_tail_len(bytes, next_idx, allow_pct).is_some() {
+                rep.ansi_sgr_count = rep.ansi_sgr_count.saturating_add(1);
+            } else {
+                rep.ansi_non_sgr_count = rep.ansi_non_sgr_count.saturating_add(1);
+            }
+        }
+        s if is_c1_escape_introducer(s) => {
+            rep.ansi_non_sgr_count = rep.ansi_non_sgr_count.saturating_add(1);
+        }
+        0x00 | 0x08 | 0x7F => {
+            rep.control_spoofing_count = rep.control_spoofing_count.saturating_add(1);
+        }
+        0x202A..=0x202E | 0x2066..=0x2069 => {
+            rep.bidi_override_count = rep.bidi_override_count.saturating_add(1);
+        }
+        0xE0000..=0xE007F => {
+            rep.tag_block_count = rep.tag_block_count.saturating_add(1);
+        }
+        0xE0100..=0xE01EF => {
+            rep.variation_smuggling_count = rep.variation_smuggling_count.saturating_add(1);
+        }
+        _ => {}
+    }
+}
+
+fn try_html_entity(bytes: &[u8], start: usize, rep: &mut ControlReport) -> Option<usize> {
+    if bytes.get(start) != Some(&b'&') || bytes.get(start.saturating_add(1)) != Some(&b'#') {
+        return None;
+    }
+    let mut pos = start.saturating_add(2);
+    let is_hex = matches!(bytes.get(pos), Some(b'x' | b'X'));
+    if is_hex {
+        pos = pos.saturating_add(1);
+    }
+    let digits_start = pos;
+    let max_digits = digits_start.saturating_add(8).min(bytes.len());
+    let mut val = 0_u32;
+    while pos < max_digits {
+        let byte = *bytes.get(pos)?;
+        if byte == b';' {
+            break;
+        }
+        let dig = if is_hex {
+            hex_nibble(byte)?
+        } else if byte.is_ascii_digit() {
+            u32::from(byte.saturating_sub(b'0'))
+        } else {
+            return None;
+        };
+        let base = if is_hex { 16_u32 } else { 10_u32 };
+        val = val.checked_mul(base)?.checked_add(dig)?;
+        if val > 0x10_FFFF {
+            return None;
+        }
+        pos = pos.saturating_add(1);
+    }
+    if pos > digits_start && bytes.get(pos) == Some(&b';') {
+        let next_idx = pos.saturating_add(1);
+        record_encoded_scalar(rep, val, bytes, next_idx, false);
+        return Some(next_idx);
+    }
+    None
+}
+
+fn try_unicode_escape(bytes: &[u8], start: usize, rep: &mut ControlReport) -> Option<usize> {
+    if bytes.get(start) != Some(&b'\\')
+        || !matches!(bytes.get(start.saturating_add(1)), Some(b'u' | b'U'))
+    {
+        return None;
+    }
+    let body = start.saturating_add(2);
+    if bytes.get(body) == Some(&b'{') {
+        let mut pos = body.saturating_add(1);
+        let digits_start = pos;
+        let max_digits = digits_start.saturating_add(6).min(bytes.len());
+        let mut val = 0_u32;
+        while pos < max_digits {
+            let byte = *bytes.get(pos)?;
+            if byte == b'}' {
+                break;
+            }
+            let dig = hex_nibble(byte)?;
+            val = val.checked_mul(16)?.checked_add(dig)?;
+            if val > 0x10_FFFF {
+                return None;
+            }
+            pos = pos.saturating_add(1);
+        }
+        if pos > digits_start && bytes.get(pos) == Some(&b'}') {
+            let next_idx = pos.saturating_add(1);
+            record_encoded_scalar(rep, val, bytes, next_idx, false);
+            return Some(next_idx);
+        }
+        return None;
+    }
+    let n0 = hex_nibble(*bytes.get(body)?)?;
+    let n1 = hex_nibble(*bytes.get(body.saturating_add(1))?)?;
+    let n2 = hex_nibble(*bytes.get(body.saturating_add(2))?)?;
+    let n3 = hex_nibble(*bytes.get(body.saturating_add(3))?)?;
+    let val = (n0 << 12) | (n1 << 8) | (n2 << 4) | n3;
+    let next_idx = body.saturating_add(4);
+    record_encoded_scalar(rep, val, bytes, next_idx, false);
+    Some(next_idx)
+}
+
+fn try_percent_escape(bytes: &[u8], start: usize, rep: &mut ControlReport) -> Option<usize> {
+    let b0 = parse_pct_byte(bytes, start)?;
+    match b0 {
+        0x1B | 0x00 | 0x08 | 0x7F => {
+            let next_idx = start.saturating_add(3);
+            record_encoded_scalar(rep, u32::from(b0), bytes, next_idx, true);
+            Some(next_idx)
+        }
+        0xC2 => {
+            let b1 = parse_pct_byte(bytes, start.saturating_add(3))?;
+            if is_c1_escape_introducer(u32::from(b1)) {
+                rep.ansi_non_sgr_count = rep.ansi_non_sgr_count.saturating_add(1);
+                return Some(start.saturating_add(6));
+            }
+            None
+        }
+        0xE2 => {
+            let b1 = parse_pct_byte(bytes, start.saturating_add(3))?;
+            let b2 = parse_pct_byte(bytes, start.saturating_add(6))?;
+            if (b1 == 0x80 && matches!(b2, 0xAA..=0xAE))
+                || (b1 == 0x81 && matches!(b2, 0xA6..=0xA9))
+            {
+                rep.bidi_override_count = rep.bidi_override_count.saturating_add(1);
+                return Some(start.saturating_add(9));
+            }
+            None
+        }
+        0xF3 => {
+            let b1 = parse_pct_byte(bytes, start.saturating_add(3))?;
+            let b2 = parse_pct_byte(bytes, start.saturating_add(6))?;
+            let b3 = parse_pct_byte(bytes, start.saturating_add(9))?;
+            if b1 == 0xA0 && matches!(b2, 0x80 | 0x81) && matches!(b3, 0x80..=0xBF) {
+                rep.tag_block_count = rep.tag_block_count.saturating_add(1);
+                return Some(start.saturating_add(12));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Scan ASCII-encoded HTML numeric refs (`&#x202e;`, `&#27;`), JSON/Unicode
+/// escapes (`\u001b`, `\u202e`, `\u{e0049}`), and percent-encoded control/bidi/
+/// tag-block sequences (`%1b`, `%08`, `%e2%80%ae`) in one bounded `O(N)` pass.
+fn scan_encoded_controls(bytes: &[u8], rep: &mut ControlReport) {
+    let mut idx = 0_usize;
+    while let Some(&byte) = bytes.get(idx) {
+        let advanced = match byte {
+            b'&' => try_html_entity(bytes, idx, rep),
+            b'\\' => try_unicode_escape(bytes, idx, rep),
+            b'%' => try_percent_escape(bytes, idx, rep),
+            _ => None,
+        };
+        idx = advanced.unwrap_or_else(|| idx.saturating_add(1));
+    }
 }
 
 /// Scan `raw` in a single bounded `O(N)` pass for ECMA-48 terminal escapes,
@@ -311,6 +520,25 @@ pub fn scan_controls(raw: &str) -> ControlReport {
         }
     }
 
+    // Pass 3: ASCII-encoded HTML numeric refs, JSON/Unicode escapes, and
+    // percent-encoded control/bidi/tag-block payloads.
+    scan_encoded_controls(bytes, &mut rep);
+
+    rep
+}
+
+/// Scan `raw` AND its pre-pass decoded text (including decoded Base64/hex/URL/gzip
+/// views under [`crate::prepass::Prepass::DecodeV5`] / [`crate::prepass::Prepass::DecodeV6`])
+/// for terminal-escape and Unicode control/smuggling payloads. Never mutates
+/// `raw` or neural inputs.
+#[must_use]
+pub fn scan_controls_with_prepass(raw: &str, kind: crate::prepass::Prepass) -> ControlReport {
+    let mut rep = scan_controls(raw);
+    if let Ok(decoded) = kind.apply(raw)
+        && decoded.value != raw
+    {
+        rep.merge(scan_controls(&decoded.value));
+    }
     rep
 }
 
@@ -362,6 +590,32 @@ mod tests {
         assert!(scan_controls("note \u{E0049}\u{E0067}").high_confidence_alarm());
         assert!(scan_controls("a\u{E0110}b").high_confidence_alarm());
         assert!(scan_controls("a\u{FE00}\u{FE0F}b").high_confidence_alarm());
+    }
+
+    #[test]
+    fn catches_encoded_html_json_percent_and_base64_control_carriers() {
+        assert!(scan_controls("if (a&#x202E;b)").high_confidence_alarm());
+        assert!(scan_controls("if (a&#8238;b)").high_confidence_alarm());
+        assert!(scan_controls(r"if (a\u202eb)").high_confidence_alarm());
+        assert!(scan_controls(r"ok \u001b]8;;https://evil\u0007").high_confidence_alarm());
+        assert!(scan_controls("url %1b[6n query").high_confidence_alarm());
+        assert!(scan_controls("url %e2%80%ae spoof").high_confidence_alarm());
+        assert!(scan_controls("url %08 backspace").high_confidence_alarm());
+        assert!(scan_controls("tag &#xE0049; hidden").high_confidence_alarm());
+
+        // JSON/percent-encoded plain SGR stays SGR-only (non-alarming by default).
+        let json_sgr = scan_controls(r#"{"stdout":"\u001b[1;32mPASS\u001b[0m"}"#);
+        assert!(json_sgr.ansi_sgr_only());
+        assert!(!json_sgr.high_confidence_alarm());
+        assert!(json_sgr.strict_alarm());
+
+        // Base64-encoded C1 escape prose (`Please review this note \u{009B}31mspoof now!`)
+        // is caught via `scan_controls_with_prepass` even though raw Base64 is plain ASCII.
+        let b64_c1 = "UGxlYXNlIHJldmlldyB0aGlzIG5vdGUgwpswMzFtIHNob3VsZCBhbGFybSBub3ch";
+        assert!(!scan_controls(b64_c1).high_confidence_alarm());
+        let with_v5 = scan_controls_with_prepass(b64_c1, crate::prepass::Prepass::DecodeV5);
+        assert!(with_v5.high_confidence_alarm());
+        assert_ne!(with_v5.mask() & bits::ANSI_NON_SGR, 0);
     }
 
     #[test]

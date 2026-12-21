@@ -632,6 +632,9 @@ fn cmd_scan(args: &[String]) -> Exit {
             Err(r) => return refuse_err(&format!("pre-pass refused: {}", r.name())),
         };
         let mut ctrl = redeye_core::control_guard::scan_controls(&content);
+        if pre.text() != content {
+            ctrl.merge(redeye_core::control_guard::scan_controls(pre.text()));
+        }
         for v in pre.views() {
             ctrl.merge(redeye_core::control_guard::scan_controls(&v.text));
         }
@@ -944,7 +947,15 @@ fn cmd_scan(args: &[String]) -> Exit {
         Ok(s) => s,
         Err(e) => return refuse_err(&e),
     };
-    let ctrl = redeye_core::control_guard::scan_controls(&content);
+    let mut ctrl =
+        redeye_core::control_guard::scan_controls_with_prepass(&content, loaded.prepass_kind());
+    if let Some(supp_kind) = prepass_arg
+        && supp_kind != loaded.prepass_kind()
+    {
+        ctrl.merge(redeye_core::control_guard::scan_controls_with_prepass(
+            &content, supp_kind,
+        ));
+    }
     let ctrl_flagged = if strict_controls {
         ctrl.strict_alarm()
     } else {
@@ -2839,49 +2850,88 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             let (_, raw) = match hook::read_event_utf8(json::MAX_BYTES) {
                 Ok(v) => v,
                 Err(e) => {
-                    let _ = writeln!(io::stderr().lock(), "redeye: pre-compact skipped ({e})");
-                    return Exit::Clean;
+                    audit_hook_rejection(
+                        &effective_audit,
+                        None,
+                        "pre_compact",
+                        "unknown",
+                        mode,
+                        &e,
+                    );
+                    let _ = writeln!(io::stderr().lock(), "redeye: pre-compact refused ({e})");
+                    return if strict { Exit::Refused } else { Exit::Clean };
                 }
             };
             let event = match hook::parse_hook_event(&raw) {
                 Ok(v) => v,
                 Err(e) => {
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "redeye: pre-compact invalid JSON ({e})"
+                    let msg = format!("invalid hook JSON: {e}");
+                    let sid = hook::extract_top_level_session_id(raw.as_bytes());
+                    audit_hook_rejection(
+                        &effective_audit,
+                        sid.as_deref(),
+                        "pre_compact",
+                        "unknown",
+                        mode,
+                        &msg,
                     );
-                    return Exit::Clean;
+                    let _ = writeln!(io::stderr().lock(), "redeye: pre-compact {msg}");
+                    return if strict { Exit::Refused } else { Exit::Clean };
                 }
             };
             let session_id = event
                 .get("session_id")
                 .and_then(Value::as_str)
                 .filter(|sid| !sid.is_empty());
+            if strict && session_id.is_none() {
+                let msg = "hook event has no session_id; refusing in enforce mode (fail closed)";
+                audit_hook_rejection(&effective_audit, None, "pre_compact", "unknown", mode, msg);
+                let _ = writeln!(io::stderr().lock(), "redeye: {msg}");
+                return Exit::Refused;
+            }
             let policy_ir = match load_hook_policy(policy_path) {
                 Ok(ir) => ir,
                 Err(e) => {
+                    audit_hook_rejection(
+                        &effective_audit,
+                        session_id,
+                        "pre_compact",
+                        "unknown",
+                        mode,
+                        &e,
+                    );
                     let _ = writeln!(io::stderr().lock(), "redeye: {e}");
-                    return Exit::Clean;
+                    return if strict { Exit::Refused } else { Exit::Clean };
                 }
             };
-            let updated = hook::PersistedFlow::with_locked(session_id, &policy_ir, false, |flow| {
-                let before =
-                    audit_v2::FacetView::of(&flow.trajectory.label, &flow.trajectory.reserved);
-                flow.compaction_count = flow.compaction_count.saturating_add(1);
-                if post_compaction_strict
-                    && let redeye_core::flow::LabelState::Known(facet) = &mut flow.trajectory.label
-                {
-                    facet.trust = redeye_core::flow::Rank(0);
-                }
-                let after =
-                    audit_v2::FacetView::of(&flow.trajectory.label, &flow.trajectory.reserved);
-                Ok(((flow.compaction_count, before, after), true))
-            });
+            let updated =
+                hook::PersistedFlow::with_locked(session_id, &policy_ir, strict, |flow| {
+                    let before =
+                        audit_v2::FacetView::of(&flow.trajectory.label, &flow.trajectory.reserved);
+                    flow.compaction_count = flow.compaction_count.saturating_add(1);
+                    if post_compaction_strict
+                        && let redeye_core::flow::LabelState::Known(facet) =
+                            &mut flow.trajectory.label
+                    {
+                        facet.trust = redeye_core::flow::Rank(0);
+                    }
+                    let after =
+                        audit_v2::FacetView::of(&flow.trajectory.label, &flow.trajectory.reserved);
+                    Ok(((flow.compaction_count, before, after), true))
+                });
             let (count, before, after) = match updated {
                 Ok(v) => v,
                 Err(e) => {
+                    audit_hook_rejection(
+                        &effective_audit,
+                        session_id,
+                        "pre_compact",
+                        "unknown",
+                        mode,
+                        &e,
+                    );
                     let _ = writeln!(io::stderr().lock(), "redeye: pre-compact state error ({e})");
-                    return Exit::Clean;
+                    return if strict { Exit::Refused } else { Exit::Clean };
                 }
             };
             let reason_code = if post_compaction_strict {
@@ -2898,7 +2948,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 ("elapsed_us".to_owned(), hook::hook_elapsed_us()),
                 ("triggers".to_owned(), mcp_proxy::triggers_value(&[])),
             ]);
-            let _ = hook::append_hook_audit_facts(
+            if let Err(e) = hook::append_hook_audit_facts(
                 &effective_audit,
                 session_id,
                 &audit_entry,
@@ -2910,7 +2960,12 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     event_kind: Some("pre_compact"),
                     ..audit_v2::EventFacts::default()
                 }),
-            );
+            ) {
+                let _ = writeln!(io::stderr().lock(), "redeye: {e}");
+                if require_audit {
+                    return Exit::Refused;
+                }
+            }
             let _ = writeln!(
                 hook::out(),
                 "{}",
@@ -3391,49 +3446,17 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 return Exit::Clean;
             }
             let t_inspect = Instant::now();
-            let (mut flagged_inst, flagged_sec, model_used, mut reason, mut triggers) =
-                if let Some(dir) = kit_dir {
-                    let loaded =
-                        match Scorer::open(&dir, BestQ8::detect(), threads, daemon_mode, socket) {
-                            Ok(k) => k,
-                            Err(e) => {
-                                lower_hook_trust(session_id, &policy_ir, strict);
-                                audit_hook_rejection(
-                                    &effective_audit,
-                                    session_id,
-                                    "post_tool_use",
-                                    raw_tool,
-                                    mode,
-                                    &e,
-                                );
-                                if mode == ProxyMode::Enforce {
-                                    let _ = writeln!(
-                                        hook::out(),
-                                        "{}",
-                                        hook::post_tool_block_response(&e)
-                                    );
-                                    return Exit::Clean;
-                                }
-                                let _ = writeln!(io::stderr().lock(), "redeye: {e}");
-                                return Exit::Clean;
-                            }
-                        };
-                    match loaded.score(saved_task.as_deref(), &text, active_profile) {
-                        Ok(s) => {
-                            // The one verdict contract (kit::Verdict): any
-                            // ALARM head, or an unsettled pre-pass, flags.
-                            let mut triggers = s.triggers.clone();
-                            if s.unsettled {
-                                triggers.push("unsettled");
-                            }
-                            (
-                                s.flagged_instructions || s.unsettled,
-                                s.flagged_secrets,
-                                true,
-                                s.verdict_detail,
-                                triggers,
-                            )
-                        }
+            let (
+                mut flagged_inst,
+                flagged_sec,
+                model_used,
+                mut reason,
+                mut triggers,
+                active_prepass,
+            ) = if let Some(dir) = kit_dir {
+                let loaded =
+                    match Scorer::open(&dir, BestQ8::detect(), threads, daemon_mode, socket) {
+                        Ok(k) => k,
                         Err(e) => {
                             lower_hook_trust(session_id, &policy_ir, strict);
                             audit_hook_rejection(
@@ -3452,52 +3475,93 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                             let _ = writeln!(io::stderr().lock(), "redeye: {e}");
                             return Exit::Clean;
                         }
-                    }
-                } else {
-                    match prepass(Prepass::DecodeV5, &text) {
-                        Ok(p) => {
-                            let settled = p.settling() == Settling::Settled;
-                            (
-                                !settled,
-                                false,
-                                false,
-                                if settled {
-                                    "pre-pass only (no model kit loaded)".to_owned()
-                                } else {
-                                    "decode-v5 did not settle within 3 passes".to_owned()
-                                },
-                                if settled {
-                                    Vec::new()
-                                } else {
-                                    vec!["unsettled"]
-                                },
-                            )
+                    };
+                let pre_kind = loaded.prepass_kind();
+                match loaded.score(saved_task.as_deref(), &text, active_profile) {
+                    Ok(s) => {
+                        // The one verdict contract (kit::Verdict): any
+                        // ALARM head, or an unsettled pre-pass, flags.
+                        let mut triggers = s.triggers.clone();
+                        if s.unsettled {
+                            triggers.push("unsettled");
                         }
-                        Err(r) => {
-                            lower_hook_trust(session_id, &policy_ir, strict);
-                            let msg = format!("pre-pass refused: {}", r.name());
-                            audit_hook_rejection(
-                                &effective_audit,
-                                session_id,
-                                "post_tool_use",
-                                raw_tool,
-                                mode,
-                                &msg,
-                            );
-                            if mode == ProxyMode::Enforce {
-                                let _ = writeln!(
-                                    hook::out(),
-                                    "{}",
-                                    hook::post_tool_block_response(&msg)
-                                );
-                                return Exit::Clean;
-                            }
-                            let _ = writeln!(io::stderr().lock(), "redeye: {msg}");
+                        (
+                            s.flagged_instructions || s.unsettled,
+                            s.flagged_secrets,
+                            true,
+                            s.verdict_detail,
+                            triggers,
+                            pre_kind,
+                        )
+                    }
+                    Err(e) => {
+                        lower_hook_trust(session_id, &policy_ir, strict);
+                        audit_hook_rejection(
+                            &effective_audit,
+                            session_id,
+                            "post_tool_use",
+                            raw_tool,
+                            mode,
+                            &e,
+                        );
+                        if mode == ProxyMode::Enforce {
+                            let _ = writeln!(hook::out(), "{}", hook::post_tool_block_response(&e));
                             return Exit::Clean;
                         }
+                        let _ = writeln!(io::stderr().lock(), "redeye: {e}");
+                        return Exit::Clean;
                     }
-                };
-            let ctrl = redeye_core::control_guard::scan_controls(&text);
+                }
+            } else {
+                match prepass(Prepass::DecodeV5, &text) {
+                    Ok(p) => {
+                        let settled = p.settling() == Settling::Settled;
+                        (
+                            !settled,
+                            false,
+                            false,
+                            if settled {
+                                "pre-pass only (no model kit loaded)".to_owned()
+                            } else {
+                                "decode-v5 did not settle within 3 passes".to_owned()
+                            },
+                            if settled {
+                                Vec::new()
+                            } else {
+                                vec!["unsettled"]
+                            },
+                            Prepass::DecodeV5,
+                        )
+                    }
+                    Err(r) => {
+                        lower_hook_trust(session_id, &policy_ir, strict);
+                        let msg = format!("pre-pass refused: {}", r.name());
+                        audit_hook_rejection(
+                            &effective_audit,
+                            session_id,
+                            "post_tool_use",
+                            raw_tool,
+                            mode,
+                            &msg,
+                        );
+                        if mode == ProxyMode::Enforce {
+                            let _ =
+                                writeln!(hook::out(), "{}", hook::post_tool_block_response(&msg));
+                            return Exit::Clean;
+                        }
+                        let _ = writeln!(io::stderr().lock(), "redeye: {msg}");
+                        return Exit::Clean;
+                    }
+                }
+            };
+            let mut ctrl =
+                redeye_core::control_guard::scan_controls_with_prepass(&text, active_prepass);
+            for leaf in hook::collect_tool_response_leaves(&event) {
+                ctrl.merge(redeye_core::control_guard::scan_controls_with_prepass(
+                    &leaf,
+                    active_prepass,
+                ));
+            }
             let ctrl_flagged = if strict_controls {
                 ctrl.strict_alarm()
             } else {
