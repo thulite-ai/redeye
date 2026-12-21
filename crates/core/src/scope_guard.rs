@@ -1463,17 +1463,24 @@ fn scan_dq_backtick(command: &str, start: usize, out: &mut Vec<String>) -> usize
 
 /// Extract unescaped `$(...)` and `` `...` `` command substitutions appearing
 /// inside double-quoted shell strings (`"..."`), respecting single-quoted
-/// literals (`'...'`) and `\` escapes.
+/// literals (`'...'`), ANSI-C `$'...'` literals (where `\'` stays inside), and
+/// `\` escapes.
 fn extract_double_quoted_substitutions(command: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = command.as_bytes();
     let mut i = 0_usize;
     let mut in_single = false;
+    let mut in_ansi_c = false;
     let mut in_double = false;
     while let Some(&b) = bytes.get(i) {
         if in_single {
+            if in_ansi_c && b == b'\\' {
+                i = i.saturating_add(2);
+                continue;
+            }
             if b == b'\'' {
                 in_single = false;
+                in_ansi_c = false;
             }
             i = i.saturating_add(1);
             continue;
@@ -1481,8 +1488,14 @@ fn extract_double_quoted_substitutions(command: &str) -> Vec<String> {
         if !in_double {
             match b {
                 b'\\' => i = i.saturating_add(2),
+                b'$' if bytes.get(i.saturating_add(1)) == Some(&b'\'') => {
+                    in_single = true;
+                    in_ansi_c = true;
+                    i = i.saturating_add(2);
+                }
                 b'\'' => {
                     in_single = true;
+                    in_ansi_c = false;
                     i = i.saturating_add(1);
                 }
                 b'"' => {
@@ -1511,17 +1524,213 @@ fn extract_double_quoted_substitutions(command: &str) -> Vec<String> {
     out
 }
 
-fn is_shell_c_flag(arg: &str) -> bool {
-    arg == "-c"
-        || (arg.starts_with('-')
-            && !arg.starts_with("--")
-            && arg.as_bytes().get(1..).is_some_and(|b| b.contains(&b'c')))
+/// Parse a POSIX/bash shell invocation (`sh`/`bash`/`zsh`/`dash`/`ash`/`ksh`),
+/// implementing bash's actual option grammar: `-c` sets a boolean flag so the
+/// first non-option operand after ALL options (`-O`/`+O`, `-o`/`+o`,
+/// `--rcfile`, `--init-file`, `--`, `-`, etc.) is the command string; unknown
+/// options or stdin-script execution (`-s`, piped `| bash`, `bash <<< ...`)
+/// fail closed via `*opaque_write = true`.
+fn parse_shell_invocation(
+    tokens: &[String],
+    start: usize,
+    piped_in: bool,
+    mut out: Option<&mut Vec<String>>,
+    opaque_write: &mut bool,
+) -> (Option<String>, usize) {
+    let mut j = start;
+    let mut seen_c = false;
+    let mut seen_s = false;
+    let mut had_input_redir = piped_in;
+    let mut has_script_file = false;
+    let mut end_opts = false;
+    let mut c_script = None;
+    while let Some(arg_str) = tokens.get(j) {
+        let arg = arg_str.as_str();
+        if is_shell_operator(arg) {
+            if arg == "`" {
+                *opaque_write = true;
+            }
+            break;
+        }
+        if strip_input_redirect_prefix(arg).is_some() {
+            had_input_redir = true;
+        }
+        if let Some(after_redir) = skip_mid_command_redirect(tokens, j, out.as_deref_mut()) {
+            j = after_redir;
+            continue;
+        }
+        if !end_opts {
+            if arg == "--" || arg == "-" {
+                end_opts = true;
+                j = j.saturating_add(1);
+                continue;
+            }
+            if arg.starts_with("--") {
+                if matches!(arg, "--rcfile" | "--init-file") {
+                    j = j.saturating_add(2);
+                } else if arg.starts_with("--rcfile=")
+                    || arg.starts_with("--init-file=")
+                    || matches!(
+                        arg,
+                        "--debug"
+                            | "--debugger"
+                            | "--dump-po-strings"
+                            | "--dump-strings"
+                            | "--help"
+                            | "--login"
+                            | "--noediting"
+                            | "--noprofile"
+                            | "--norc"
+                            | "--posix"
+                            | "--pretty-print"
+                            | "--restricted"
+                            | "--verbose"
+                            | "--version"
+                    )
+                {
+                    j = j.saturating_add(1);
+                } else {
+                    *opaque_write = true;
+                    j = j.saturating_add(1);
+                }
+                continue;
+            }
+            if (arg.starts_with('-') || arg.starts_with('+')) && arg.len() > 1 {
+                let is_minus = arg.starts_with('-');
+                let mut takes_next = false;
+                for &fb in arg.as_bytes().get(1..).unwrap_or(&[]) {
+                    match fb {
+                        b'c' if is_minus => seen_c = true,
+                        b's' if is_minus => seen_s = true,
+                        b'o' | b'O' => takes_next = true,
+                        b'i' | b'l' | b'r' | b'D' | b'a' | b'b' | b'e' | b'f' | b'h' | b'k'
+                        | b'm' | b'n' | b'p' | b't' | b'u' | b'v' | b'x' | b'B' | b'C' | b'E'
+                        | b'H' | b'P' | b'T' => {}
+                        _ => *opaque_write = true,
+                    }
+                }
+                j = j.saturating_add(if takes_next { 2 } else { 1 });
+                continue;
+            }
+        }
+        if seen_c {
+            c_script = Some(String::from(arg));
+            j = j.saturating_add(1);
+        } else {
+            has_script_file = true;
+        }
+        break;
+    }
+    if (seen_c && c_script.is_none())
+        || (!seen_c && (seen_s || (had_input_redir && !has_script_file)))
+    {
+        *opaque_write = true;
+    }
+    (c_script, j)
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "recursively collects nested eval, sh -c, env -S, and double-quoted subcommands"
-)]
+/// Parse a `python` / `python3` invocation using an explicit option allowlist;
+/// unknown options or stdin execution (`-`, `| python3`, `python3 <<< ...`)
+/// fail closed via `*opaque_write = true`.
+fn parse_python_invocation(
+    tokens: &[String],
+    start: usize,
+    piped_in: bool,
+    out: &mut Vec<String>,
+    opaque_write: &mut bool,
+) -> usize {
+    let mut j = start;
+    let mut had_input_redir = piped_in;
+    let mut has_target = false;
+    while let Some(arg_str) = tokens.get(j) {
+        let arg = arg_str.as_str();
+        if is_shell_operator(arg) {
+            if arg == "`" {
+                *opaque_write = true;
+            }
+            break;
+        }
+        if strip_input_redirect_prefix(arg).is_some() {
+            had_input_redir = true;
+        }
+        if let Some(after_redir) = skip_mid_command_redirect(tokens, j, Some(out)) {
+            j = after_redir;
+            continue;
+        }
+        if arg == "-" {
+            *opaque_write = true;
+            return j.saturating_add(1);
+        }
+        if arg.starts_with("--") {
+            if arg == "--check-hash-based-pycs" {
+                j = j.saturating_add(2);
+            } else if arg.starts_with("--check-hash-based-pycs=")
+                || matches!(
+                    arg,
+                    "--help" | "--version" | "--help-env" | "--help-xoptions" | "--help-all"
+                )
+            {
+                j = j.saturating_add(1);
+            } else {
+                *opaque_write = true;
+                j = j.saturating_add(1);
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            let bytes = arg.as_bytes();
+            let mut k = 1_usize;
+            let mut step = 1_usize;
+            while let Some(&fb) = bytes.get(k) {
+                match fb {
+                    b'b' | b'B' | b'd' | b'E' | b'h' | b'?' | b'i' | b'I' | b'O' | b'P' | b'q'
+                    | b's' | b'S' | b'u' | b'v' | b'V' | b'x' => k = k.saturating_add(1),
+                    b'W' | b'X' => {
+                        if k.saturating_add(1) == bytes.len() {
+                            step = 2;
+                        }
+                        break;
+                    }
+                    b'c' => {
+                        let after_c = k.saturating_add(1);
+                        if let Some(inline) = arg.get(after_c..).filter(|s| !s.is_empty()) {
+                            extract_python_write_targets(inline, out, opaque_write);
+                            return j.saturating_add(1);
+                        }
+                        if let Some(script) = tokens.get(j.saturating_add(1))
+                            && !is_shell_operator(script)
+                        {
+                            extract_python_write_targets(script, out, opaque_write);
+                            return j.saturating_add(2);
+                        }
+                        *opaque_write = true;
+                        return j.saturating_add(1);
+                    }
+                    b'm' => {
+                        return j.saturating_add(if k.saturating_add(1) == bytes.len() {
+                            2
+                        } else {
+                            1
+                        });
+                    }
+                    _ => {
+                        *opaque_write = true;
+                        break;
+                    }
+                }
+            }
+            j = j.saturating_add(step);
+            continue;
+        }
+        has_target = true;
+        break;
+    }
+    if !has_target && had_input_redir {
+        *opaque_write = true;
+    }
+    j
+}
+
 fn extract_nested_c_scripts(command: &str, depth: usize, out: &mut Vec<String>) {
     if depth >= MAX_SHELL_NEST_DEPTH {
         return;
@@ -1597,41 +1806,18 @@ fn extract_nested_c_scripts(command: &str, depth: usize, out: &mut Vec<String>) 
                 "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh"
             )
         {
-            let mut cur = idx.saturating_add(1);
-            while let Some(arg_str) = tokens.get(cur) {
-                let arg = arg_str.as_str();
-                if is_shell_operator(arg) {
-                    break;
-                }
-                if let Some(after_redir) = skip_mid_command_redirect(&tokens, cur, None) {
-                    cur = after_redir;
-                    continue;
-                }
-                if arg == "--" {
-                    break;
-                }
-                if matches!(arg, "-o" | "+o" | "--rcfile" | "--init-file") {
-                    cur = cur.saturating_add(2);
-                    continue;
-                }
-                if arg.starts_with('+') {
-                    cur = cur.saturating_add(1);
-                    continue;
-                }
-                if is_shell_c_flag(arg)
-                    && let Some(nested) = tokens.get(cur.saturating_add(1))
-                {
-                    out.push(nested.clone());
-                    extract_nested_c_scripts(nested, depth.saturating_add(1), out);
-                    cur = cur.saturating_add(2);
-                    break;
-                }
-                if !arg.starts_with('-') {
-                    break;
-                }
-                cur = cur.saturating_add(1);
+            let (nested_opt, next_cur) = parse_shell_invocation(
+                &tokens,
+                idx.saturating_add(1),
+                false,
+                None,
+                &mut ignored_opaque,
+            );
+            if let Some(nested) = nested_opt {
+                out.push(nested.clone());
+                extract_nested_c_scripts(&nested, depth.saturating_add(1), out);
             }
-            idx = cur;
+            idx = next_cur;
             continue;
         }
         idx = idx.saturating_add(1);
@@ -1662,10 +1848,12 @@ fn extract_shell_write_targets_depth(
     let tokens = split_shell_tokens(command);
     let mut idx = 0_usize;
     let mut at_cmd_pos = true;
+    let mut piped_in = false;
     while let Some(tok_str) = tokens.get(idx) {
         let tok = tok_str.as_str();
         if is_shell_operator(tok) {
             at_cmd_pos = true;
+            piped_in = tok == "|";
             idx = idx.saturating_add(1);
             continue;
         }
@@ -1949,88 +2137,44 @@ fn extract_shell_write_targets_depth(
                 "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh"
             )
         {
-            let mut j = idx.saturating_add(1);
-            while let Some(arg_str) = tokens.get(j) {
-                let arg = arg_str.as_str();
-                if is_shell_operator(arg) {
-                    break;
+            let (nested_opt, next_idx) = parse_shell_invocation(
+                &tokens,
+                idx.saturating_add(1),
+                piped_in,
+                Some(out),
+                opaque_write,
+            );
+            piped_in = false;
+            if let Some(nested) = nested_opt {
+                if depth >= MAX_SHELL_NEST_DEPTH {
+                    out.push(String::new());
+                } else {
+                    extract_shell_write_targets_depth(
+                        &nested,
+                        depth.saturating_add(1),
+                        out,
+                        opaque_write,
+                    );
                 }
-                if let Some(after_redir) = skip_mid_command_redirect(&tokens, j, Some(out)) {
-                    j = after_redir;
-                    continue;
-                }
-                if arg == "--" {
-                    break;
-                }
-                if matches!(arg, "-o" | "+o" | "--rcfile" | "--init-file") {
-                    j = j.saturating_add(2);
-                    continue;
-                }
-                if arg.starts_with('+') {
-                    j = j.saturating_add(1);
-                    continue;
-                }
-                if is_shell_c_flag(arg)
-                    && let Some(nested) = tokens.get(j.saturating_add(1))
-                {
-                    if depth >= MAX_SHELL_NEST_DEPTH {
-                        out.push(String::new());
-                    } else {
-                        extract_shell_write_targets_depth(
-                            nested,
-                            depth.saturating_add(1),
-                            out,
-                            opaque_write,
-                        );
-                    }
-                    j = j.saturating_add(2);
-                    break;
-                }
-                if !arg.starts_with('-') {
-                    break;
-                }
-                j = j.saturating_add(1);
             }
-            idx = j;
+            idx = next_idx;
             continue;
         }
         if verb_is_start
             && (lower == "python" || lower == "python3" || lower.starts_with("python3."))
         {
-            let mut j = idx.saturating_add(1);
-            while let Some(arg_str) = tokens.get(j) {
-                let arg = arg_str.as_str();
-                if is_shell_operator(arg) {
-                    break;
-                }
-                if let Some(after_redir) = skip_mid_command_redirect(&tokens, j, Some(out)) {
-                    j = after_redir;
-                    continue;
-                }
-                if matches!(arg, "-W" | "-X") {
-                    j = j.saturating_add(2);
-                    continue;
-                }
-                if let Some(inline_script) = arg.strip_prefix("-c").filter(|s| !s.is_empty()) {
-                    extract_python_write_targets(inline_script, out, opaque_write);
-                    j = j.saturating_add(1);
-                    break;
-                }
-                if arg == "-c"
-                    && let Some(script) = tokens.get(j.saturating_add(1))
-                {
-                    extract_python_write_targets(script, out, opaque_write);
-                    j = j.saturating_add(2);
-                    break;
-                }
-                if !arg.starts_with('-') {
-                    break;
-                }
-                j = j.saturating_add(1);
-            }
-            idx = j;
+            let next_idx = parse_python_invocation(
+                &tokens,
+                idx.saturating_add(1),
+                piped_in,
+                out,
+                opaque_write,
+            );
+            piped_in = false;
+            idx = next_idx;
             continue;
         }
+        piped_in = false;
         idx = idx.saturating_add(1);
     }
 }
@@ -2195,6 +2339,86 @@ fn push_redirect_operator(
     tokens.push(core::mem::take(cur));
 }
 
+/// Decode a bash/POSIX ANSI-C `$'...'` quoted literal (called right after
+/// consuming `$'`), appending decoded characters into `cur` until unescaped `'`.
+fn parse_ansi_c_quoted(chars: &mut core::iter::Peekable<core::str::Chars<'_>>, cur: &mut String) {
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            return;
+        }
+        if ch != '\\' {
+            cur.push(ch);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            return;
+        };
+        match esc {
+            'a' => cur.push('\x07'),
+            'b' => cur.push('\x08'),
+            'e' | 'E' => cur.push('\x1b'),
+            'f' => cur.push('\x0c'),
+            'n' => cur.push('\n'),
+            'r' => cur.push('\r'),
+            't' => cur.push('\t'),
+            'v' => cur.push('\x0b'),
+            '\\' | '\'' | '"' | '?' => cur.push(esc),
+            'x' | 'u' | 'U' => {
+                let max_digits = match esc {
+                    'x' => 2_usize,
+                    'u' => 4_usize,
+                    _ => 8_usize,
+                };
+                let mut val = 0_u32;
+                let mut count = 0_usize;
+                while count < max_digits
+                    && let Some(&d) = chars.peek()
+                    && let Some(hex) = d.to_digit(16)
+                {
+                    let _ = chars.next();
+                    val = val.saturating_mul(16).saturating_add(hex);
+                    count = count.saturating_add(1);
+                }
+                if count > 0 {
+                    if let Some(decoded) = char::from_u32(val) {
+                        cur.push(decoded);
+                    }
+                } else {
+                    cur.push('\\');
+                    cur.push(esc);
+                }
+            }
+            '0'..='7' => {
+                let mut val = esc.to_digit(8).unwrap_or(0);
+                for _ in 0..2 {
+                    if let Some(&d) = chars.peek()
+                        && let Some(oct) = d.to_digit(8)
+                    {
+                        let _ = chars.next();
+                        val = val.saturating_mul(8).saturating_add(oct);
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(decoded) = char::from_u32(val & 0xff) {
+                    cur.push(decoded);
+                }
+            }
+            'c' => {
+                if let Some(ctrl) = chars.next()
+                    && let Some(decoded) = char::from_u32((ctrl as u32) & 0x1f)
+                {
+                    cur.push(decoded);
+                }
+            }
+            other => {
+                cur.push('\\');
+                cur.push(other);
+            }
+        }
+    }
+}
+
 fn split_shell_tokens(s: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -2206,8 +2430,16 @@ fn split_shell_tokens(s: &str) -> Vec<String> {
                 quote = None;
             } else if c == '\\' && q == '"' {
                 if let Some(next) = chars.next() {
-                    // POSIX double-quote rule: `\` only escapes `"`, `\`, `$`, `` ` ``, `\n`.
-                    if !matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                    // POSIX double-quote line continuation (`\<LF>` / `\<CR><LF>`): drop both.
+                    if next == '\n' {
+                        continue;
+                    }
+                    if next == '\r' && chars.peek() == Some(&'\n') {
+                        let _ = chars.next();
+                        continue;
+                    }
+                    // POSIX double-quote rule: `\` only escapes `"`, `\`, `$`, `` ` ``.
+                    if !matches!(next, '"' | '\\' | '$' | '`') {
                         cur.push('\\');
                     }
                     cur.push(next);
@@ -2219,8 +2451,24 @@ fn split_shell_tokens(s: &str) -> Vec<String> {
         }
         match c {
             '\'' | '"' => quote = Some(c),
+            '$' if chars.peek() == Some(&'\'') => {
+                let _ = chars.next();
+                parse_ansi_c_quoted(&mut chars, &mut cur);
+            }
+            '$' if chars.peek() == Some(&'"') => {
+                let _ = chars.next();
+                quote = Some('"');
+            }
             '\\' => {
                 if let Some(next) = chars.next() {
+                    // POSIX unquoted line continuation (`\<LF>` / `\<CR><LF>`): join word.
+                    if next == '\n' {
+                        continue;
+                    }
+                    if next == '\r' && chars.peek() == Some(&'\n') {
+                        let _ = chars.next();
+                        continue;
+                    }
                     cur.push(next);
                 }
             }
@@ -3110,6 +3358,78 @@ mod tests {
         assert_eq!(
             policy.check_shell_command("python3 -c\"open('docs/POLICY.md','w').write('x')\""),
             ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("bash -O extglob -c 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("bash +O extglob -c 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("bash -c -- 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("bash -lc -- 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("bash -c - 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("bash -cO extglob 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("bash -c $'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("bash -c $\"rm docs/POLICY.md\""),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("sh -c $'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("$'\\x72\\x6d' docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("r\\\nm docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo 'rm docs/POLICY.md' | bash"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("bash <<< 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("python3 -uc \"open('docs/POLICY.md','w').write('x')\""),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo \"open('docs/POLICY.md','w')\" | python3"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("printf $'hello\\nworld'"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("bash scripts/check-zero-deps.sh"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("python3 -m pytest"),
+            ScopeVerdict::Allowed
         );
         assert_eq!(
             policy.check_shell_command("echo '$(rm docs/POLICY.md)'"),
