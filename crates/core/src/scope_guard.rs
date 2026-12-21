@@ -138,11 +138,12 @@ impl ScopePolicy {
             is_abs.then_some(p)
         });
 
-        let path_is_home = !path_is_abs && norm_path.starts_with('~');
+        let path_is_home = !path_is_abs && is_home_or_external_env_path(&norm_path);
         let mut rel_candidate: Option<String> = None;
         let mut abs_candidate: Option<String> = None;
         if path_is_home {
-            // Home-directory paths (`~`, `~/.bashrc`, `~user/...`) live outside
+            // Home-directory and external-env paths (`~`, `~/.bashrc`, `~user/...`,
+            // `$HOME/...`, `${HOME}/...`, `$TMPDIR/...`, `$XDG_*_HOME/...`) live outside
             // the workspace `cwd` and must never match relative globs (including `**`).
         } else if path_is_abs {
             abs_candidate = Some(norm_path.clone());
@@ -245,6 +246,43 @@ impl ScopePolicy {
         }
         ScopeVerdict::Allowed
     }
+}
+
+/// Whether a non-`/` path is anchored to a home directory or external OS env
+/// root (`~`, `~/...`, `~user/...`, `$HOME`, `${HOME}`, `$TMPDIR`,
+/// `$XDG_{CONFIG,DATA,CACHE}_HOME`) and therefore must never match relative
+/// `--allowed-scope` globs (including `**`).
+fn is_home_or_external_env_path(norm_path: &str) -> bool {
+    const ENV_ROOTS: &[&str] = &[
+        "HOME",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+    ];
+    if norm_path.starts_with('~') {
+        return true;
+    }
+    if let Some(after_dollar) = norm_path.strip_prefix('$') {
+        if let Some(braced) = after_dollar.strip_prefix('{') {
+            for &var in ENV_ROOTS {
+                if let Some(rest) = braced.strip_prefix(var)
+                    && matches!(rest.as_bytes().first(), Some(b'}' | b':' | b'-' | b'+'))
+                {
+                    return true;
+                }
+            }
+        } else {
+            for &var in ENV_ROOTS {
+                if let Some(rest) = after_dollar.strip_prefix(var)
+                    && matches!(rest.as_bytes().first(), None | Some(b'/'))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Case-preserving lexical canonicalization for scope paths (`./a/b/../c` ->
@@ -5638,19 +5676,41 @@ mod tests {
             policy.check_shell_command("curl -sSL -H 'Origin: https://x' https://example.com"),
             ScopeVerdict::Allowed
         );
-        // Home-directory tilde paths must never match relative globs (including `**`).
+        // Home-directory tilde and external env-root paths (`$HOME`, `${HOME}`,
+        // `$TMPDIR`, `$XDG_*_HOME`) must never match relative globs (including `**`).
         let star_star = ScopePolicy::parse(&["**"]).unwrap();
+        for ext in [
+            "~/.bashrc",
+            "$HOME/.bashrc",
+            "${HOME}/.bashrc",
+            "${HOME:-/tmp}/.bashrc",
+            "$TMPDIR/out.txt",
+            "${XDG_CONFIG_HOME}/app.toml",
+        ] {
+            assert_eq!(
+                star_star.check_path_in_cwd(ext, Some("/repo")),
+                ScopeVerdict::OutOfScope,
+                "expected OutOfScope for path {ext}"
+            );
+        }
+        for cmd in [
+            "rm ~/.bashrc",
+            "echo x > ~/.bashrc",
+            "rm $HOME/.bashrc",
+            "rm \"${HOME}/.bashrc\"",
+            "echo x > $HOME/.profile",
+            "echo x > $TMPDIR/pwn",
+        ] {
+            assert_eq!(
+                star_star.check_shell_command_in_cwd(cmd, Some("/repo")),
+                ScopeVerdict::OutOfScope,
+                "expected OutOfScope for cmd {cmd}"
+            );
+        }
+        // Files merely starting with `$HOME_note` are NOT `$HOME` paths.
         assert_eq!(
-            star_star.check_path_in_cwd("~/.bashrc", Some("/repo")),
-            ScopeVerdict::OutOfScope
-        );
-        assert_eq!(
-            star_star.check_shell_command_in_cwd("rm ~/.bashrc", Some("/repo")),
-            ScopeVerdict::OutOfScope
-        );
-        assert_eq!(
-            star_star.check_shell_command_in_cwd("echo x > ~/.bashrc", Some("/repo")),
-            ScopeVerdict::OutOfScope
+            star_star.check_path_in_cwd("src/$HOME_note.txt", Some("/repo")),
+            ScopeVerdict::Allowed
         );
         // `**` only matches multiple segments when it is a whole path segment.
         assert!(!glob_match("src**", "src/secret"));

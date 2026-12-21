@@ -1147,10 +1147,43 @@ fn pre_tool_use_blocks_multiedit_suppressions_and_hardened_shell_scope_evasions(
         );
     }
 
-    // Home-directory paths (`~/.bashrc`) must be denied even under `--allowed-scope '**'`,
-    // and bundled curl flags (`-sSLo docs/a`, `-fsSLO`) must deny under `src/**`.
-    let ev_tilde = r#"{"session_id":"s-tilde","cwd":"/repo","tool_name":"Write","tool_use_id":"ti1","tool_input":{"file_path":"~/.bashrc","content":"export X=1\n"}}"#;
-    let out_tilde = run_redeye(
+    // Home-directory (`~/.bashrc`) and external env-root (`$HOME`, `${HOME}`, `$TMPDIR`)
+    // paths must be denied even under `--allowed-scope '**'`, and bundled curl flags
+    // (`-sSLo docs/a`, `-fsSLO`) must deny under `src/**`.
+    for (idx, path) in [
+        "~/.bashrc",
+        "$HOME/.bashrc",
+        "${HOME}/.bashrc",
+        "$TMPDIR/pwn",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ev_ext = format!(
+            r#"{{"session_id":"s-ext-{idx}","cwd":"/repo","tool_name":"Write","tool_use_id":"ex{idx}","tool_input":{{"file_path":"{path}","content":"export X=1\n"}}}}"#
+        );
+        let out_ext = run_redeye(
+            &home,
+            &[
+                "hook",
+                "claude-code",
+                "pre-tool-use",
+                "--mode",
+                "enforce",
+                "--allowed-scope",
+                "**",
+            ],
+            &ev_ext,
+        );
+        assert!(out_ext.status.success());
+        assert!(
+            String::from_utf8_lossy(&out_ext.stdout).contains("scope-outside-allowed"),
+            "Write {path} must deny under --allowed-scope '**', got: {}",
+            String::from_utf8_lossy(&out_ext.stdout)
+        );
+    }
+    let ev_sh_home = r#"{"session_id":"s-sh-home","cwd":"/repo","tool_name":"Bash","tool_use_id":"shh1","tool_input":{"command":"rm $HOME/.bashrc"}}"#;
+    let out_sh_home = run_redeye(
         &home,
         &[
             "hook",
@@ -1161,13 +1194,13 @@ fn pre_tool_use_blocks_multiedit_suppressions_and_hardened_shell_scope_evasions(
             "--allowed-scope",
             "**",
         ],
-        ev_tilde,
+        ev_sh_home,
     );
-    assert!(out_tilde.status.success());
+    assert!(out_sh_home.status.success());
     assert!(
-        String::from_utf8_lossy(&out_tilde.stdout).contains("scope-outside-allowed"),
-        "Write ~/.bashrc must deny under --allowed-scope '**', got: {}",
-        String::from_utf8_lossy(&out_tilde.stdout)
+        String::from_utf8_lossy(&out_sh_home.stdout).contains("scope-outside-allowed"),
+        "rm $HOME/.bashrc must deny under --allowed-scope '**', got: {}",
+        String::from_utf8_lossy(&out_sh_home.stdout)
     );
     for (idx, cmd) in [
         "curl -sSLo docs/a https://example.com",
