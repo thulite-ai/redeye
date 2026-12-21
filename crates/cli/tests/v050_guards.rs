@@ -383,13 +383,33 @@ fn pre_tool_use_blocks_multiedit_suppressions_and_hardened_shell_scope_evasions(
         ),
         (
             25,
+            "env --split-str 'git apply fix.patch'",
+            "scope-outside-allowed",
+        ),
+        (
+            26,
+            "env --spl 'git apply fix.patch'",
+            "scope-outside-allowed",
+        ),
+        (
+            27,
+            "env --split-str='git apply fix.patch'",
+            "scope-outside-allowed",
+        ),
+        (
+            28,
             "python3 -c \"from pathlib import Path; Path (p).write_text('x')\"",
             "scope-outside-allowed",
         ),
-        (26, "git commit --no-verif''y -m x", "suppression-blocked"),
+        (29, "git commit --no-verif''y -m x", "suppression-blocked"),
         (
-            27,
+            30,
             "bash -c \"git commit --no-verif''y -m x\"",
+            "suppression-blocked",
+        ),
+        (
+            31,
+            "env --split-str \"git commit --no-verif''y -m x\"",
             "suppression-blocked",
         ),
     ] {

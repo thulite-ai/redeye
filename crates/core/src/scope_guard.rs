@@ -727,6 +727,69 @@ fn is_shell_env_assignment(tok: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+enum LongOptMatch<'a> {
+    NoMatch,
+    FlagOnly,
+    Inline(&'a str),
+}
+
+/// Match a GNU `getopt_long` unique prefix (with optional `=value`), e.g.
+/// `match_long_opt_abbrev("--spl=cmd", "--split-string", "--s") == Inline("cmd")`.
+fn match_long_opt_abbrev<'a>(arg: &'a str, canonical: &str, min_prefix: &str) -> LongOptMatch<'a> {
+    let (flag, inline_val) = match arg.split_once('=') {
+        Some((f, v)) => (f, Some(v)),
+        None => (arg, None),
+    };
+    if flag.starts_with(min_prefix) && canonical.starts_with(flag) {
+        inline_val.map_or(LongOptMatch::FlagOnly, LongOptMatch::Inline)
+    } else {
+        LongOptMatch::NoMatch
+    }
+}
+
+/// Handle GNU `env` `-S` / `--split-string` (including short clusters like `-iS`
+/// and unique long prefixes `--s` .. `--split-string`, with or without `=`).
+fn try_env_split_string(
+    tokens: &[String],
+    pos: usize,
+    arg: &str,
+    split_cmds: &mut Vec<String>,
+) -> Option<usize> {
+    match match_long_opt_abbrev(arg, "--split-string", "--s") {
+        LongOptMatch::Inline(payload) => {
+            split_cmds.push(String::from(payload));
+            return Some(pos.saturating_add(1));
+        }
+        LongOptMatch::FlagOnly => {
+            if let Some(payload) = tokens.get(pos.saturating_add(1))
+                && !is_shell_operator(payload)
+            {
+                split_cmds.push(payload.clone());
+                return Some(pos.saturating_add(2));
+            }
+            return Some(pos.saturating_add(1));
+        }
+        LongOptMatch::NoMatch => {}
+    }
+    if !arg.starts_with("--")
+        && let Some(s_pos) = arg.as_bytes().iter().position(|&b| b == b'S')
+    {
+        let after_s = s_pos.saturating_add(1);
+        if let Some(inline_payload) = arg.get(after_s..).filter(|s| !s.is_empty()) {
+            split_cmds.push(String::from(inline_payload));
+            return Some(pos.saturating_add(1));
+        }
+        if let Some(payload) = tokens.get(pos.saturating_add(1))
+            && !is_shell_operator(payload)
+        {
+            split_cmds.push(payload.clone());
+            return Some(pos.saturating_add(2));
+        }
+        return Some(pos.saturating_add(1));
+    }
+    None
+}
+
 /// If `tokens[idx]` at command position is a leading `VAR=val` assignment or a
 /// transparent command wrapper (`env`, `command`, `exec`, `builtin`, `nohup`,
 /// `time`, `nice`, `timeout`, `sudo`, `stdbuf`), return the index of the next
@@ -775,39 +838,42 @@ fn skip_command_prefix(
                     };
                 }
                 if arg.starts_with('-') {
-                    if base == "env" {
-                        if let Some(payload) = arg
-                            .strip_prefix("--split-string=")
-                            .or_else(|| arg.strip_prefix("-S").filter(|s| !s.is_empty()))
-                        {
-                            split_cmds.push(String::from(payload));
-                            next = next.saturating_add(1);
-                            continue;
-                        }
-                        let is_split_flag = arg == "-S"
-                            || arg == "--split-string"
-                            || (!arg.starts_with("--") && arg.as_bytes().last() == Some(&b'S'));
-                        if is_split_flag {
-                            if let Some(payload) = tokens.get(next.saturating_add(1))
-                                && !is_shell_operator(payload)
-                            {
-                                split_cmds.push(payload.clone());
-                                next = next.saturating_add(2);
-                                continue;
-                            }
-                            next = next.saturating_add(1);
-                            continue;
-                        }
+                    if base == "env"
+                        && let Some(advanced) = try_env_split_string(tokens, next, arg, split_cmds)
+                    {
+                        next = advanced;
+                        continue;
                     }
-                    if (base == "env"
-                        && matches!(arg.as_str(), "-u" | "-C" | "--unset" | "--chdir"))
-                        || (base == "nice" && matches!(arg.as_str(), "-n" | "--adjustment"))
+                    let takes_next = (base == "env"
+                        && (matches!(arg.as_str(), "-u" | "-C")
+                            || matches!(
+                                match_long_opt_abbrev(arg, "--unset", "--u"),
+                                LongOptMatch::FlagOnly
+                            )
+                            || matches!(
+                                match_long_opt_abbrev(arg, "--chdir", "--c"),
+                                LongOptMatch::FlagOnly
+                            )))
+                        || (base == "nice"
+                            && (arg == "-n"
+                                || matches!(
+                                    match_long_opt_abbrev(arg, "--adjustment", "--a"),
+                                    LongOptMatch::FlagOnly
+                                )))
                         || (base == "sudo"
                             && matches!(arg.as_str(), "-u" | "-g" | "-C" | "-h" | "-p"))
                         || (base == "stdbuf" && matches!(arg.as_str(), "-i" | "-o" | "-e"))
                         || (base == "timeout"
-                            && matches!(arg.as_str(), "-k" | "-s" | "--kill-after" | "--signal"))
-                    {
+                            && (matches!(arg.as_str(), "-k" | "-s")
+                                || matches!(
+                                    match_long_opt_abbrev(arg, "--kill-after", "--k"),
+                                    LongOptMatch::FlagOnly
+                                )
+                                || matches!(
+                                    match_long_opt_abbrev(arg, "--signal", "--s"),
+                                    LongOptMatch::FlagOnly
+                                )));
+                    if takes_next {
                         next = next.saturating_add(1);
                     }
                     next = next.saturating_add(1);
@@ -1825,6 +1891,22 @@ mod tests {
         );
         assert_eq!(
             policy.check_shell_command("env --split-string='git apply fix.patch'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env --split-str 'git apply fix.patch'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env --spl 'git apply fix.patch'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env --split-str='git apply fix.patch'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env -iS'git apply fix.patch'"),
             ScopeVerdict::OutOfScope
         );
         assert_eq!(
