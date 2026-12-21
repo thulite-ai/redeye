@@ -435,34 +435,68 @@ fn match_python_call(script: &str, pos: usize, name: &str) -> Option<usize> {
     }
 }
 
-const PYTHON_OPAQUE_EXEC_CALLS: [&str; 21] = [
+const PYTHON_OPAQUE_IDENT_WORDS: [&str; 25] = [
     "exec",
     "eval",
     "compile",
     "__import__",
-    "builtins.exec",
-    "builtins.eval",
-    "os.system",
-    "os.popen",
-    "os.open",
-    "os.execv",
-    "os.execl",
-    "os.execve",
-    "os.execvp",
-    "os.execvpe",
-    "os.spawnv",
-    "os.spawnl",
-    "subprocess.run",
-    "subprocess.Popen",
-    "subprocess.call",
-    "subprocess.check_call",
-    "subprocess.check_output",
+    "subprocess",
+    "importlib",
+    "ctypes",
+    "pty",
+    "execl",
+    "execle",
+    "execlp",
+    "execlpe",
+    "execv",
+    "execve",
+    "execvp",
+    "execvpe",
+    "spawnl",
+    "spawnle",
+    "spawnlp",
+    "spawnlpe",
+    "spawnv",
+    "spawnve",
+    "spawnvp",
+    "spawnvpe",
+    "popen",
 ];
+
+fn match_python_ident_word(script: &str, pos: usize, word: &str) -> bool {
+    let Some(rest) = script.get(pos..) else {
+        return false;
+    };
+    if !rest.starts_with(word) {
+        return false;
+    }
+    !rest
+        .as_bytes()
+        .get(word.len())
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn matches_python_opaque_exec(script: &str, pos: usize) -> bool {
+    if PYTHON_OPAQUE_IDENT_WORDS
+        .iter()
+        .any(|w| match_python_ident_word(script, pos, w))
+    {
+        return true;
+    }
+    let Some(rest) = script.get(pos..) else {
+        return false;
+    };
+    rest.starts_with("os.exec")
+        || rest.starts_with("os.spawn")
+        || match_python_ident_word(script, pos, "os.system")
+        || match_python_ident_word(script, pos, "os.popen")
+        || match_python_ident_word(script, pos, "os.open")
+}
 
 /// Bounded linear extractor for inline `python`/`python3 -c` file-write calls
 /// (`open(path, 'w'|'a'|'x'|'+')`, `Path(path).write_*`/`.unlink`/`.touch`/`.rename`/`.replace`,
 /// `os.remove`/`os.unlink`/`os.rename`/`os.replace`, `shutil.copy*`/`shutil.move`,
-/// and opaque code/process execution such as `exec`/`eval`/`os.system`/`subprocess.*`).
+/// and opaque code/process execution such as `exec`/`eval`/`subprocess`/`os.exec*`/`os.spawn*`).
 fn extract_python_write_targets(script: &str, out: &mut Vec<String>, opaque_write: &mut bool) {
     let bytes = script.as_bytes();
     let mut pos = 0_usize;
@@ -505,10 +539,7 @@ fn extract_python_write_targets(script: &str, out: &mut Vec<String>, opaque_writ
                 *opaque_write = true;
             }
         } else if !prev_is_ident {
-            if PYTHON_OPAQUE_EXEC_CALLS
-                .iter()
-                .any(|opaque_fn| match_python_call(script, pos, opaque_fn).is_some())
-            {
+            if matches_python_opaque_exec(script, pos) {
                 *opaque_write = true;
                 pos = pos.saturating_add(1);
                 continue;
@@ -1623,23 +1654,12 @@ fn matches_stdin_or_fd_segments(mut segs: &[&str]) -> bool {
     }
 }
 
-/// True iff `path` lexically references `/proc/...` (magic symlinks such as
-/// `/proc/self/root`, `/proc/self/cwd`, `/proc/*/fd/*`) or resolves to
-/// `/dev/stdin`, `/dev/fd/*`, relative `dev/stdin`, or `/dev`/`/proc` brace/glob
-/// patterns.
+/// True iff `path` lexically traverses into `/proc/...` (including via
+/// `/tmp/../proc/...` or `../proc/...` BEFORE any later `..` after `root`/`cwd`
+/// magic symlinks) or resolves to `/dev/stdin`, `/dev/fd/*`, relative
+/// `dev/stdin`, or `/dev`/`/proc` brace/glob patterns.
 fn is_stdin_or_fd_path(path: &str) -> bool {
     let lowered = path.to_ascii_lowercase().replace('\\', "/");
-    // Fail closed immediately on any `/proc/...` path before `..` collapsing,
-    // because `/proc/{self,thread-self,<pid>}/{root,cwd}` are kernel symlinks
-    // whose `..` traversal resolves at the symlink target rather than lexically.
-    if lowered.starts_with('/')
-        && lowered
-            .split('/')
-            .find(|seg| !seg.is_empty() && *seg != ".")
-            == Some("proc")
-    {
-        return true;
-    }
     let mut parts: Vec<&str> = Vec::new();
     for seg in lowered.split('/') {
         if seg.is_empty() || seg == "." {
@@ -1648,6 +1668,17 @@ fn is_stdin_or_fd_path(path: &str) -> bool {
         if seg == ".." {
             let _ = parts.pop();
             continue;
+        }
+        // Fail closed the moment traversal enters top-level `proc` (or
+        // top-level `dev/stdin` / `dev/fd`), before any later `..` after a
+        // kernel symlink such as `/proc/self/root/..` can collapse it away.
+        if parts.is_empty() && seg == "proc" {
+            return true;
+        }
+        if parts.as_slice() == ["dev"]
+            && (seg == "stdin" || seg == "fd" || has_shell_glob_or_brace(seg))
+        {
+            return true;
         }
         parts.push(seg);
     }
@@ -3916,6 +3947,42 @@ mod tests {
                 "echo \"open('docs/POLICY.md','w').write('x')\" | python3 -c 'import sys; exec(sys.stdin.read())'"
             ),
             ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(
+                "echo \"open('docs/POLICY.md','w').write('x')\" | python3 -c 'import sys; (exec)(sys.stdin.read())'"
+            ),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(
+                "python3 -c \"import os; os.execlp('rm', 'rm', 'docs/POLICY.md')\""
+            ),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(
+                "python3 -c \"import os; os.spawnve(os.P_WAIT, '/bin/rm', ['rm', 'docs/POLICY.md'], {})\""
+            ),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(
+                "python3 -c \"import subprocess; subprocess.getoutput('rm docs/POLICY.md')\""
+            ),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("bash /tmp/../proc/self/root/../dev/stdin"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("cd /tmp && bash ../proc/self/root/../dev/stdin"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("bash scripts/proc/check.sh"),
+            ScopeVerdict::Allowed
         );
         assert_eq!(
             policy
