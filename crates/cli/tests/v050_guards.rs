@@ -712,6 +712,46 @@ fn pre_tool_use_blocks_multiedit_suppressions_and_hardened_shell_scope_evasions(
             "cd /tmp && bash ../proc/self/root/../dev/stdin",
             "scope-outside-allowed",
         ),
+        (
+            112,
+            "python3 -c \"import os; os.posix_spawn('/bin/rm', ['rm', 'docs/POLICY.md'], {})\"",
+            "scope-outside-allowed",
+        ),
+        (
+            113,
+            "python3 -c \"import asyncio; asyncio.run(asyncio.create_subprocess_shell('rm docs/POLICY.md'))\"",
+            "scope-outside-allowed",
+        ),
+        (
+            114,
+            "python3 -c \"(open)('docs/POLICY.md','w').write('x')\"",
+            "scope-outside-allowed",
+        ),
+        (
+            115,
+            "python3 -c \"from pathlib import Path; (Path)('docs/POLICY.md').write_text('x')\"",
+            "scope-outside-allowed",
+        ),
+        (
+            116,
+            "python3 -c \"import os; os.remove.__call__('docs/POLICY.md')\"",
+            "scope-outside-allowed",
+        ),
+        (
+            117,
+            "python3 -c \"import multiprocessing, os; multiprocessing.Process(target=os.remove, args=('docs/POLICY.md',)).start()\"",
+            "scope-outside-allowed",
+        ),
+        (
+            118,
+            "python3 -c \"from pathlib import Path; Path('src/a').replace('docs/POLICY.md')\"",
+            "scope-outside-allowed",
+        ),
+        (
+            119,
+            "echo \"import os; os.remove('docs/POLICY.md')\" | python3 -i -c \"print(1)\"",
+            "scope-outside-allowed",
+        ),
     ] {
         let cmd_json = cmd
             .replace('\\', "\\\\")

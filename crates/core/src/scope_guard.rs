@@ -343,258 +343,1107 @@ fn command_basename(tok: &str) -> &str {
     tok.rsplit(['/', '\\']).next().unwrap_or(tok)
 }
 
-/// Parse a Python string literal starting at `pos`, allowing optional 1–2 char
-/// string prefixes (`r`, `u`, `b`, `f`, case-insensitive) and single/double or
-/// triple quotes. Returns `(content, index_after_closing_quote)`.
-fn parse_quoted_literal(src: &str, pos: usize) -> Option<(&str, usize)> {
-    let bytes = src.as_bytes();
-    let mut quote_pos = pos;
-    for _ in 0..2 {
-        let &ch = bytes.get(quote_pos)?;
-        if ch == b'\'' || ch == b'"' {
-            break;
-        }
-        if matches!(ch, b'r' | b'R' | b'u' | b'U' | b'b' | b'B' | b'f' | b'F') {
-            quote_pos = quote_pos.saturating_add(1);
-        } else {
-            return None;
-        }
+const MAX_PY_SCRIPT_BYTES: usize = 16_384;
+const MAX_PY_TOKENS: usize = 4_096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PyTok {
+    Ident(String),
+    Str {
+        text: String,
+        is_bytes: bool,
+        has_backslash: bool,
+    },
+    Num,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Colon,
+    Semi,
+    Dot,
+    Eq,
+    Star,
+    Newline,
+    OtherOp,
+}
+
+/// Pure, read-only stdlib modules and their allowed exported symbols in inline
+/// `python -c` scripts under `--allowed-scope`. Any other `import` / `from` or
+/// module attribute access fails closed.
+const PYTHON_ALLOWED_MODULE_TABLE: &[(&str, &[&str])] = &[
+    (
+        "base64",
+        &[
+            "b16decode",
+            "b16encode",
+            "b32decode",
+            "b32encode",
+            "b64decode",
+            "b64encode",
+            "urlsafe_b64decode",
+            "urlsafe_b64encode",
+        ],
+    ),
+    ("binascii", &["crc32", "hexlify", "unhexlify"]),
+    (
+        "collections",
+        &["Counter", "OrderedDict", "defaultdict", "deque"],
+    ),
+    ("csv", &["DictReader", "reader"]),
+    (
+        "datetime",
+        &["date", "datetime", "time", "timedelta", "timezone"],
+    ),
+    ("decimal", &["Decimal"]),
+    (
+        "difflib",
+        &[
+            "SequenceMatcher",
+            "context_diff",
+            "get_close_matches",
+            "ndiff",
+            "unified_diff",
+        ],
+    ),
+    (
+        "fnmatch",
+        &["filter", "fnmatch", "fnmatchcase", "translate"],
+    ),
+    ("fractions", &["Fraction"]),
+    (
+        "hashlib",
+        &[
+            "blake2b", "blake2s", "md5", "new", "sha1", "sha256", "sha512",
+        ],
+    ),
+    (
+        "itertools",
+        &[
+            "accumulate",
+            "batched",
+            "chain",
+            "combinations",
+            "count",
+            "cycle",
+            "dropwhile",
+            "groupby",
+            "islice",
+            "pairwise",
+            "permutations",
+            "product",
+            "repeat",
+            "takewhile",
+            "zip_longest",
+        ],
+    ),
+    ("json", &["JSONDecodeError", "dumps", "load", "loads"]),
+    (
+        "math",
+        &[
+            "ceil", "comb", "cos", "dist", "e", "exp", "fabs", "floor", "fsum", "gcd", "hypot",
+            "inf", "isclose", "isfinite", "isinf", "isnan", "isqrt", "lcm", "log", "log10", "log2",
+            "nan", "perm", "pi", "pow", "prod", "sin", "sqrt", "tan", "tau", "trunc",
+        ],
+    ),
+    (
+        "pathlib",
+        &["Path", "PurePath", "PurePosixPath", "PureWindowsPath"],
+    ),
+    ("pprint", &["pformat", "pprint"]),
+    (
+        "re",
+        &[
+            "A",
+            "ASCII",
+            "DOTALL",
+            "I",
+            "IGNORECASE",
+            "M",
+            "MULTILINE",
+            "S",
+            "VERBOSE",
+            "X",
+            "compile",
+            "escape",
+            "findall",
+            "finditer",
+            "fullmatch",
+            "match",
+            "search",
+            "split",
+            "sub",
+            "subn",
+        ],
+    ),
+    (
+        "statistics",
+        &[
+            "fmean",
+            "mean",
+            "median",
+            "median_high",
+            "median_low",
+            "mode",
+            "multimode",
+            "pstdev",
+            "pvariance",
+            "quantiles",
+            "stdev",
+            "variance",
+        ],
+    ),
+    (
+        "string",
+        &[
+            "ascii_letters",
+            "ascii_lowercase",
+            "ascii_uppercase",
+            "digits",
+            "hexdigits",
+            "octdigits",
+            "printable",
+            "punctuation",
+            "whitespace",
+        ],
+    ),
+    (
+        "sys",
+        &[
+            "api_version",
+            "argv",
+            "base_prefix",
+            "byteorder",
+            "executable",
+            "hexversion",
+            "implementation",
+            "maxsize",
+            "platform",
+            "prefix",
+            "stderr",
+            "stdin",
+            "stdout",
+            "version",
+            "version_info",
+        ],
+    ),
+    ("textwrap", &["dedent", "fill", "indent", "shorten", "wrap"]),
+    ("tomllib", &["TOMLDecodeError", "load", "loads"]),
+];
+
+fn lookup_allowed_python_module(module: &str) -> Option<(&'static str, &'static [&'static str])> {
+    PYTHON_ALLOWED_MODULE_TABLE
+        .iter()
+        .find(|&&(m, _)| m == module)
+        .copied()
+}
+
+fn allowed_python_module_symbols(module: &str) -> &'static [&'static str] {
+    lookup_allowed_python_module(module).map_or(&[], |(_, syms)| syms)
+}
+
+/// Identifiers forbidden anywhere outside string literals/comments in inline
+/// `python -c` scripts under `--allowed-scope` (code execution, dynamic
+/// reflection, frame/class/async constructs, and mutating stdlib modules).
+const PYTHON_BANNED_IDENTS: &[&str] = &[
+    "aiter",
+    "anext",
+    "async",
+    "asyncio",
+    "await",
+    "breakpoint",
+    "builtins",
+    "bytearray",
+    "case",
+    "class",
+    "classmethod",
+    "code",
+    "codecs",
+    "compile",
+    "concurrent",
+    "copyright",
+    "credits",
+    "ctypes",
+    "def",
+    "del",
+    "delattr",
+    "dir",
+    "eval",
+    "except",
+    "exec",
+    "exit",
+    "fcntl",
+    "finally",
+    "format",
+    "getattr",
+    "global",
+    "globals",
+    "help",
+    "importlib",
+    "input",
+    "inspect",
+    "io",
+    "license",
+    "locals",
+    "logging",
+    "marshal",
+    "match",
+    "memoryview",
+    "mmap",
+    "multiprocessing",
+    "nonlocal",
+    "nt",
+    "ntpath",
+    "object",
+    "os",
+    "pdb",
+    "pickle",
+    "posix",
+    "posixpath",
+    "property",
+    "pty",
+    "quit",
+    "raise",
+    "runpy",
+    "setattr",
+    "shutil",
+    "signal",
+    "socket",
+    "sqlite3",
+    "staticmethod",
+    "subprocess",
+    "super",
+    "tarfile",
+    "tempfile",
+    "threading",
+    "try",
+    "type",
+    "urllib",
+    "vars",
+    "webbrowser",
+    "yield",
+    "zipfile",
+];
+
+/// Closed allowlist of provably read-only / pure `.attr` member accesses on
+/// non-module values (`str`, `bytes`, `list`, `dict`, `set`, `tuple`, read-only
+/// files, read-only `Path`, `re.Match`, `hashlib`, `datetime`, `difflib`,
+/// `sys.version_info`). `copy` and `replace` are additionally blocked whenever
+/// `pathlib` is imported so `Path.copy` / `Path.replace` can never mutate files.
+const PYTHON_SAFE_VALUE_ATTRS: &[&str] = &[
+    "absolute",
+    "add",
+    "anchor",
+    "append",
+    "appendleft",
+    "as_posix",
+    "as_uri",
+    "bit_count",
+    "bit_length",
+    "block_size",
+    "capitalize",
+    "casefold",
+    "center",
+    "clear",
+    "close",
+    "closed",
+    "copy",
+    "count",
+    "cwd",
+    "day",
+    "days",
+    "decode",
+    "denominator",
+    "difference",
+    "digest",
+    "digest_size",
+    "discard",
+    "drive",
+    "encode",
+    "encoding",
+    "end",
+    "endswith",
+    "exists",
+    "expandtabs",
+    "expanduser",
+    "extend",
+    "extendleft",
+    "find",
+    "findall",
+    "finditer",
+    "from_iterable",
+    "fromisoformat",
+    "fromkeys",
+    "fromtimestamp",
+    "full_match",
+    "fullmatch",
+    "get",
+    "get_matching_blocks",
+    "get_opcodes",
+    "glob",
+    "group",
+    "groupdict",
+    "groups",
+    "hex",
+    "hexdigest",
+    "home",
+    "hour",
+    "imag",
+    "index",
+    "intersection",
+    "is_absolute",
+    "is_block_device",
+    "is_char_device",
+    "is_dir",
+    "is_fifo",
+    "is_file",
+    "is_junction",
+    "is_mount",
+    "is_relative_to",
+    "is_reserved",
+    "is_socket",
+    "is_symlink",
+    "isalnum",
+    "isalpha",
+    "isascii",
+    "isdecimal",
+    "isdigit",
+    "isdisjoint",
+    "isidentifier",
+    "islower",
+    "isnumeric",
+    "isoformat",
+    "isprintable",
+    "isspace",
+    "issubset",
+    "issuperset",
+    "istitle",
+    "isupper",
+    "items",
+    "iterdir",
+    "join",
+    "joinpath",
+    "keys",
+    "ljust",
+    "lower",
+    "lstat",
+    "lstrip",
+    "major",
+    "maketrans",
+    "match",
+    "micro",
+    "microsecond",
+    "minor",
+    "minute",
+    "month",
+    "most_common",
+    "name",
+    "now",
+    "numerator",
+    "owner",
+    "parent",
+    "parents",
+    "partition",
+    "parts",
+    "pattern",
+    "pop",
+    "popitem",
+    "popleft",
+    "quick_ratio",
+    "ratio",
+    "read",
+    "read_bytes",
+    "read_text",
+    "readable",
+    "readline",
+    "readlines",
+    "readlink",
+    "real",
+    "relative_to",
+    "releaselevel",
+    "removeprefix",
+    "removesuffix",
+    "replace",
+    "resolve",
+    "reverse",
+    "rfind",
+    "rglob",
+    "rindex",
+    "rjust",
+    "root",
+    "rotate",
+    "rpartition",
+    "rsplit",
+    "rstrip",
+    "samefile",
+    "search",
+    "second",
+    "seconds",
+    "seek",
+    "serial",
+    "setdefault",
+    "sort",
+    "span",
+    "split",
+    "splitlines",
+    "st_mode",
+    "st_mtime",
+    "st_size",
+    "start",
+    "startswith",
+    "stat",
+    "stem",
+    "strftime",
+    "string",
+    "strip",
+    "strptime",
+    "sub",
+    "subn",
+    "suffix",
+    "suffixes",
+    "swapcase",
+    "symmetric_difference",
+    "tell",
+    "timestamp",
+    "title",
+    "today",
+    "total_seconds",
+    "translate",
+    "union",
+    "update",
+    "upper",
+    "utcnow",
+    "values",
+    "walk",
+    "with_name",
+    "with_segments",
+    "with_stem",
+    "with_suffix",
+    "year",
+    "zfill",
+];
+
+fn parse_py_string_prefix(bytes: &[u8], i: usize) -> Option<(usize, bool)> {
+    let b0 = *bytes.get(i)?;
+    if b0 == b'\'' || b0 == b'"' {
+        return Some((0, false));
     }
-    let quote = *bytes.get(quote_pos)?;
-    if quote != b'\'' && quote != b'"' {
+    if !b0.is_ascii_alphabetic() {
         return None;
     }
+    let b1 = *bytes.get(i.saturating_add(1))?;
+    if b1 == b'\'' || b1 == b'"' {
+        return match b0.to_ascii_lowercase() {
+            b'r' | b'u' => Some((1, false)),
+            b'b' => Some((1, true)),
+            _ => None,
+        };
+    }
+    let b2 = bytes.get(i.saturating_add(2)).copied();
+    if b1.is_ascii_alphabetic() && matches!(b2, Some(b'\'' | b'"')) {
+        return match (b0.to_ascii_lowercase(), b1.to_ascii_lowercase()) {
+            (b'r', b'b') | (b'b', b'r') => Some((2, true)),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn is_disallowed_py_string_prefix(bytes: &[u8], i: usize) -> bool {
+    let Some(&b0) = bytes.get(i) else {
+        return false;
+    };
+    if !b0.is_ascii_alphabetic() {
+        return false;
+    }
+    let Some(&b1) = bytes.get(i.saturating_add(1)) else {
+        return false;
+    };
+    if b1 == b'\'' || b1 == b'"' {
+        return matches!(b0.to_ascii_lowercase(), b'f' | b't');
+    }
+    if b1.is_ascii_alphabetic() && matches!(bytes.get(i.saturating_add(2)), Some(b'\'' | b'"')) {
+        return matches!(
+            (b0.to_ascii_lowercase(), b1.to_ascii_lowercase()),
+            (b'f' | b't', b'r') | (b'r' | b't', b'f') | (b'f' | b'r', b't')
+        );
+    }
+    false
+}
+
+fn scan_py_string_token(
+    script: &str,
+    start: usize,
+    prefix_len: usize,
+    is_bytes: bool,
+) -> Option<(PyTok, usize)> {
+    let bytes = script.as_bytes();
+    let quote_pos = start.saturating_add(prefix_len);
+    let quote = *bytes.get(quote_pos)?;
     let is_triple = bytes.get(quote_pos.saturating_add(1)) == Some(&quote)
         && bytes.get(quote_pos.saturating_add(2)) == Some(&quote);
     let delim_len = if is_triple { 3_usize } else { 1_usize };
-    let start = quote_pos.saturating_add(delim_len);
-    let mut cur = start;
-    while let Some(&byte) = bytes.get(cur) {
-        if byte == b'\\' {
+    let body_start = quote_pos.saturating_add(delim_len);
+    let mut cur = body_start;
+    let mut has_backslash = false;
+    while let Some(&ch) = bytes.get(cur) {
+        if ch == b'\\' {
+            has_backslash = true;
+            if cur.saturating_add(1) >= bytes.len() {
+                return None;
+            }
             cur = cur.saturating_add(2);
             continue;
         }
-        if byte == quote
+        if !is_triple && (ch == b'\n' || ch == b'\r') {
+            return None;
+        }
+        if ch == quote
             && (!is_triple
                 || (bytes.get(cur.saturating_add(1)) == Some(&quote)
                     && bytes.get(cur.saturating_add(2)) == Some(&quote)))
         {
-            let content = src.get(start..cur)?;
-            return Some((content, cur.saturating_add(delim_len)));
+            let text = String::from(script.get(body_start..cur)?);
+            return Some((
+                PyTok::Str {
+                    text,
+                    is_bytes,
+                    has_backslash,
+                },
+                cur.saturating_add(delim_len),
+            ));
         }
         cur = cur.saturating_add(1);
     }
     None
 }
 
-fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
-    while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
-        pos = pos.saturating_add(1);
+fn scan_py_number_end(bytes: &[u8], start: usize) -> usize {
+    let mut cur = start;
+    if bytes.get(cur) == Some(&b'.') {
+        cur = cur.saturating_add(1);
     }
-    pos
+    while let Some(&ch) = bytes.get(cur) {
+        if ch.is_ascii_alphanumeric() || ch == b'_' {
+            if matches!(ch, b'e' | b'E')
+                && matches!(bytes.get(cur.saturating_add(1)), Some(b'+' | b'-'))
+            {
+                cur = cur.saturating_add(2);
+            } else {
+                cur = cur.saturating_add(1);
+            }
+        } else if ch == b'.'
+            && bytes
+                .get(cur.saturating_add(1))
+                .is_some_and(u8::is_ascii_digit)
+        {
+            cur = cur.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    cur
 }
 
-fn has_python_write_mode_after(script: &str, from_pos: usize) -> bool {
-    let bytes = script.as_bytes();
-    let tail = script
-        .get(from_pos..from_pos.saturating_add(80).min(bytes.len()))
-        .unwrap_or("");
-    let Some(comma_off) = tail.find(',') else {
-        return false;
+fn lex_py_punct_or_op(bytes: &[u8], i: usize, b: u8) -> Option<(PyTok, usize)> {
+    let next = bytes.get(i.saturating_add(1)).copied();
+    let res = match b {
+        b'(' => (PyTok::LParen, 1),
+        b')' => (PyTok::RParen, 1),
+        b'[' => (PyTok::LBracket, 1),
+        b']' => (PyTok::RBracket, 1),
+        b'{' => (PyTok::LBrace, 1),
+        b'}' => (PyTok::RBrace, 1),
+        b',' => (PyTok::Comma, 1),
+        b';' => (PyTok::Semi, 1),
+        b':' | b'=' | b'!' if next == Some(b'=') => (PyTok::OtherOp, 2),
+        b':' => (PyTok::Colon, 1),
+        b'.' if next == Some(b'.') && bytes.get(i.saturating_add(2)) == Some(&b'.') => {
+            (PyTok::OtherOp, 3)
+        }
+        b'.' => (PyTok::Dot, 1),
+        b'=' => (PyTok::Eq, 1),
+        b'*' if next == Some(b'*') && bytes.get(i.saturating_add(2)) == Some(&b'=') => {
+            (PyTok::OtherOp, 3)
+        }
+        b'*' if next == Some(b'=') => (PyTok::OtherOp, 2),
+        b'*' if next == Some(b'*') => (PyTok::Star, 2),
+        b'*' => (PyTok::Star, 1),
+        b'+' | b'-' | b'/' | b'%' | b'<' | b'>' | b'&' | b'|' | b'^' | b'~' => {
+            let mut step = 1_usize;
+            if matches!(
+                (b, next),
+                (b'/', Some(b'/')) | (b'<', Some(b'<')) | (b'>', Some(b'>'))
+            ) {
+                step = 2;
+            }
+            if bytes.get(i.saturating_add(step)) == Some(&b'=') {
+                step = step.saturating_add(1);
+            }
+            (PyTok::OtherOp, step)
+        }
+        _ => return None,
     };
-    let after_comma = skip_ascii_ws(bytes, from_pos.saturating_add(comma_off).saturating_add(1));
-    let mode_pos = if script
-        .get(after_comma..)
-        .is_some_and(|s| s.starts_with("mode"))
-    {
-        let eq_off = script
-            .get(after_comma..after_comma.saturating_add(12).min(bytes.len()))
-            .and_then(|s| s.find('='));
-        eq_off.map_or(after_comma, |off| {
-            skip_ascii_ws(bytes, after_comma.saturating_add(off).saturating_add(1))
-        })
-    } else {
-        after_comma
-    };
-    parse_quoted_literal(script, mode_pos)
-        .is_some_and(|(mode, _)| mode.bytes().any(|b| matches!(b, b'w' | b'a' | b'x' | b'+')))
+    Some(res)
 }
 
-/// Match `name` at `script[pos..]` followed by optional ASCII whitespace and
-/// `'('`, returning the byte index immediately after `'('`.
-fn match_python_call(script: &str, pos: usize, name: &str) -> Option<usize> {
-    if !script.get(pos..)?.starts_with(name) {
+fn lex_python_inline(script: &str) -> Option<Vec<PyTok>> {
+    if script.len() > MAX_PY_SCRIPT_BYTES {
         return None;
     }
     let bytes = script.as_bytes();
-    let paren_pos = skip_ascii_ws(bytes, pos.saturating_add(name.len()));
-    if bytes.get(paren_pos) == Some(&b'(') {
-        Some(paren_pos.saturating_add(1))
+    let mut tokens = Vec::new();
+    let mut i = 0_usize;
+    while let Some(&b) = bytes.get(i) {
+        if tokens.len() >= MAX_PY_TOKENS {
+            return None;
+        }
+        if matches!(b, b' ' | b'\t' | b'\r' | 0x0C) {
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == b'\n' {
+            tokens.push(PyTok::Newline);
+            i = i.saturating_add(1);
+            continue;
+        }
+        if b == b'\\' {
+            if bytes.get(i.saturating_add(1)) == Some(&b'\n') {
+                i = i.saturating_add(2);
+                continue;
+            }
+            if bytes.get(i.saturating_add(1)) == Some(&b'\r')
+                && bytes.get(i.saturating_add(2)) == Some(&b'\n')
+            {
+                i = i.saturating_add(3);
+                continue;
+            }
+            return None;
+        }
+        if b == b'#' {
+            while bytes.get(i).is_some_and(|&c| c != b'\n') {
+                i = i.saturating_add(1);
+            }
+            continue;
+        }
+        if !b.is_ascii() || is_disallowed_py_string_prefix(bytes, i) {
+            return None;
+        }
+        if let Some((prefix_len, is_bytes)) = parse_py_string_prefix(bytes, i) {
+            let (tok, next_i) = scan_py_string_token(script, i, prefix_len, is_bytes)?;
+            tokens.push(tok);
+            i = next_i;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i = i.saturating_add(1);
+            while bytes
+                .get(i)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
+                i = i.saturating_add(1);
+            }
+            tokens.push(PyTok::Ident(String::from(script.get(start..i)?)));
+            continue;
+        }
+        if b.is_ascii_digit()
+            || (b == b'.'
+                && bytes
+                    .get(i.saturating_add(1))
+                    .is_some_and(u8::is_ascii_digit))
+        {
+            i = scan_py_number_end(bytes, i);
+            tokens.push(PyTok::Num);
+            continue;
+        }
+        let (tok, step) = lex_py_punct_or_op(bytes, i, b)?;
+        tokens.push(tok);
+        i = i.saturating_add(step);
+    }
+    Some(tokens)
+}
+
+fn py_tok_ident(tok: &PyTok) -> Option<&str> {
+    if let PyTok::Ident(s) = tok {
+        Some(s.as_str())
     } else {
         None
     }
 }
 
-const PYTHON_OPAQUE_IDENT_WORDS: [&str; 25] = [
-    "exec",
-    "eval",
-    "compile",
-    "__import__",
-    "subprocess",
-    "importlib",
-    "ctypes",
-    "pty",
-    "execl",
-    "execle",
-    "execlp",
-    "execlpe",
-    "execv",
-    "execve",
-    "execvp",
-    "execvpe",
-    "spawnl",
-    "spawnle",
-    "spawnlp",
-    "spawnlpe",
-    "spawnv",
-    "spawnve",
-    "spawnvp",
-    "spawnvpe",
-    "popen",
-];
-
-fn match_python_ident_word(script: &str, pos: usize, word: &str) -> bool {
-    let Some(rest) = script.get(pos..) else {
-        return false;
-    };
-    if !rest.starts_with(word) {
-        return false;
-    }
-    !rest
-        .as_bytes()
-        .get(word.len())
-        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+fn is_valid_py_alias(alias: &str) -> bool {
+    !alias.is_empty()
+        && alias != "open"
+        && alias != "import"
+        && alias != "from"
+        && alias != "as"
+        && !PYTHON_BANNED_IDENTS.contains(&alias)
 }
 
-fn matches_python_opaque_exec(script: &str, pos: usize) -> bool {
-    if PYTHON_OPAQUE_IDENT_WORDS
-        .iter()
-        .any(|w| match_python_ident_word(script, pos, w))
+fn parse_py_import_clause(
+    tokens: &[PyTok],
+    start: usize,
+    in_import: &mut [bool],
+    imported_modules: &mut Vec<(String, &'static str)>,
+    uses_pathlib: &mut bool,
+) -> Option<usize> {
+    if start > 0
+        && !matches!(
+            tokens.get(start.saturating_sub(1)),
+            Some(PyTok::Semi | PyTok::Newline)
+        )
     {
-        return true;
+        return None;
     }
-    let Some(rest) = script.get(pos..) else {
-        return false;
-    };
-    rest.starts_with("os.exec")
-        || rest.starts_with("os.spawn")
-        || match_python_ident_word(script, pos, "os.system")
-        || match_python_ident_word(script, pos, "os.popen")
-        || match_python_ident_word(script, pos, "os.open")
+    let mut i = start.saturating_add(1);
+    *in_import.get_mut(start)? = true;
+    loop {
+        let mod_name = py_tok_ident(tokens.get(i)?)?;
+        let (canonical, _) = lookup_allowed_python_module(mod_name)?;
+        *in_import.get_mut(i)? = true;
+        i = i.saturating_add(1);
+        let mut alias = String::from(canonical);
+        if tokens.get(i).and_then(py_tok_ident) == Some("as") {
+            *in_import.get_mut(i)? = true;
+            i = i.saturating_add(1);
+            let a = py_tok_ident(tokens.get(i)?)?;
+            if !is_valid_py_alias(a) {
+                return None;
+            }
+            *in_import.get_mut(i)? = true;
+            alias = String::from(a);
+            i = i.saturating_add(1);
+        }
+        if canonical == "pathlib" {
+            *uses_pathlib = true;
+        }
+        if imported_modules.iter().any(|(a, _)| a == &alias) {
+            return None;
+        }
+        imported_modules.push((alias, canonical));
+        match tokens.get(i) {
+            Some(PyTok::Comma) => {
+                *in_import.get_mut(i)? = true;
+                i = i.saturating_add(1);
+            }
+            Some(PyTok::Semi | PyTok::Newline) | None => return Some(i),
+            _ => return None,
+        }
+    }
 }
 
-/// Bounded linear extractor for inline `python`/`python3 -c` file-write calls
-/// (`open(path, 'w'|'a'|'x'|'+')`, `Path(path).write_*`/`.unlink`/`.touch`/`.rename`/`.replace`,
-/// `os.remove`/`os.unlink`/`os.rename`/`os.replace`, `shutil.copy*`/`shutil.move`,
-/// and opaque code/process execution such as `exec`/`eval`/`subprocess`/`os.exec*`/`os.spawn*`).
-fn extract_python_write_targets(script: &str, out: &mut Vec<String>, opaque_write: &mut bool) {
-    let bytes = script.as_bytes();
-    let mut pos = 0_usize;
-    while pos < bytes.len() {
-        let prev_is_ident = pos > 0
-            && bytes
-                .get(pos.saturating_sub(1))
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-        if !prev_is_ident && let Some(after_lparen) = match_python_call(script, pos, "open") {
-            let arg_pos = skip_ascii_ws(bytes, after_lparen);
-            if let Some((path, after_path)) = parse_quoted_literal(script, arg_pos) {
-                if has_python_write_mode_after(script, after_path) {
-                    out.push(String::from(path));
+fn parse_py_from_clause(
+    tokens: &[PyTok],
+    start: usize,
+    in_import: &mut [bool],
+    uses_pathlib: &mut bool,
+) -> Option<usize> {
+    if start > 0
+        && !matches!(
+            tokens.get(start.saturating_sub(1)),
+            Some(PyTok::Semi | PyTok::Newline)
+        )
+    {
+        return None;
+    }
+    *in_import.get_mut(start)? = true;
+    let mod_idx = start.saturating_add(1);
+    let mod_name = py_tok_ident(tokens.get(mod_idx)?)?;
+    let (canonical, allowed_syms) = lookup_allowed_python_module(mod_name)?;
+    *in_import.get_mut(mod_idx)? = true;
+    let imp_idx = mod_idx.saturating_add(1);
+    if tokens.get(imp_idx).and_then(py_tok_ident) != Some("import") {
+        return None;
+    }
+    *in_import.get_mut(imp_idx)? = true;
+    if canonical == "pathlib" {
+        *uses_pathlib = true;
+    }
+    let mut i = imp_idx.saturating_add(1);
+    let parenthesized = tokens.get(i) == Some(&PyTok::LParen);
+    if parenthesized {
+        *in_import.get_mut(i)? = true;
+        i = i.saturating_add(1);
+    }
+    let mut count = 0_usize;
+    loop {
+        if parenthesized {
+            while tokens.get(i) == Some(&PyTok::Newline) {
+                *in_import.get_mut(i)? = true;
+                i = i.saturating_add(1);
+            }
+            if tokens.get(i) == Some(&PyTok::RParen) {
+                if count == 0 {
+                    return None;
                 }
-            } else if has_python_write_mode_after(script, arg_pos) {
-                *opaque_write = true;
+                *in_import.get_mut(i)? = true;
+                i = i.saturating_add(1);
+                return match tokens.get(i) {
+                    Some(PyTok::Semi | PyTok::Newline) | None => Some(i),
+                    _ => None,
+                };
             }
-        } else if !prev_is_ident && let Some(after_lparen) = match_python_call(script, pos, "Path")
-        {
-            let arg_pos = skip_ascii_ws(bytes, after_lparen);
-            let is_path_write_tail = |from: usize| {
-                let tail: String = script
-                    .get(from..from.saturating_add(112).min(bytes.len()))
-                    .unwrap_or("")
-                    .chars()
-                    .filter(|c| !c.is_ascii_whitespace())
-                    .collect();
-                tail.contains(".write_text(")
-                    || tail.contains(".write_bytes(")
-                    || tail.contains(".unlink(")
-                    || tail.contains(".touch(")
-                    || tail.contains(".rename(")
-                    || tail.contains(".replace(")
-            };
-            if let Some((path, after_path)) = parse_quoted_literal(script, arg_pos) {
-                if is_path_write_tail(after_path) {
-                    out.push(String::from(path));
-                }
-            } else if is_path_write_tail(arg_pos) {
-                *opaque_write = true;
+        }
+        let sym = py_tok_ident(tokens.get(i)?)?;
+        if !allowed_syms.contains(&sym) {
+            return None;
+        }
+        *in_import.get_mut(i)? = true;
+        i = i.saturating_add(1);
+        count = count.saturating_add(1);
+        if tokens.get(i).and_then(py_tok_ident) == Some("as") {
+            *in_import.get_mut(i)? = true;
+            i = i.saturating_add(1);
+            let a = py_tok_ident(tokens.get(i)?)?;
+            if !is_valid_py_alias(a) {
+                return None;
             }
-        } else if !prev_is_ident {
-            if matches_python_opaque_exec(script, pos) {
-                *opaque_write = true;
-                pos = pos.saturating_add(1);
-                continue;
+            *in_import.get_mut(i)? = true;
+            i = i.saturating_add(1);
+        }
+        if parenthesized {
+            while tokens.get(i) == Some(&PyTok::Newline) {
+                *in_import.get_mut(i)? = true;
+                i = i.saturating_add(1);
             }
-            for fn_name in [
-                "os.remove",
-                "os.unlink",
-                "os.rename",
-                "os.replace",
-                "shutil.move",
-                "shutil.copy",
-                "shutil.copy2",
-                "shutil.copyfile",
-            ] {
-                if let Some(after_lparen) = match_python_call(script, pos, fn_name) {
-                    let arg_pos = skip_ascii_ws(bytes, after_lparen);
-                    let is_two_arg = matches!(
-                        fn_name,
-                        "os.rename"
-                            | "os.replace"
-                            | "shutil.move"
-                            | "shutil.copy"
-                            | "shutil.copy2"
-                            | "shutil.copyfile"
-                    );
-                    let is_two_arg_copy = fn_name.starts_with("shutil.copy");
-                    if let Some((first_path, after_first)) = parse_quoted_literal(script, arg_pos) {
-                        if !is_two_arg_copy {
-                            out.push(String::from(first_path));
-                        }
-                        if is_two_arg {
-                            let after_comma = skip_ascii_ws(bytes, after_first);
-                            if bytes.get(after_comma) == Some(&b',') {
-                                let second_pos =
-                                    skip_ascii_ws(bytes, after_comma.saturating_add(1));
-                                if let Some((second_path, _)) =
-                                    parse_quoted_literal(script, second_pos)
-                                {
-                                    out.push(String::from(second_path));
-                                } else {
-                                    *opaque_write = true;
-                                }
-                            } else {
-                                *opaque_write = true;
-                            }
-                        }
-                    } else {
-                        *opaque_write = true;
+        }
+        match tokens.get(i) {
+            Some(PyTok::Comma) => {
+                *in_import.get_mut(i)? = true;
+                i = i.saturating_add(1);
+            }
+            Some(PyTok::RParen) if parenthesized => {
+                *in_import.get_mut(i)? = true;
+                i = i.saturating_add(1);
+                return match tokens.get(i) {
+                    Some(PyTok::Semi | PyTok::Newline) | None => Some(i),
+                    _ => None,
+                };
+            }
+            Some(PyTok::Semi | PyTok::Newline) | None if !parenthesized => return Some(i),
+            _ => return None,
+        }
+    }
+}
+
+fn is_readonly_open_mode_tokens(toks: &[PyTok]) -> bool {
+    let [
+        PyTok::Str {
+            text,
+            is_bytes: false,
+            has_backslash: false,
+        },
+    ] = toks
+    else {
+        return false;
+    };
+    !text.is_empty() && text.bytes().all(|b| matches!(b, b'r' | b't' | b'b' | b'U'))
+}
+
+fn verify_python_open_call(tokens: &[PyTok], open_idx: usize) -> bool {
+    if tokens.get(open_idx.saturating_add(1)) != Some(&PyTok::LParen) {
+        return false;
+    }
+    let mut depth = 1_usize;
+    let mut cur = open_idx.saturating_add(2);
+    let mut arg_start = cur;
+    let mut args: Vec<&[PyTok]> = Vec::new();
+    while let Some(tok) = tokens.get(cur) {
+        match tok {
+            PyTok::LParen | PyTok::LBracket | PyTok::LBrace => depth = depth.saturating_add(1),
+            PyTok::RParen => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if let Some(slice) = tokens.get(arg_start..cur)
+                        && !slice.is_empty()
+                    {
+                        args.push(slice);
                     }
                     break;
                 }
             }
+            PyTok::RBracket | PyTok::RBrace => {
+                if depth <= 1 {
+                    return false;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            PyTok::Comma if depth == 1 => {
+                let Some(slice) = tokens.get(arg_start..cur) else {
+                    return false;
+                };
+                if slice.is_empty() {
+                    return false;
+                }
+                args.push(slice);
+                arg_start = cur.saturating_add(1);
+            }
+            _ => {}
         }
-        pos = pos.saturating_add(1);
+        cur = cur.saturating_add(1);
     }
+    if depth != 0 || args.is_empty() {
+        return false;
+    }
+    let mut pos_idx = 0_usize;
+    let mut seen_kw = false;
+    for arg in args {
+        let trimmed: Vec<&PyTok> = arg
+            .iter()
+            .filter(|t| !matches!(t, PyTok::Newline))
+            .collect();
+        if trimmed.is_empty() || matches!(trimmed.first(), Some(PyTok::Star)) {
+            return false;
+        }
+        if trimmed.len() >= 2
+            && let Some(kw) = trimmed.first().and_then(|t| py_tok_ident(t))
+            && matches!(trimmed.get(1), Some(PyTok::Eq))
+        {
+            seen_kw = true;
+            if !matches!(
+                kw,
+                "file" | "mode" | "buffering" | "encoding" | "errors" | "newline" | "closefd"
+            ) {
+                return false;
+            }
+            if kw == "mode" {
+                let val_start = arg
+                    .iter()
+                    .position(|t| *t == PyTok::Eq)
+                    .map_or(arg.len(), |p| p.saturating_add(1));
+                let val_toks: Vec<PyTok> = arg
+                    .get(val_start..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|t| !matches!(t, PyTok::Newline))
+                    .cloned()
+                    .collect();
+                if !is_readonly_open_mode_tokens(&val_toks) {
+                    return false;
+                }
+            }
+        } else {
+            if seen_kw || pos_idx >= 2 {
+                return false;
+            }
+            if pos_idx == 1 {
+                let mode_toks: Vec<PyTok> = trimmed.into_iter().cloned().collect();
+                if !is_readonly_open_mode_tokens(&mode_toks) {
+                    return false;
+                }
+            }
+            pos_idx = pos_idx.saturating_add(1);
+        }
+    }
+    true
+}
+
+/// Closed-world static verifier for inline `python`/`python3 -c` scripts under
+/// `--allowed-scope`. Returns `true` ONLY when the script stays strictly inside
+/// a provably read-only pure-Python subset (ASCII-only code tokens, no f/t
+/// strings, no dunder/private idents, closed read-only stdlib `import`/`from`
+/// allowlist, closed read-only `.attr` allowlist, and direct read-only
+/// `open(...)` calls). Any write, process spawn, reflection, dynamic execution,
+/// or unrecognized construct fails closed (`false`).
+fn is_python_inline_readonly(script: &str) -> bool {
+    let Some(tokens) = lex_python_inline(script) else {
+        return false;
+    };
+    for tok in &tokens {
+        if let Some(ident) = py_tok_ident(tok) {
+            if ident != "_" && (ident.starts_with('_') || ident.contains("__")) {
+                return false;
+            }
+            if PYTHON_BANNED_IDENTS.contains(&ident) {
+                return false;
+            }
+        }
+    }
+    let mut in_import = vec![false; tokens.len()];
+    let mut imported_modules: Vec<(String, &'static str)> = Vec::new();
+    let mut uses_pathlib = false;
+    let mut i = 0_usize;
+    while i < tokens.len() {
+        match tokens.get(i).and_then(py_tok_ident) {
+            Some("import") => {
+                let Some(next_i) = parse_py_import_clause(
+                    &tokens,
+                    i,
+                    &mut in_import,
+                    &mut imported_modules,
+                    &mut uses_pathlib,
+                ) else {
+                    return false;
+                };
+                i = next_i;
+            }
+            Some("from") => {
+                let Some(next_i) =
+                    parse_py_from_clause(&tokens, i, &mut in_import, &mut uses_pathlib)
+                else {
+                    return false;
+                };
+                i = next_i;
+            }
+            _ => i = i.saturating_add(1),
+        }
+    }
+    for (idx, tok) in tokens.iter().enumerate() {
+        if in_import.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let prev_is_dot = idx > 0 && tokens.get(idx.saturating_sub(1)) == Some(&PyTok::Dot);
+        if let Some(ident) = py_tok_ident(tok) {
+            if ident == "open" {
+                if prev_is_dot || !verify_python_open_call(&tokens, idx) {
+                    return false;
+                }
+                continue;
+            }
+            if !prev_is_dot
+                && let Some(&(_, canonical_mod)) =
+                    imported_modules.iter().find(|(alias, _)| alias == ident)
+            {
+                if tokens.get(idx.saturating_add(1)) != Some(&PyTok::Dot) {
+                    return false;
+                }
+                let Some(attr) = tokens.get(idx.saturating_add(2)).and_then(py_tok_ident) else {
+                    return false;
+                };
+                if !allowed_python_module_symbols(canonical_mod).contains(&attr) {
+                    return false;
+                }
+            }
+        } else if *tok == PyTok::Dot {
+            let Some(attr) = tokens.get(idx.saturating_add(1)).and_then(py_tok_ident) else {
+                return false;
+            };
+            let prev_is_mod = idx > 0
+                && !in_import
+                    .get(idx.saturating_sub(1))
+                    .copied()
+                    .unwrap_or(false)
+                && !(idx > 1 && tokens.get(idx.saturating_sub(2)) == Some(&PyTok::Dot))
+                && tokens
+                    .get(idx.saturating_sub(1))
+                    .and_then(py_tok_ident)
+                    .is_some_and(|name| imported_modules.iter().any(|(alias, _)| alias == name));
+            if prev_is_mod {
+                continue;
+            }
+            if !PYTHON_SAFE_VALUE_ATTRS.contains(&attr) {
+                return false;
+            }
+            if uses_pathlib && matches!(attr, "copy" | "replace") {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn extract_git_write_targets(
@@ -1797,6 +2646,26 @@ fn extract_double_quoted_substitutions(raw_command: &str) -> Vec<String> {
     out
 }
 
+fn is_safe_shell_long_opt(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--debug"
+            | "--debugger"
+            | "--dump-po-strings"
+            | "--dump-strings"
+            | "--help"
+            | "--login"
+            | "--noediting"
+            | "--noprofile"
+            | "--norc"
+            | "--posix"
+            | "--pretty-print"
+            | "--restricted"
+            | "--verbose"
+            | "--version"
+    )
+}
+
 /// Parse a POSIX/bash shell invocation (`sh`/`bash`/`zsh`/`dash`/`ash`/`ksh`),
 /// implementing bash's actual option grammar: `-c` sets a boolean flag so the
 /// first non-option operand after ALL options (`-O`/`+O`, `-o`/`+o`,
@@ -1842,30 +2711,25 @@ fn parse_shell_invocation(
             }
             if arg.starts_with("--") {
                 if matches!(arg, "--rcfile" | "--init-file") {
+                    if tokens
+                        .get(j.saturating_add(1))
+                        .is_some_and(|p| is_stdin_or_fd_path(p))
+                    {
+                        *opaque_write = true;
+                    }
                     j = j.saturating_add(2);
-                } else if arg.starts_with("--rcfile=")
-                    || arg.starts_with("--init-file=")
-                    || matches!(
-                        arg,
-                        "--debug"
-                            | "--debugger"
-                            | "--dump-po-strings"
-                            | "--dump-strings"
-                            | "--help"
-                            | "--login"
-                            | "--noediting"
-                            | "--noprofile"
-                            | "--norc"
-                            | "--posix"
-                            | "--pretty-print"
-                            | "--restricted"
-                            | "--verbose"
-                            | "--version"
-                    )
+                } else if let Some(rc_val) = arg
+                    .strip_prefix("--rcfile=")
+                    .or_else(|| arg.strip_prefix("--init-file="))
                 {
+                    if is_stdin_or_fd_path(rc_val) {
+                        *opaque_write = true;
+                    }
                     j = j.saturating_add(1);
                 } else {
-                    *opaque_write = true;
+                    if !is_safe_shell_long_opt(arg) {
+                        *opaque_write = true;
+                    }
                     j = j.saturating_add(1);
                 }
                 continue;
@@ -1905,10 +2769,101 @@ fn parse_shell_invocation(
     (c_script, j, had_input_redir)
 }
 
+fn is_safe_python_xoption(val: &str) -> bool {
+    let key = val.split('=').next().unwrap_or(val);
+    matches!(
+        key,
+        "utf8"
+            | "dev"
+            | "faulthandler"
+            | "importtime"
+            | "tracemalloc"
+            | "frozen_modules"
+            | "int_max_str_digits"
+            | "no_debug_ranges"
+            | "showrefcount"
+            | "warn_default_encoding"
+            | "disable-remote-debug"
+            | "context_aware_warnings"
+            | "thread_inherit_context"
+    )
+}
+
+/// Process a single short-flag cluster (`-u`, `-uc`, `-Xutf8`, `-m`, etc.) in
+/// `parse_python_invocation`. Returns `Some(final_next_index)` if `-c` or `-m`
+/// terminated option parsing, else `None` with `step` tokens consumed.
+fn parse_python_short_cluster(
+    tokens: &[String],
+    j: usize,
+    arg: &str,
+    opaque_write: &mut bool,
+) -> (Option<usize>, usize) {
+    let bytes = arg.as_bytes();
+    let mut k = 1_usize;
+    let mut step = 1_usize;
+    while let Some(&fb) = bytes.get(k) {
+        match fb {
+            b'b' | b'B' | b'd' | b'E' | b'h' | b'?' | b'I' | b'O' | b'P' | b'q' | b's' | b'S'
+            | b'u' | b'v' | b'V' | b'x' => k = k.saturating_add(1),
+            b'W' => {
+                if k.saturating_add(1) == bytes.len() {
+                    step = 2;
+                }
+                break;
+            }
+            b'X' => {
+                let xval = if k.saturating_add(1) == bytes.len() {
+                    step = 2;
+                    tokens.get(j.saturating_add(1)).map(String::as_str)
+                } else {
+                    arg.get(k.saturating_add(1)..)
+                };
+                if !xval.is_some_and(is_safe_python_xoption) {
+                    *opaque_write = true;
+                }
+                break;
+            }
+            b'c' => {
+                let after_c = k.saturating_add(1);
+                if let Some(inline) = arg.get(after_c..).filter(|s| !s.is_empty()) {
+                    if !is_python_inline_readonly(inline) {
+                        *opaque_write = true;
+                    }
+                    return (Some(j.saturating_add(1)), 0);
+                }
+                if let Some(script) = tokens.get(j.saturating_add(1))
+                    && !is_shell_operator(script)
+                {
+                    if !is_python_inline_readonly(script) {
+                        *opaque_write = true;
+                    }
+                    return (Some(j.saturating_add(2)), 0);
+                }
+                *opaque_write = true;
+                return (Some(j.saturating_add(1)), 0);
+            }
+            b'm' => {
+                let consumed = if k.saturating_add(1) == bytes.len() {
+                    2
+                } else {
+                    1
+                };
+                return (Some(j.saturating_add(consumed)), 0);
+            }
+            _ => {
+                *opaque_write = true;
+                break;
+            }
+        }
+    }
+    (None, step)
+}
+
 /// Parse a `python` / `python3` invocation using an explicit option allowlist;
-/// unknown options or stdin-fed execution without `-c` / `-m` (`-`, `| python3`,
-/// non-`/dev/null` input redirection, or `/dev/stdin`/`/proc/*/fd/*`) fail
-/// closed via `*opaque_write = true`.
+/// unknown options, `-i` (interactive stdin REPL), or stdin-fed execution
+/// without `-c` / `-m` (`-`, `| python3`, non-`/dev/null` input redirection, or
+/// `/dev/stdin`/`/proc/*/fd/*`) fail closed via `*opaque_write = true`. Inline
+/// `-c` scripts are verified by `is_python_inline_readonly`.
 fn parse_python_invocation(
     tokens: &[String],
     start: usize,
@@ -1954,46 +2909,9 @@ fn parse_python_invocation(
             continue;
         }
         if arg.starts_with('-') && arg.len() > 1 {
-            let bytes = arg.as_bytes();
-            let mut k = 1_usize;
-            let mut step = 1_usize;
-            while let Some(&fb) = bytes.get(k) {
-                match fb {
-                    b'b' | b'B' | b'd' | b'E' | b'h' | b'?' | b'i' | b'I' | b'O' | b'P' | b'q'
-                    | b's' | b'S' | b'u' | b'v' | b'V' | b'x' => k = k.saturating_add(1),
-                    b'W' | b'X' => {
-                        if k.saturating_add(1) == bytes.len() {
-                            step = 2;
-                        }
-                        break;
-                    }
-                    b'c' => {
-                        let after_c = k.saturating_add(1);
-                        if let Some(inline) = arg.get(after_c..).filter(|s| !s.is_empty()) {
-                            extract_python_write_targets(inline, out, opaque_write);
-                            return j.saturating_add(1);
-                        }
-                        if let Some(script) = tokens.get(j.saturating_add(1))
-                            && !is_shell_operator(script)
-                        {
-                            extract_python_write_targets(script, out, opaque_write);
-                            return j.saturating_add(2);
-                        }
-                        *opaque_write = true;
-                        return j.saturating_add(1);
-                    }
-                    b'm' => {
-                        return j.saturating_add(if k.saturating_add(1) == bytes.len() {
-                            2
-                        } else {
-                            1
-                        });
-                    }
-                    _ => {
-                        *opaque_write = true;
-                        break;
-                    }
-                }
+            let (done, step) = parse_python_short_cluster(tokens, j, arg, opaque_write);
+            if let Some(final_idx) = done {
+                return final_idx;
             }
             j = j.saturating_add(step);
             continue;
@@ -3972,6 +4890,54 @@ mod tests {
             ),
             ScopeVerdict::OutOfScope
         );
+        // Closed read-only Python `-c` verifier: posix_spawn, asyncio, parenthesized/indirect
+        // writes, multiprocessing, transitive module re-exports, Path.copy/replace/parser,
+        // generator frames, f-strings, escaped open modes, and `-i` REPL all fail closed.
+        for py_bypass in [
+            "python3 -c \"import os; os.posix_spawn('/bin/rm', ['rm', 'docs/POLICY.md'], {})\"",
+            "python3 -c \"import os; os.posix_spawnp('rm', ['rm', 'docs/POLICY.md'], {})\"",
+            "python3 -c \"from os import posix_spawn; posix_spawn('/bin/rm', ['rm', 'docs/POLICY.md'], {})\"",
+            "python3 -c \"import asyncio; asyncio.run(asyncio.create_subprocess_shell('rm docs/POLICY.md'))\"",
+            "python3 -c \"import asyncio; asyncio.run(asyncio.create_subprocess_exec('rm', 'docs/POLICY.md'))\"",
+            "python3 -c \"(open)('docs/POLICY.md','w').write('x')\"",
+            "python3 -c \"import os; (os.remove)('docs/POLICY.md')\"",
+            "python3 -c \"from pathlib import Path; (Path)('docs/POLICY.md').write_text('x')\"",
+            "python3 -c \"import os; os.remove.__call__('docs/POLICY.md')\"",
+            "python3 -c \"import multiprocessing, os; multiprocessing.Process(target=os.remove, args=('docs/POLICY.md',)).start()\"",
+            "python3 -c \"import pathlib; pathlib.os.remove('docs/POLICY.md')\"",
+            "python3 -c \"from pathlib import Path; Path.parser.os.remove('docs/POLICY.md')\"",
+            "python3 -c \"from pathlib import Path; Path('src/a').replace('docs/POLICY.md')\"",
+            "python3 -c \"from pathlib import Path; Path('src/a').copy('docs/POLICY.md')\"",
+            "python3 -c \"import json; json.codecs.open('docs/POLICY.md','w').write('x')\"",
+            "python3 -c \"import sys; sys.modules['os'].remove('docs/POLICY.md')\"",
+            "python3 -c \"g = (x for x in [1]); g.gi_frame.f_builtins['op'+'en']('docs/POLICY.md','w')\"",
+            "python3 -c \"open('docs/POLICY.md', '\\x77').write('x')\"",
+            "python3 -c \"open(*['docs/POLICY.md', 'w']).write('x')\"",
+            "python3 -c \"f = open; f('docs/POLICY.md', 'w').write('x')\"",
+            "python3 -c \"f\\\"{open('docs/POLICY.md', 'w')}\\\"\"",
+            "echo \"import os; os.remove('docs/POLICY.md')\" | python3 -i -c \"print(1)\"",
+            "python3 -X pycache_prefix=/tmp/evil -c \"print(1)\"",
+            "echo 'rm docs/POLICY.md' | bash -i --rcfile /dev/stdin -c 'true'",
+        ] {
+            assert_eq!(
+                policy.check_shell_command(py_bypass),
+                ScopeVerdict::OutOfScope,
+                "expected OutOfScope for: {py_bypass}"
+            );
+        }
+        // Benign read-only inline Python snippets stay Allowed.
+        for py_benign in [
+            "python3 -c \"import json, sys; print(len(json.load(sys.stdin)))\"",
+            "python3 -c \"import math; print(math.sqrt(2))\"",
+            "python3 -c \"with open('docs/POLICY.md', encoding='utf-8') as f: print(len(f.read()))\"",
+            "python3 -c \"import sys; print(sys.version_info.major)\"",
+        ] {
+            assert_eq!(
+                policy.check_shell_command(py_benign),
+                ScopeVerdict::Allowed,
+                "expected Allowed for: {py_benign}"
+            );
+        }
         assert_eq!(
             policy.check_shell_command("bash /tmp/../proc/self/root/../dev/stdin"),
             ScopeVerdict::OutOfScope
