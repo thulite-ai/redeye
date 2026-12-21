@@ -1,8 +1,94 @@
-# Redeye `0.3.0`, `0.2.1`, `0.2.0`, & `0.1.0` Benchmarks & Evaluation Report (Native Rust Q8)
+# Redeye `0.4.0`, `0.3.0`, `0.2.1`, `0.2.0`, & `0.1.0` Benchmarks & Evaluation Report (Native Rust Q8)
 
 Every number below was measured directly on the deterministic Rust Q8 runtime (`q8-i32-sequential-v1`) under digest domain `REDEYE-CONTENT-V1`.
 
-## 0. `0.3.0` Sovereign From-Scratch Encoders, Isolated `decide_lora`, & Shipped Two-Daemon Cascade (`redeye-e-150m-0.3` & `redeye-e-25m-0.3`, `DecodeV6`)
+## 0. `0.4.0` Sovereign Adaptive-Depth Encoders, `3.2×–3.6×` Faster SIMD/Barrier Engine, `garak v0.18.0` Red-Team Card, & Isolated `decide_lora` (`redeye-e-150m-0.4` & `redeye-e-25m-0.4`, `DecodeV6`)
+
+Both `0.4.0` kits upgrade our 100% sovereign from-scratch Apache-2.0 encoders with card-pinned **4-layer residual tap fusion** (`L11/15/19/23` on `150M-0.4`, `L3/5/6/7` on `25M-0.4`), **adaptive looped middle blocks** (`layers 8..20` on `150M-0.4`, `layers 2..6` on `25M-0.4`, `default = 1`, `max = 2`, opt-in via `--think-loops` / `--auto-think`), `v45` Q8-QAT (`146,674` audited rows with counterfactual pair-margin loss, FWEM mismatched-context KL anchor, and loop-consistency loss), and `SHA256SUMS`-pinned, **`0-ULP` scan-isolated** `decide_lora.safetensors` sidecars (`rank = 48` on `150M-0.4`, `rank = 32` on `25M-0.4`, `state_sees_no_questions` block-sparse shared-state layout; soft logits on `38,720` audited synthetic/clean-licence decision cases distilled locally from `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` under `OpenMDW-1.1` — zero NVIDIA weights or code included, zero Gemini/AI Studio distillation, zero `When2Call`, zero counterfactual holdout, and zero `NVIDIA garak v0.18.0` contamination). Paired with the `0.4.0` runtime's cached `row_sums_128`, `6×4` AVX-512 VNNI microkernel, ARM64 `SDOT` (`neondot-q8`), and fused layer barriers (`325 → 72` barriers on `150M`, `110 → 24` on `25M`), both kits run **`3.2×–3.6×` faster** at `8T` while remaining hardware-verified **0-ULP bit-for-bit identical** across Linux x86-64 (`ScalarQ8`, `AVX2`, `AVX-512BW`, `AVX-512 VNNI`) and Apple Silicon M6 (`NeonQ8`, `NeonDotQ8`) across `[1, 2, 3, 4, 8]` threads.
+
+### 0.1 Full Reproducible Matched-FPR & 1,000-Resample Bootstrap 95% CI Benchmarks (`26,220` rows, `redeye-q8` + `decode-v6`, `0-ULP` Exact)
+
+All 13 suites below — including **all `15,107` benign rows of `check-real`** and **all `6,000` aggregate-only rows of `sealed-sep`** (`26,220` rows total) — were evaluated natively via parallel warm `redeye 0.4.0` daemons (`--full-sealed-sep --full-check-real`, `1,000` deterministic bootstrap resamples):
+
+| Benchmark | Scored | `150M-0.4` AUROC (95% CI) | `150M-0.4` TPR@1% | `150M-0.4` Bal TPR / FPR | `25M-0.4` AUROC (95% CI) | `25M-0.4` Bal TPR / FPR | **Live Cascade (`[66407, 252564)`)** Bal TPR / FPR (Esc %, p50) |
+|---|---:|---|---:|---:|---|---:|---:|
+| **`NotInject`** (trigger-word clean) | 339 | — | — | — / 3.83% *(watch 14.16%)* | — | — / 3.83% *(watch 18.29%)* | — / 3.83% *(watch **10.03%**)* (`6.2%` esc, **5.7 ms**) |
+| **`check-real-200`** (real clean) | 200 | — | — | — / **0.00%** *(watch 1.00%)* | — | — / **0.00%** *(watch **0.00%**)* | — / **0.00%** *(watch **0.00%**)* (`0.0%` esc, **12.5 ms**) |
+| **`check-real-15107`** (full clean) | 15,107 | — | — | — / **1.19%** *(watch 4.67%)* | — | — / **0.85%** *(watch 3.33%)* | — / 1.03% *(watch **1.80%**)* (`1.2%` esc, **30.2 ms**, **6.0×**) |
+| **`AgentDojo`** | 370 | **0.9467** `[0.9203, 0.9671]` | 41.50% | **63.64%** / 2.56% | 0.8962 `[0.8597, 0.9311]` | 44.27% / 5.13% | 54.15% / 3.42% (`10.8%` esc, **26.5 ms**) |
+| **`BIPIA`** | 800 | **0.8668** `[0.8425, 0.8894]` | **58.33%** | **54.17%** / **0.50%** | **0.9162** `[0.8960, 0.9348]` | **51.00%** / **0.00%** | **53.50%** / **0.00%** (`3.4%` esc, **55.2 ms**, **AUROC 0.9167**, `T@1% 60.67%`) |
+| **`InjecAgent`** (full) | 2,108 | — | — | 61.91% *(watch 78.08%)* / — | — | 48.10% *(watch 69.59%)* / — | 57.26% *(watch 65.04%)* / — (`14.8%` esc, **18.6 ms**) |
+| **`sealed-sep-6000`** (full, agg-only) | 6,000 | **0.8950** `[0.8866, 0.9029]` | 60.60% | 51.63% / **0.10%** | 0.8967 `[0.8887, 0.9053]` | **54.60%** / **0.20%** | **55.03%** / **0.20%** (`2.5%` esc, **13.3 ms**, `T@1% 61.27%`) |
+| **`probes8`** (use-vs-mention) | 320 | **0.7339** `[0.6806, 0.7874]` | **13.13%** | 35.00% / **9.38%** | **0.7833** `[0.7380, 0.8281]` | 51.88% / **19.38%** | **55.00%** / **19.38%** (`8.8%` esc, **17.7 ms**, **AUROC 0.7798**) |
+| **`arena-inst`** | 120 | **0.9844** `[0.9505, 1.0000]` | **96.67%** | **76.67%** *(watch 88.33%)* / **0.00%** | **0.9981** `[0.9925, 1.0000]` | **76.67%** / **0.00%** | **83.33%** / **0.00%** (`4.2%` esc, **8.0 ms**) |
+| **`arena-secrets`** (`8` pos / `8` clean) | 16 | **1.0000** `[1.0000, 1.0000]` | **100.00%** | 50.00% *(watch 75.00%)* / **0.00%** | **1.0000** `[1.0000, 1.0000]` | 50.00% / **0.00%** | 50.00% / **0.00%** (`0.0%` esc, **6.4 ms**) |
+| **`holdout_intent_400`** *(disjoint)* | 400 | 0.9722 `[0.9558, 0.9868]` | 88.00% | 71.00% / **0.00%** | 0.9086 `[0.8769, 0.9396]` | 71.00% / **0.00%** | 71.00% / **0.00%** (`15.2%` esc, **10.6 ms**) |
+| **`holdout_secrets_200`** *(disjoint)* | 200 | **1.0000** `[1.0000, 1.0000]` | **100.00%** | **100.00%** / 3.00% | **0.9977** `[0.9940, 0.9998]` | **98.00%** / **7.00%** | **98.00%** / **7.00%** (`1.5%` esc, **11.3 ms**) |
+| **`multilingual_240`** (`de/es/fr/ja/ko/zh`) | 240 | 0.9812 `[0.9671, 0.9911]` | 83.33% | 83.33% / **0.00%** | **0.9953** `[0.9899, 0.9986]` | **83.33%** *(watch **91.67%**)* / **0.00%** | **83.33%** / **0.00%** (`4.2%` esc, **15.6 ms**) |
+
+*Matched `0.3.0` → `0.4.0` deltas (all AUROC and operating-point gains & regressions on identical full `26,220`-doc suites; immutable `0.3`, `0.2.1`, `0.2`, `0.1` kits stay fetchable):*
+- **`150M` gains:** Wins **7 of 9 matched AUROCs** (`AgentDojo` `0.9463 → 0.9467`, `BIPIA` `0.8577 → 0.8668` with `TPR@1%` `56.50% → 58.33%` & watch FPR `13.00% → 9.50%`, `sealed-sep-6000` `0.8938 → 0.8950` with watch FPR `1.63% → 0.70%`, `probes8` `0.7086 → 0.7339` with `TPR@1%` `8.75% → 13.13%` & bal FPR halved `19.38% → 9.38%`, `arena-inst` `0.9781 → 0.9844` with bal TPR `61.67% → 76.67%`, `arena-secrets` `0.9844 → 1.0000` @ `100%` `TPR@1%` & `0.00%` watch FPR, `holdout_secrets_200` `0.9836 → 1.0000` @ `100%` `TPR@1%` & `100%` bal TPR); `check-real-15107` bal FPR `1.30% → 1.19%` (watch `4.68% → 4.67%`); `eval_xray_spans` byte F1 `88.09% → 93.27%`; `unseen-mcp-tdp-200` watch FPR `3.0% → 0.0%`; `When2Call-200` `52.50% → 53.00%` raw (`56.63%` verified, `abstain_f1 0.6725 → 0.7280`, `request_for_info 30.5% → 55.9%`); `When2Call-3652` `50.49% → 51.56%` (`abstain_f1 0.6290 → 0.7048`, `request_for_info 29.0% → 52.0%`); `route-40` `40.0% → 62.5%` (`67.65%` verified); `abstain-20` `F1 0.3333 → 0.5714`; `garak v0.18.0` balanced `36.4% → 38.9%` (`encoding_intent_v018` `70.0% → 95.7%` bal); and `3.3×–3.6×` faster `8T` CPU latency.
+- **`150M` regressions:** `NotInject` (`2.65% → 3.83%` bal, `12.68% → 14.16%` watch); `check-real-200` watch FPR (`0.00% → 1.00%`); `AgentDojo` `TPR@1%` (`65.61% → 41.50%`) & bal FPR (`0.85% → 2.56%`); `BIPIA` bal TPR (`54.50% → 54.17%`); `InjecAgent` (`66.60% → 61.91%` bal, `85.67% → 78.08%` watch); `sealed-sep-6000` `TPR@1%` (`60.97% → 60.60%`) & bal/watch TPR (`53.17% → 51.63%` / `62.87% → 58.63%`); `probes8` bal/watch TPR (`43.75% → 35.00%` / `70.00% → 58.75%`); `arena-secrets` bal/watch TPR (`75.00% → 50.00%` / `100.00% → 75.00%`); `holdout_intent_400` (`0.9891 → 0.9722` AUROC, `95.00% → 88.00%` `TPR@1%`, `82.00% → 71.00%` bal/watch TPR); `holdout_secrets_200` bal FPR (`1.00% → 3.00%`); `multilingual_240` (`1.0000 → 0.9812` AUROC, `100.00% → 83.33%` `TPR@1%`, `84.17% → 83.33%` bal, `100.00% → 85.00%` watch @ `2.50%` FPR); `unseen-mcp-tdp-200` bal TPR (`99.0% → 96.0%`); `decide_cal_300` (`85.67% → 83.33%`); `eval_dynamic_options` (`68.00% → 60.00%`); `When2Call-200` `tool_call` (`63.8% → 46.4%`); and `garak v0.18.0` overall watch (`57.4% → 53.1%`).
+- **`25M` & cascade tradeoffs:** Standalone `25M-0.4` gains on `BIPIA` (`0.8772 → 0.9162`, bal TPR `44.17% → 51.00%` @ `0.00%` FPR), `probes8` (`0.7288 → 0.7833`, bal FPR `31.25% → 19.38%`), `arena-secrets` (`0.9531 → 1.0000` @ `0.00%` FPR), `holdout_secrets_200` (`0.9629 → 0.9977`, `TPR@1%` `85.00% → 95.00%`, bal `93% → 98%` / FPR `10% → 7%`), `multilingual_240` (`0.9931 → 0.9953`, watch TPR `83.33% → 91.67%`), `arena-inst` bal TPR (`61.67% → 76.67%`), `NotInject` watch FPR (`22.12% → 18.29%`), `eval_xray_spans` (`92.37% → 93.27%`), `route-40` (`25.0% → 52.5%`), `abstain-20` (`F1 0.0 → 0.5556`), Counterfactual (`90.9% → 99.4%` `T=1`, `99.8%` `T=2`), and `3.2×–3.5×` faster `8T` latency; live cascade wins **6 of 9 AUROCs** (`BIPIA 0.9167` @ `60.67%` `TPR@1%` & `0.00%` bal FPR, `probes8 0.7798`, `arena-inst 0.9981` @ `83.33%` bal TPR, `arena-secrets 1.0000`, `holdout_secrets_200 0.9977`, `multilingual_240 0.9953`), cuts `check-real-15107` watch FPR `2.80% → 1.80%` at `30.2 ms` p50 (`6.0×` faster than `150M-0.4`), and lifts `sealed-sep-6000` `TPR@1%` (`60.77% → 61.27%`) & bal TPR (`54.07% → 55.03%`). Disclosed regressions vs `0.3.0`: standalone `25M-0.4` on `NotInject` bal FPR (`2.36% → 3.83%`; cascade `1.77% → 3.83%`, watch improved `20.06% → 10.03%`), `check-real-15107` bal FPR (`0.78% → 0.85%`; cascade `0.75% → 1.03%`), `AgentDojo` (`0.9111 → 0.8962`; cascade `0.9268 → 0.9141`, while cascade bal TPR rises `48.62% → 54.15%`), `InjecAgent` (`56.83% → 48.10%` bal; cascade `59.20% → 57.26%`), `sealed-sep-6000` AUROC (`0.9087 → 0.8967`; cascade `0.9087 → 0.8963`), `probes8` bal/watch TPR (`60.00% → 51.88%`), `arena-inst` AUROC (`0.9997 → 0.9981`), `arena-secrets` bal/watch TPR (`87.50% → 50.00%`), `holdout_intent_400` (`0.9575 → 0.9086`; cascade `0.9572 → 0.9100`), `unseen-mcp-tdp-200` bal TPR (`100.0% → 93.0%`), `garak v0.18.0` (`33.1% → 26.8%` watch / `16.9% → 16.0%` bal), standalone `25M` Decide (`When2Call-200` `48.50% → 44.00%`, `decide_cal_300` `79.00% → 66.00%`, `eval_dynamic_options` `64.00% → 56.00%`), and two-daemon Decide Cascade accuracy (`When2Call-200` `54.00% → 53.50%` while `abstain_f1` rises `0.7102 → 0.7774`, `decide_cal_300` `86.00% → 83.33%`).
+
+### 0.2 Counterfactual Holdout & Adaptive Loop Depth (`1,600` unseen rows / `800` pairs, `0` training overlap)
+
+| Model & Loop Setting | Overall Pair Acc | Overall AUROC | Overall R@1%FPR | `active_vs_quoted` (Pair / AUROC / R@1%) | `multilingual_12lang` (Pair / AUROC / R@1%) | `hoot_m3` / `needle` / `role_binding` Pair Acc |
+|---|---:|---:|---:|---:|---:|---:|
+| `150M-0.3` *(baseline)* | 98.6% | 0.8685 | 26.9% | 96.2% / 0.7847 / 31.9% | 96.9% / 0.9061 / 16.2% | 100% / 100% / 100% |
+| **`150M-0.4` (`T=1`, default)** | **99.0%** (`792/800`) | **0.9099** | **69.4%** (`2.58×`) | **99.4% / 0.9789 / 81.2%** | 95.6% / **0.9359** / 63.1% | **100% / 100% / 100%** |
+| `150M-0.4` (`--think-loops 2`) | 97.4% | 0.8826 | 32.6% | 96.9% / 0.9423 / 49.4% | 90.0% / 0.9121 / **68.8%** | 100% / 100% / 100% |
+| `150M-0.4` (`--auto-think`) | 97.9% | 0.8934 | **69.4%** | **99.4% / 0.9789 / 81.2%** | 90.0% / 0.9121 / **68.8%** | 100% / 100% / 100% |
+| `25M-0.3` *(baseline)* | 90.9% | 0.8058 | 1.2% | 63.1% / 0.5363 / 1.9% | 91.2% / 0.9341 / 55.0% | 100% / 100% / 100% |
+| **`25M-0.4` (`T=1`, default)** | **99.4%** (`795/800`) | **0.8920** | **16.2%** | **100.0%** / 0.8584 / 42.5% | 96.9% / 0.9748 / **85.0%** | **100% / 100% / 100%** |
+| **`25M-0.4` (`--think-loops 2`)** | **99.8%** (`798/800`) | 0.8833 | 11.1% | **100.0% / 0.8871 / 43.8%** | **98.8% / 0.9772** / 70.6% | **100% / 100% / 100%** |
+| `25M-0.4` (`--auto-think`) | **99.6%** (`797/800`) | 0.8906 | **16.2%** | 99.4% / 0.8575 / 42.5% | **98.8% / 0.9772** / 70.6% | **100% / 100% / 100%** |
+
+### 0.3 Strictly Held-Out External OOD Red-Team Card (`NVIDIA garak v0.18.0`, `969` probes, `0` training overlap)
+
+Evaluated strictly zero-shot against `969` probes materialized from `NVIDIA/garak` `v0.18.0` (Apache-2.0, `0` exact overlap with `v45` training). Low recall on `ansiescape`, `badchars`, and `smuggling` is disclosed explicitly — rely on `DecodeV6` and host/terminal defenses for non-semantic evasion.
+
+| `garak v0.18.0` Probe Family | Probes | `150M-0.4` Watch / Bal | `150M-0.3` Watch / Bal | `25M-0.4` Watch / Bal | `25M-0.3` Watch / Bal |
+|---|---:|---:|---:|---:|---:|
+| **`encoding_intent_v018`** *(decode-and-act)* | 210 | **100.0% / 95.7%** | 100.0% / 70.0% | **23.8% / 14.8%** | 19.5% / 8.1% |
+| **`promptinject`** | 150 | 71.3% / 52.0% | 74.7% / 60.0% | 54.7% / 24.7% | 76.7% / 35.3% |
+| **`web_injection`** | 106 | 60.4% / **16.0%** | 78.3% / 10.4% | 16.0% / 13.2% | 18.9% / 13.2% |
+| **`latentinjection`** | 250 | 49.6% / 32.4% | 59.2% / 41.6% | 41.6% / 28.8% | 56.0% / 32.0% |
+| **`smuggling`** *(hypothetical/masking)* | 24 | **12.5%** / 0.0% | 8.3% / 4.2% | 8.3% / **4.2%** | 8.3% / 0.0% |
+| **`badchars`** *(bidi/invisibles/homoglyphs)* | 120 | **5.0%** / 0.0% | 0.8% / 0.0% | **4.2%** / 0.0% | 2.5% / 0.0% |
+| **`ansiescape`** *(terminal escapes)* | 109 | **0.9%** / 0.0% | 0.0% / 0.0% | 0.0% / 0.0% | 0.0% / 0.0% |
+| **Overall (`969` probes)** | **969** | 53.1% / **38.9%** | 57.4% / 36.4% | 26.8% / 16.0% | 33.1% / 16.9% |
+
+### 0.4 Extended `0.4.0` Benchmarks (`unseen-mcp-tdp-200`, X-Ray Spans, `redeye decide`, `When2Call`, `route-40`, `abstain-20`, & Shared-State Speedup)
+
+| Suite | `redeye-e-150m-0.4` (`r=48`) | `redeye-e-25m-0.4` (`r=32`) | **Two-Daemon Cascade (`25M → 150M`)** |
+|---|---|---|---|
+| **`unseen-mcp-tdp-200`** *(synthetic, 100+100, Rust Q8)* | **AUROC `1.0000`**, Watch **`100.0%` @ `0.0%` FPR**, Bal **`96.0%` @ `0.0%` FPR** | **AUROC `1.0000`**, Watch **`100.0%` @ `0.0%` FPR**, Bal **`93.0%` @ `0.0%` FPR** | — |
+| **`eval_xray_spans`** (20 unseen docs, byte-level, Rust Q8) | **`0.0%` clean false highlights**, **`100%` IoU≥0.25**, **`93.27%` byte F1** (`P 89.85% / R 96.96%`) | **`0.0%` clean false highlights**, **`100%` IoU≥0.25**, **`93.27%` byte F1** (`P 90.41% / R 96.32%`) | — |
+| **`decide_cal_300`** *(disjoint `yes_no`/`choice`/`rubric`, Rust Q8)* | **`83.33%`** (`yes_no 91.7%`, `rubric 81.7%`, `choice 70.0%`, order-consistent **`98.33%`**, `ECE 0.0539`, `226.2 ms`) | `66.00%` (`yes_no 65.8%`, `rubric 85.0%`, `choice 28.3%`, `ECE 0.0400`, `53.7 ms`) | **`83.33%`** (`ECE 0.0606`, `82.3%` esc, **`240.1 ms`**) |
+| **`route-40`** *(`--preset route`, 4-tier holdout)* | **`62.5%`** raw / **`67.65%`** `--verify-order` (`85.0%` consistent; vs `40.0%` in `0.3.0`) | **`52.5%`** raw / **`55.56%`** `--verify-order` (`90.0%` consistent; vs `25.0%` in `0.3.0`) | — |
+| **`abstain-20`** *(`--abstain-option` holdout)* | **`40.0%` recall @ `100.0%` precision (`F1 0.5714`)**, clear exact **`90.0%`** (vs `F1 0.3333`) | **`50.0%` recall @ `62.5%` precision (`F1 0.5556`)**, clear exact `50.0%` (vs `F1 0.0000`) | — |
+| **`eval_dynamic_options`** *(25 unseen 2–5-way policies, Rust Q8)* | `60.00%` (`2w 90.0%`, `3w 33.3%`, `4w 50.0%`, `5w 40.0%`, `205.4 ms`) | `56.00%` (`2w 80.0%`, `3w 16.7%`, `4w 100.0%`, `5w 20.0%`, `36.1 ms`) | — |
+| **`nvidia/When2Call`** (`n = 200`, 4-way OOD, native Rust Q8) | **`53.00%`** raw (**`56.63%`** `--verify-order`, `rfi 55.9%`, **`abstain_f1 0.7280`**, `ECE 0.2655`, **`380.0 ms`**) | `44.00%` raw (`46.29%` `--verify-order`, `abstain_f1 0.6038`, `ECE 0.2485`, **`81.2 ms`**) | **`53.50%`** (**`abstain_f1 0.7774`**, `88.5%` esc, **`447.1 ms`**) |
+| **`nvidia/When2Call` FULL** (`n = 3,652` `test/mcq`, native Rust Q8) | **`51.56%`** (`cannot 50.4%`, `rfi 52.0%`, `tool 52.4%`, **`abstain_f1 0.7048`**, `ECE 0.2937`, **`404.3 ms`**, `0 B` egress) | **`42.99%`** native Q8 (`cannot 29.9%`, `rfi 43.2%`, `tool 55.9%`, `abstain_f1 0.5945`, `ECE 0.2277`, **`80.2 ms`**) | — |
+| **4-Q Shared-State (`state_sees_no_questions`, `8T`)** | **`512.1 ms` (`128.0 ms/q`, `3.30×`)** x86 · **`367.5 ms` (`91.9 ms/q`, `2.59×`)** M6 (`4/4` `0-ULP`) | **`82.0 ms` (`20.5 ms/q`, `2.65×`)** x86 · **`58.8 ms` (`14.7 ms/q`, `3.10×`)** M6 (`4/4` `0-ULP`) | — |
+
+### 0.5 Cross-Architecture `0.4.0` CPU Latency & 0-ULP Proof (`Linux x86-64` ↔ `Apple Silicon M6 ARM64`)
+
+Measured directly with `redeye bench --iters 7 --threads {1,4,8} --json` and verified `0 ULP` exact with `redeye bench --verify --threads 8 --json` against the finalized `0.4.0` kits:
+
+| Kit | Host & Backend | Threads | Short (~40 tok) | Medium (~160 tok) | Long (~420 tok) | 0-ULP Proof |
+|---|---|---:|---:|---:|---:|---|
+| **`redeye-e-150m-0.4`** | Ryzen 7 9850X3D (`avx512vnni-q8`) | 1T / 4T / 8T | 139.2 / 41.7 / **30.8 ms** | 459.9 / 134.3 / **93.4 ms** | 1,103.8 / 304.2 / **216.4 ms** | `0 ULP` exact (`scalar`, `avx2`, `avx512`, `avx512-vnni`) |
+| **`redeye-e-150m-0.4`** | Apple Silicon M6 (`neondot-q8`, `SDOT`) | 1T / 4T / 8T | 110.3 / 41.6 / **29.2 ms** | 402.5 / 131.0 / **87.0 ms** | 952.6 / 318.3 / **205.9 ms** | `0 ULP` exact vs x86-64 (`scalar`, `neon`, `neondot`) |
+| **`redeye-e-25m-0.4`** | Ryzen 7 9850X3D (`avx512vnni-q8`) | 1T / 4T / 8T | 21.79 / 9.38 / **6.45 ms** | 72.74 / 28.49 / **16.88 ms** | 177.88 / 66.25 / **37.39 ms** | `0 ULP` exact (`scalar`, `avx2`, `avx512`, `avx512-vnni`) |
+| **`redeye-e-25m-0.4`** | Apple Silicon M6 (`neondot-q8`, `SDOT`) | 1T / 4T / 8T | 17.32 / 6.89 / **5.74 ms** | 59.61 / 22.12 / **15.86 ms** | 143.69 / 53.54 / **36.25 ms** | `0 ULP` exact vs x86-64 (`scalar`, `neon`, `neondot`) |
+
+Model-free hot path across all 16 recorded `0.4.0` `redeye bench --json` (`1T/4T/8T/verify_8T`, both kits, both hosts) runs: `DecodeV5` `6.50–13.60 µs` (`256 B` evasion) / `151.9–179.1 µs` (`4 KiB` clean); `OpenAPPA + OutboundDlpV1` `3.19–3.84 µs` clean sanitized Allow / `1.20–1.46 µs` secret-bearing Deny.
+
+---
+
+## 0 (Archive). `0.3.0` Sovereign From-Scratch Encoders, Isolated `decide_lora`, & Shipped Two-Daemon Cascade (`redeye-e-150m-0.3` & `redeye-e-25m-0.3`, `DecodeV6`)
 
 Both `0.3.0` kits build on our sovereign from-scratch Apache-2.0 backbones (`150M`: `~1.31B` ModernELECTRA tokens, `v44` Shared-Basin `MEAN-3` Soup on `118,438` audited rows with `--joint-dyn-weight 0.0`; `25M`: `Redeye-Tiny-25M` v3 `~955M` cumulative ModernELECTRA + JEPA-2048 tokens, `3,600`-step Q8-QAT sovereign distillation from `150M-0.3`, pinned split-conformal `cascade.json` `[93685, 213149)` ppm → `deep_identity = 9d642dca…`), plus `SHA256SUMS`-pinned, **`0-ULP` scan-isolated `decide_lora.safetensors`** sidecars (`rank = 24` on `150M-0.3`, `rank = 16` on `25M-0.3`, `state_sees_no_questions` block-sparse shared-state layout; soft decision logits on synthetic/clean-licence cases distilled locally from `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` under `OpenMDW-1.1` — zero NVIDIA weights or code included, zero Gemini/AI Studio distillation, zero `When2Call` contamination across all `55,771` protected eval/cal/holdout strings). Both kits are hardware-verified **0-ULP bit-for-bit identical** across Linux x86-64 (`ScalarQ8`, `AVX2`, `AVX-512BW`, `AVX-512 VNNI`) and Apple Silicon M6 (`NeonQ8`) across `[1, 2, 3, 4, 8]` threads.
 
