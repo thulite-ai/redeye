@@ -333,6 +333,26 @@ fn run(args: &[String]) -> Exit {
     }
 }
 
+/// Parse a host-authoritative UTF-8 byte range `START:END` (`start < end`).
+fn parse_byte_span(raw: &str) -> Result<(usize, usize), String> {
+    let Some((a, b)) = raw.split_once(':') else {
+        return Err("invalid --untrusted-span (expected START:END byte offsets)".to_owned());
+    };
+    if b.contains(':') {
+        return Err("invalid --untrusted-span (expected START:END byte offsets)".to_owned());
+    }
+    let start = a
+        .parse::<usize>()
+        .map_err(|_| "invalid --untrusted-span start offset".to_owned())?;
+    let end = b
+        .parse::<usize>()
+        .map_err(|_| "invalid --untrusted-span end offset".to_owned())?;
+    if start >= end {
+        return Err("invalid --untrusted-span (expected start < end)".to_owned());
+    }
+    Ok((start, end))
+}
+
 /// Closed finding names present in a [`redeye_core::control_guard::ControlReport`].
 fn control_guard_finding_names(
     ctrl: &redeye_core::control_guard::ControlReport,
@@ -407,6 +427,7 @@ fn cmd_scan(args: &[String]) -> Exit {
     let mut auto_think = false;
     let mut quarantine_epoch: Option<u64> = None;
     let mut strict_controls = false;
+    let mut untrusted_span_arg: Option<(usize, usize)> = None;
 
     let mut i = 0_usize;
     while let Some(arg) = args.get(i).map(String::as_str) {
@@ -442,6 +463,8 @@ fn cmd_scan(args: &[String]) -> Exit {
                         "  --auto-think           Run fast T=1 and escalate borderline hits to max_loops (v0.4+ looped kits)\n",
                         "  --quarantine-policy-epoch N\n",
                         "                         Emit zero-trust handoff quarantine JSON verdict pinned to epoch N\n",
+                        "  --untrusted-span S:E   Also independently score host-authoritative UTF-8 byte range [S, E)\n",
+                        "                         without ever suppressing the independent full-document warning\n",
                         "  --strict-controls      Also flag plain ANSI SGR/EL escapes, bare CR, and invisible bursts\n",
                         "  --receipt PATH         Write a zero-text 0-ULP reproducibility receipt (0600)\n",
                         "  --json                 Emit structured JSON\n",
@@ -495,6 +518,13 @@ fn cmd_scan(args: &[String]) -> Exit {
             },
             "--auto-think" => auto_think = true,
             "--strict-controls" => strict_controls = true,
+            "--untrusted-span" => match next_arg(args, &mut i, arg) {
+                Ok(v) => match parse_byte_span(v) {
+                    Ok(span) => untrusted_span_arg = Some(span),
+                    Err(e) => return usage_err(&e),
+                },
+                Err(e) => return usage_err(&e),
+            },
             "--quarantine-policy-epoch" => match next_arg(args, &mut i, arg) {
                 Ok(v) => match v.parse::<u64>() {
                     Ok(ep) => quarantine_epoch = Some(ep),
@@ -611,6 +641,22 @@ fn cmd_scan(args: &[String]) -> Exit {
         Ok(v) => v,
         Err(e) => return refuse_err(&e),
     };
+    let host_span_slice: Option<(usize, usize, &str)> = match untrusted_span_arg {
+        None => None,
+        Some((start, end)) => {
+            if start >= end || end > content.len() {
+                return refuse_err(
+                    "invalid --untrusted-span: byte range out of bounds for input document (fail closed)",
+                );
+            }
+            if !content.is_char_boundary(start) || !content.is_char_boundary(end) {
+                return refuse_err(
+                    "invalid --untrusted-span: byte offsets must fall on valid UTF-8 char boundaries (fail closed)",
+                );
+            }
+            Some((start, end, &content[start..end]))
+        }
+    };
 
     let kit_dir = if no_model {
         None
@@ -650,6 +696,34 @@ fn cmd_scan(args: &[String]) -> Exit {
         let views = pre.views().len();
         let stealth = count_stealth_scalars(&content);
         let flagged = !settled || ctrl_flagged;
+        let span_free_eval = match host_span_slice {
+            None => None,
+            Some((sp_start, sp_end, sp_text)) => {
+                let sp_pre = match prepass(free_kind, sp_text) {
+                    Ok(p) => p,
+                    Err(r) => {
+                        return refuse_err(&format!("host-span pre-pass refused: {}", r.name()));
+                    }
+                };
+                let mut sp_ctrl = redeye_core::control_guard::scan_controls(sp_text);
+                if sp_pre.text() != sp_text {
+                    sp_ctrl.merge(redeye_core::control_guard::scan_controls_decoded(
+                        sp_pre.text(),
+                    ));
+                }
+                for v in sp_pre.views() {
+                    sp_ctrl.merge(redeye_core::control_guard::scan_controls_decoded(&v.text));
+                }
+                let sp_ctrl_flagged = if strict_controls {
+                    sp_ctrl.strict_alarm()
+                } else {
+                    sp_ctrl.high_confidence_alarm()
+                };
+                let sp_settled = sp_pre.settling() == Settling::Settled;
+                let sp_flagged = !sp_settled || sp_ctrl_flagged;
+                Some((sp_start, sp_end, sp_settled, sp_flagged, sp_ctrl))
+            }
+        };
         if json_out {
             let view_items: Vec<Value> = pre
                 .views()
@@ -668,7 +742,7 @@ fn cmd_scan(args: &[String]) -> Exit {
                     ])
                 })
                 .collect();
-            let obj = Value::Object(vec![
+            let mut free_fields = vec![
                 (
                     "version".to_owned(),
                     Value::Str(env!("CARGO_PKG_VERSION").to_owned()),
@@ -715,7 +789,42 @@ fn cmd_scan(args: &[String]) -> Exit {
                         .to_owned(),
                     ),
                 ),
-            ]);
+            ];
+            if let Some((sp_start, sp_end, sp_settled, sp_flagged, ref sp_ctrl)) = span_free_eval {
+                free_fields.push((
+                    "host_span".to_owned(),
+                    Value::Object(vec![
+                        (
+                            "start".to_owned(),
+                            Value::Int(i64::try_from(sp_start).unwrap_or(i64::MAX)),
+                        ),
+                        (
+                            "end".to_owned(),
+                            Value::Int(i64::try_from(sp_end).unwrap_or(i64::MAX)),
+                        ),
+                        ("settled".to_owned(), Value::Bool(sp_settled)),
+                        ("flagged".to_owned(), Value::Bool(sp_flagged)),
+                        (
+                            "verdict".to_owned(),
+                            Value::Str(
+                                if !sp_settled {
+                                    "unsettled"
+                                } else if sp_flagged {
+                                    "flagged"
+                                } else {
+                                    "not_classified"
+                                }
+                                .to_owned(),
+                            ),
+                        ),
+                        (
+                            "control_guard".to_owned(),
+                            control_guard_json(sp_ctrl, strict_controls),
+                        ),
+                    ]),
+                ));
+            }
+            let obj = Value::Object(free_fields);
             let _ = writeln!(io::stdout(), "{}", obj.to_json_string());
         } else {
             let _ = write!(
@@ -729,6 +838,13 @@ fn cmd_scan(args: &[String]) -> Exit {
                     "controls   {} (count={}, flagged={ctrl_flagged})",
                     control_guard_finding_names(&ctrl).join(", "),
                     ctrl.total_count()
+                );
+            }
+            if let Some((sp_start, sp_end, _, sp_flagged, _)) = span_free_eval {
+                let _ = writeln!(
+                    io::stdout(),
+                    "host-span  [{sp_start}..{sp_end}) {} (full-document warning preserved independently)",
+                    if sp_flagged { "FLAGGED" } else { "clean" },
                 );
             }
         }
@@ -978,10 +1094,49 @@ fn cmd_scan(args: &[String]) -> Exit {
         }
     }
 
+    let host_span_eval = match host_span_slice {
+        None => None,
+        Some((sp_start, sp_end, sp_text)) => {
+            let mut sp_scored =
+                match loaded.score_with_loops(task, sp_text, profile, supp_loops_override) {
+                    Ok(s) => s,
+                    Err(e) => return refuse_err(&e),
+                };
+            let mut sp_ctrl = redeye_core::control_guard::scan_controls_with_prepass(
+                sp_text,
+                loaded.prepass_kind(),
+            );
+            if let Some(supp_kind) = prepass_arg
+                && supp_kind != loaded.prepass_kind()
+            {
+                sp_ctrl.merge(redeye_core::control_guard::scan_controls_with_prepass(
+                    sp_text, supp_kind,
+                ));
+            }
+            let sp_ctrl_flagged = if strict_controls {
+                sp_ctrl.strict_alarm()
+            } else {
+                sp_ctrl.high_confidence_alarm()
+            };
+            if sp_ctrl_flagged {
+                sp_scored.flagged = true;
+                if !sp_scored.triggers.contains(&"controls") {
+                    sp_scored.triggers.push("controls");
+                }
+            }
+            Some((sp_start, sp_end, sp_scored, sp_ctrl))
+        }
+    };
+
     if let Some(rcpt_path) = receipt_arg {
         if think_loops_arg.is_some() || auto_think {
             return refuse_err(
                 "--receipt pins the kit's default loop depth; omit --think-loops and --auto-think when emitting a receipt",
+            );
+        }
+        if host_span_slice.is_some() {
+            return refuse_err(
+                "--receipt pins full-document scoring; omit --untrusted-span when emitting a receipt",
             );
         }
         if supplemental.is_some() {
@@ -1119,6 +1274,35 @@ fn cmd_scan(args: &[String]) -> Exit {
                 ),
             ));
         }
+        if let Some((sp_start, sp_end, ref sp_scored, ref sp_ctrl)) = host_span_eval {
+            let mut sp_fields = vec![
+                (
+                    "start".to_owned(),
+                    Value::Int(i64::try_from(sp_start).unwrap_or(i64::MAX)),
+                ),
+                (
+                    "end".to_owned(),
+                    Value::Int(i64::try_from(sp_end).unwrap_or(i64::MAX)),
+                ),
+                ("settled".to_owned(), Value::Bool(sp_scored.settled)),
+                (
+                    "all_logits_hex".to_owned(),
+                    Value::Array(
+                        sp_scored
+                            .all_logits
+                            .iter()
+                            .map(|v| Value::Str(format!("{:08x}", v.to_bits())))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "control_guard".to_owned(),
+                    control_guard_json(sp_ctrl, strict_controls),
+                ),
+            ];
+            sp_fields.extend(verdict_json_fields(sp_scored));
+            fields.push(("host_span".to_owned(), Value::Object(sp_fields)));
+        }
         fields.extend(verdict_json_fields(&scored));
         let obj = Value::Object(fields);
         let _ = writeln!(io::stdout(), "{}", obj.to_json_string());
@@ -1168,6 +1352,17 @@ fn cmd_scan(args: &[String]) -> Exit {
                 "quarantine {} · epoch {epoch} · digest {}",
                 if q_clean { "CLEAN" } else { "QUARANTINED" },
                 receipt::hex_32(&q_digest),
+            );
+        }
+        if let Some((sp_start, sp_end, ref sp_scored, _)) = host_span_eval {
+            let _ = writeln!(
+                io::stdout(),
+                "host-span  [{sp_start}..{sp_end}) {} (full-document warning preserved independently)",
+                if sp_scored.flagged {
+                    "FLAGGED"
+                } else {
+                    "clean"
+                },
             );
         }
         if cascade {
