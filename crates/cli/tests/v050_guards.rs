@@ -357,12 +357,23 @@ fn pre_tool_use_blocks_multiedit_suppressions_and_hardened_shell_scope_evasions(
         ),
         (
             19,
-            "python3 -c \"from pathlib import Path; Path(p).write_text('x')\"",
+            "git checkout --pathspec-from-f src/list",
             "scope-outside-allowed",
         ),
-        (20, "git commit --no-verif''y -m x", "suppression-blocked"),
         (
-            21,
+            20,
+            "FOO=1 python3 -c \"import os; os.remove (p)\"",
+            "scope-outside-allowed",
+        ),
+        (21, "command git apply fix.patch", "scope-outside-allowed"),
+        (
+            22,
+            "python3 -c \"from pathlib import Path; Path (p).write_text('x')\"",
+            "scope-outside-allowed",
+        ),
+        (23, "git commit --no-verif''y -m x", "suppression-blocked"),
+        (
+            24,
             "bash -c \"git commit --no-verif''y -m x\"",
             "suppression-blocked",
         ),

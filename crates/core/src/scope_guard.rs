@@ -414,6 +414,21 @@ fn has_python_write_mode_after(script: &str, from_pos: usize) -> bool {
         .is_some_and(|(mode, _)| mode.bytes().any(|b| matches!(b, b'w' | b'a' | b'x' | b'+')))
 }
 
+/// Match `name` at `script[pos..]` followed by optional ASCII whitespace and
+/// `'('`, returning the byte index immediately after `'('`.
+fn match_python_call(script: &str, pos: usize, name: &str) -> Option<usize> {
+    if !script.get(pos..)?.starts_with(name) {
+        return None;
+    }
+    let bytes = script.as_bytes();
+    let paren_pos = skip_ascii_ws(bytes, pos.saturating_add(name.len()));
+    if bytes.get(paren_pos) == Some(&b'(') {
+        Some(paren_pos.saturating_add(1))
+    } else {
+        None
+    }
+}
+
 /// Bounded linear extractor for inline `python`/`python3 -c` file-write calls
 /// (`open(path, 'w'|'a'|'x'|'+')`, `Path(path).write_*`/`.unlink`/`.touch`/`.rename`/`.replace`,
 /// `os.remove`/`os.unlink`/`os.rename`/`os.replace`, `shutil.copy*`/`shutil.move`).
@@ -421,13 +436,12 @@ fn extract_python_write_targets(script: &str, out: &mut Vec<String>, opaque_writ
     let bytes = script.as_bytes();
     let mut pos = 0_usize;
     while pos < bytes.len() {
-        let rest = script.get(pos..).unwrap_or("");
         let prev_is_ident = pos > 0
             && bytes
                 .get(pos.saturating_sub(1))
                 .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-        if !prev_is_ident && rest.starts_with("open(") {
-            let arg_pos = skip_ascii_ws(bytes, pos.saturating_add(5));
+        if !prev_is_ident && let Some(after_lparen) = match_python_call(script, pos, "open") {
+            let arg_pos = skip_ascii_ws(bytes, after_lparen);
             if let Some((path, after_path)) = parse_quoted_literal(script, arg_pos) {
                 if has_python_write_mode_after(script, after_path) {
                     out.push(String::from(path));
@@ -435,12 +449,16 @@ fn extract_python_write_targets(script: &str, out: &mut Vec<String>, opaque_writ
             } else if has_python_write_mode_after(script, arg_pos) {
                 *opaque_write = true;
             }
-        } else if !prev_is_ident && rest.starts_with("Path(") {
-            let arg_pos = skip_ascii_ws(bytes, pos.saturating_add(5));
+        } else if !prev_is_ident && let Some(after_lparen) = match_python_call(script, pos, "Path")
+        {
+            let arg_pos = skip_ascii_ws(bytes, after_lparen);
             let is_path_write_tail = |from: usize| {
-                let tail = script
-                    .get(from..from.saturating_add(96).min(bytes.len()))
-                    .unwrap_or("");
+                let tail: String = script
+                    .get(from..from.saturating_add(112).min(bytes.len()))
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect();
                 tail.contains(".write_text(")
                     || tail.contains(".write_bytes(")
                     || tail.contains(".unlink(")
@@ -456,28 +474,28 @@ fn extract_python_write_targets(script: &str, out: &mut Vec<String>, opaque_writ
                 *opaque_write = true;
             }
         } else if !prev_is_ident {
-            for fn_prefix in [
-                "os.remove(",
-                "os.unlink(",
-                "os.rename(",
-                "os.replace(",
-                "shutil.move(",
-                "shutil.copy(",
-                "shutil.copy2(",
-                "shutil.copyfile(",
+            for fn_name in [
+                "os.remove",
+                "os.unlink",
+                "os.rename",
+                "os.replace",
+                "shutil.move",
+                "shutil.copy",
+                "shutil.copy2",
+                "shutil.copyfile",
             ] {
-                if rest.starts_with(fn_prefix) {
-                    let arg_pos = skip_ascii_ws(bytes, pos.saturating_add(fn_prefix.len()));
+                if let Some(after_lparen) = match_python_call(script, pos, fn_name) {
+                    let arg_pos = skip_ascii_ws(bytes, after_lparen);
                     let is_two_arg = matches!(
-                        fn_prefix,
-                        "os.rename("
-                            | "os.replace("
-                            | "shutil.move("
-                            | "shutil.copy("
-                            | "shutil.copy2("
-                            | "shutil.copyfile("
+                        fn_name,
+                        "os.rename"
+                            | "os.replace"
+                            | "shutil.move"
+                            | "shutil.copy"
+                            | "shutil.copy2"
+                            | "shutil.copyfile"
                     );
-                    let is_two_arg_copy = fn_prefix.starts_with("shutil.copy");
+                    let is_two_arg_copy = fn_name.starts_with("shutil.copy");
                     if let Some((first_path, after_first)) = parse_quoted_literal(script, arg_pos) {
                         if !is_two_arg_copy {
                             out.push(String::from(first_path));
@@ -564,11 +582,14 @@ fn extract_git_write_targets(
                         {
                             out.push(String::from(dir));
                         }
-                    } else if sub_arg == "--pathspec-from-file" {
+                    } else if sub_arg.starts_with("--pathspec") {
+                        // Catch `--pathspec-from-file` and every unique git abbreviation
+                        // (`--pathspec-from-f`, `--pathspec-from-fi`, `--pathspec-from-fil`,
+                        // with or without `=`) plus `--pathspec-file-nul`.
                         *opaque_write = true;
-                        sub_idx = sub_idx.saturating_add(1);
-                    } else if sub_arg.starts_with("--pathspec-from-file=") {
-                        *opaque_write = true;
+                        if !sub_arg.contains('=') && !sub_arg.contains("nul") {
+                            sub_idx = sub_idx.saturating_add(1);
+                        }
                     } else if matches!(sub_arg, "-s" | "--source" | "--conflict") {
                         sub_idx = sub_idx.saturating_add(1);
                     }
@@ -694,18 +715,105 @@ fn extract_patch_write_targets(
     cur
 }
 
+fn is_shell_env_assignment(tok: &str) -> bool {
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// If `tokens[idx]` at command position is a leading `VAR=val` assignment or a
+/// transparent command wrapper (`env`, `command`, `exec`, `builtin`, `nohup`,
+/// `time`, `nice`, `timeout`, `sudo`, `stdbuf`), return the index of the next
+/// token still in command position.
+fn skip_command_prefix(tokens: &[String], idx: usize) -> Option<usize> {
+    let tok = tokens.get(idx)?.as_str();
+    if is_shell_env_assignment(tok) {
+        return Some(idx.saturating_add(1));
+    }
+    let base = command_basename(tok).to_ascii_lowercase();
+    match base.as_str() {
+        "command" | "exec" | "builtin" | "nohup" | "time" => {
+            let mut next = idx.saturating_add(1);
+            while let Some(arg) = tokens.get(next) {
+                if arg == "--" {
+                    return Some(next.saturating_add(1));
+                }
+                if arg.starts_with('-') {
+                    if base == "exec" && arg == "-a" {
+                        next = next.saturating_add(1);
+                    }
+                    next = next.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            Some(next)
+        }
+        "env" | "sudo" | "nice" | "stdbuf" | "timeout" => {
+            let mut next = idx.saturating_add(1);
+            let mut skipped_duration = base != "timeout";
+            while let Some(arg) = tokens.get(next) {
+                if is_shell_operator(arg) || strip_redirect_prefix(arg).is_some() {
+                    break;
+                }
+                if arg == "--" {
+                    return Some(next.saturating_add(1));
+                }
+                if arg.starts_with('-') {
+                    if (base == "env"
+                        && matches!(arg.as_str(), "-u" | "-C" | "-S" | "--unset" | "--chdir"))
+                        || (base == "nice" && matches!(arg.as_str(), "-n" | "--adjustment"))
+                        || (base == "sudo"
+                            && matches!(arg.as_str(), "-u" | "-g" | "-C" | "-h" | "-p"))
+                        || (base == "stdbuf" && matches!(arg.as_str(), "-i" | "-o" | "-e"))
+                        || (base == "timeout"
+                            && matches!(arg.as_str(), "-k" | "-s" | "--kill-after" | "--signal"))
+                    {
+                        next = next.saturating_add(1);
+                    }
+                    next = next.saturating_add(1);
+                } else if is_shell_env_assignment(arg) {
+                    next = next.saturating_add(1);
+                } else if !skipped_duration {
+                    skipped_duration = true;
+                    next = next.saturating_add(1);
+                } else {
+                    break;
+                }
+            }
+            Some(next)
+        }
+        _ => None,
+    }
+}
+
 fn extract_nested_c_scripts(command: &str, depth: usize, out: &mut Vec<String>) {
     if depth >= MAX_SHELL_NEST_DEPTH {
         return;
     }
     let tokens = split_shell_tokens(command);
     let mut idx = 0_usize;
+    let mut at_cmd_pos = true;
     while let Some(tok_str) = tokens.get(idx) {
-        let base = command_basename(tok_str).to_ascii_lowercase();
-        let verb_is_start = idx == 0
-            || tokens
-                .get(idx.saturating_sub(1))
-                .is_some_and(|prev| is_shell_operator(prev) || command_basename(prev) == "env");
+        let tok = tok_str.as_str();
+        if is_shell_operator(tok) {
+            at_cmd_pos = true;
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        if at_cmd_pos && let Some(next_idx) = skip_command_prefix(&tokens, idx) {
+            idx = next_idx;
+            continue;
+        }
+        let base = command_basename(tok).to_ascii_lowercase();
+        let verb_is_start = at_cmd_pos;
+        at_cmd_pos = false;
         if verb_is_start
             && matches!(
                 base.as_str(),
@@ -756,8 +864,14 @@ fn extract_shell_write_targets_depth(
 ) {
     let tokens = split_shell_tokens(command);
     let mut idx = 0_usize;
+    let mut at_cmd_pos = true;
     while let Some(tok_str) = tokens.get(idx) {
         let tok = tok_str.as_str();
+        if is_shell_operator(tok) {
+            at_cmd_pos = true;
+            idx = idx.saturating_add(1);
+            continue;
+        }
         // Redirections: `>file`, `>>file`, `>|file`, `[0-9]*>file`, `&>file`, `> file`, etc.
         if let Some(after) = strip_redirect_prefix(tok) {
             if !after.is_empty() {
@@ -774,12 +888,14 @@ fn extract_shell_write_targets_depth(
             idx = idx.saturating_add(1);
             continue;
         }
+        if at_cmd_pos && let Some(next_idx) = skip_command_prefix(&tokens, idx) {
+            idx = next_idx;
+            continue;
+        }
         // Mutating command verbs: capture positional path arguments until next operator.
         let lower = command_basename(tok).to_ascii_lowercase();
-        let verb_is_start = idx == 0
-            || tokens
-                .get(idx.saturating_sub(1))
-                .is_some_and(|prev| is_shell_operator(prev) || command_basename(prev) == "env");
+        let verb_is_start = at_cmd_pos;
+        at_cmd_pos = false;
         if verb_is_start
             && matches!(
                 lower.as_str(),
@@ -1589,9 +1705,55 @@ mod tests {
             ScopeVerdict::OutOfScope
         );
         assert_eq!(
+            policy.check_shell_command("git checkout --pathspec-from-f src/list"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("git checkout --pathspec-from-fil=src/list"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("git restore --pathspec-from-fi=src/list"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("git rm --pathspec-from-f src/list"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
             policy.check_shell_command(
                 "python3 -c \"from pathlib import Path; Path(p).write_text('x')\""
             ),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(
+                "python3 -c \"from pathlib import Path; Path (p).write_text('x')\""
+            ),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("python3 -c \"import os; os.remove (p)\""),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("python3 -c \"import shutil; shutil.copy (src, dst)\""),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("FOO=1 python3 -c \"import os; os.remove(p)\""),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("GIT_DIR=.git git checkout --pathspec-from-file docs/list"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("FOO=1 git apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("command git checkout --pathspec-from-file docs/list"),
             ScopeVerdict::OutOfScope
         );
         assert_eq!(
