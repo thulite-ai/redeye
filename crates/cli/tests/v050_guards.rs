@@ -483,8 +483,27 @@ fn pre_tool_use_blocks_multiedit_suppressions_and_hardened_shell_scope_evasions(
             "env -S 'git\\_commit\\_--no-verify\\_-m\\_x'",
             "scope-outside-allowed",
         ),
+        (51, "rm</dev/null docs/POLICY.md", "scope-outside-allowed"),
+        (52, "git</dev/null apply fix.patch", "scope-outside-allowed"),
+        (53, "git apply</dev/null fix.patch", "scope-outside-allowed"),
+        (
+            54,
+            "env</dev/null rm docs/POLICY.md",
+            "scope-outside-allowed",
+        ),
+        (
+            55,
+            "bash</dev/null -c 'rm docs/POLICY.md'",
+            "scope-outside-allowed",
+        ),
+        (56, "(rm docs/POLICY.md)", "scope-outside-allowed"),
+        (57, "{ rm docs/POLICY.md; }", "scope-outside-allowed"),
+        (58, "echo hi\nrm docs/POLICY.md", "scope-outside-allowed"),
     ] {
-        let cmd_json = cmd.replace('\\', "\\\\").replace('"', "\\\"");
+        let cmd_json = cmd
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
         let ev = format!(
             r#"{{"session_id":"s-sh-{idx}","tool_name":"Bash","tool_use_id":"b{idx}","tool_input":{{"command":"{cmd_json}"}}}}"#
         );

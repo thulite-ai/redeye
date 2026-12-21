@@ -846,6 +846,14 @@ fn push_env_split_cmd(
             if !after.is_empty() {
                 spliced.push_str(&shell_single_quote(after));
             }
+        } else if let Some(after) = strip_input_redirect_prefix(t) {
+            let prefix_len = t.len().saturating_sub(after.len());
+            if let Some(prefix) = t.get(..prefix_len) {
+                spliced.push_str(prefix);
+            }
+            if !after.is_empty() {
+                spliced.push_str(&shell_single_quote(after));
+            }
         } else {
             spliced.push_str(&shell_single_quote(t));
         }
@@ -1204,7 +1212,12 @@ fn skip_command_prefix(
     mut out: Option<&mut Vec<String>>,
 ) -> Option<usize> {
     let tok = tokens.get(idx)?.as_str();
-    if is_shell_env_assignment(tok) {
+    if is_shell_env_assignment(tok)
+        || matches!(
+            tok,
+            "{" | "!" | "if" | "then" | "elif" | "else" | "do" | "while" | "until"
+        )
+    {
         return Some(idx.saturating_add(1));
     }
     let base = command_basename(tok).to_ascii_lowercase();
@@ -1692,7 +1705,7 @@ fn extract_shell_write_targets_depth(
 }
 
 fn is_shell_operator(tok: &str) -> bool {
-    matches!(tok, ";" | "|" | "||" | "&&" | "&")
+    matches!(tok, ";" | "|" | "||" | "&&" | "&" | "(" | ")" | "}")
 }
 
 /// True iff `tok` is a POSIX/bash fd duplication target (`-`, `1`, `2`, `1-`).
@@ -1741,8 +1754,8 @@ fn strip_redirect_prefix(tok: &str) -> Option<(bool, &str)> {
     None
 }
 
-/// Match a leading POSIX/bash input redirection (`<`, `<<`, `<<<`, `[0-9]+<`)
-/// so leading input redirections before a command verb do not break `at_cmd_pos`.
+/// Match a POSIX/bash input redirection (`<`, `<&`, `<<`, `<<-`, `<<<`, `[0-9]+<...`)
+/// so leading or mid-command input redirections do not hide command verbs or arguments.
 fn strip_input_redirect_prefix(tok: &str) -> Option<&str> {
     let bytes = tok.as_bytes();
     let mut start = 0_usize;
@@ -1753,13 +1766,12 @@ fn strip_input_redirect_prefix(tok: &str) -> Option<&str> {
     if trimmed.starts_with("<>") {
         return None;
     }
-    if let Some(rest) = trimmed.strip_prefix("<<<") {
-        return Some(rest);
+    for prefix in ["<<<", "<<-", "<<", "<&", "<"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return Some(rest);
+        }
     }
-    if let Some(rest) = trimmed.strip_prefix("<<") {
-        return Some(rest);
-    }
-    trimmed.strip_prefix('<')
+    None
 }
 
 /// If `tokens[j]` is a write, read-write, or input redirection, push any
@@ -1805,6 +1817,47 @@ fn skip_mid_command_redirect(
     None
 }
 
+fn push_redirect_operator(
+    first: char,
+    chars: &mut core::iter::Peekable<core::str::Chars<'_>>,
+    cur: &mut String,
+    tokens: &mut Vec<String>,
+) {
+    let is_prefix =
+        cur.is_empty() || (first == '>' && cur == "&") || cur.bytes().all(|b| b.is_ascii_digit());
+    if !is_prefix {
+        tokens.push(core::mem::take(cur));
+    }
+    cur.push(first);
+    if first == '>' {
+        if matches!(chars.peek(), Some(&'>' | &'|' | &'&'))
+            && let Some(op2) = chars.next()
+        {
+            cur.push(op2);
+        }
+    } else {
+        match chars.peek() {
+            Some(&'>' | &'&') => {
+                if let Some(op2) = chars.next() {
+                    cur.push(op2);
+                }
+            }
+            Some(&'<') => {
+                if let Some(op2) = chars.next() {
+                    cur.push(op2);
+                }
+                if matches!(chars.peek(), Some(&'<' | &'-'))
+                    && let Some(op3) = chars.next()
+                {
+                    cur.push(op3);
+                }
+            }
+            _ => {}
+        }
+    }
+    tokens.push(core::mem::take(cur));
+}
+
 fn split_shell_tokens(s: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -1834,45 +1887,24 @@ fn split_shell_tokens(s: &str) -> Vec<String> {
                     cur.push(next);
                 }
             }
-            c if c.is_ascii_whitespace() => {
-                if !cur.is_empty() {
-                    tokens.push(core::mem::take(&mut cur));
-                }
-            }
-            ';' => {
+            '\n' => {
                 if !cur.is_empty() {
                     tokens.push(core::mem::take(&mut cur));
                 }
                 tokens.push(String::from(";"));
             }
-            '<' if chars.peek() == Some(&'>') => {
-                // POSIX read-write redirection `<>` / `[0-9]+<>` (splits attached words).
-                let is_fd = cur.is_empty() || cur.bytes().all(|b| b.is_ascii_digit());
-                if !is_fd {
+            c if c.is_ascii_whitespace() => {
+                if !cur.is_empty() {
                     tokens.push(core::mem::take(&mut cur));
                 }
-                cur.push('<');
-                if let Some(gt) = chars.next() {
-                    cur.push(gt);
-                }
-                tokens.push(core::mem::take(&mut cur));
             }
-            '>' => {
-                // Split attached output redirects (`echo hi>file`, `env -S 'echo hi'>file`)
-                // while preserving optional `[0-9]+` / `&` fd prefixes and `>>`, `>|`, `>&`.
-                let is_redir_prefix =
-                    cur.is_empty() || cur == "&" || cur.bytes().all(|b| b.is_ascii_digit());
-                if !is_redir_prefix {
+            ';' | '(' | ')' => {
+                if !cur.is_empty() {
                     tokens.push(core::mem::take(&mut cur));
                 }
-                cur.push('>');
-                if matches!(chars.peek(), Some(&'>' | &'|' | &'&'))
-                    && let Some(op2) = chars.next()
-                {
-                    cur.push(op2);
-                }
-                tokens.push(core::mem::take(&mut cur));
+                tokens.push(String::from(c));
             }
+            '<' | '>' => push_redirect_operator(c, &mut chars, &mut cur, &mut tokens),
             '&' if chars.peek() == Some(&'>') => {
                 // Combined stdout/stderr redirection `&>` / `&>>` (splits attached words).
                 if !cur.is_empty() {
@@ -2601,7 +2633,97 @@ mod tests {
             ScopeVerdict::OutOfScope
         );
         assert_eq!(
+            policy.check_shell_command("rm</dev/null docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("git</dev/null apply fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("git apply</dev/null fix.patch"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("git</dev/null checkout docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("tee</dev/null docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("cp</dev/null src/ok.rs docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("mv</dev/null src/ok.rs docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("sed</dev/null -i 's/a/b/' docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("bash</dev/null -c 'rm docs/POLICY.md'"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command(
+                "python3</dev/null -c \"open('docs/POLICY.md','w').write('x')\""
+            ),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("env</dev/null rm docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("/bin/rm</dev/null docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("rm<&0 docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("rm<<<hi docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("(rm docs/POLICY.md)"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo $(rm docs/POLICY.md)"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("{ rm docs/POLICY.md; }"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
+            policy.check_shell_command("echo hi\nrm docs/POLICY.md"),
+            ScopeVerdict::OutOfScope
+        );
+        assert_eq!(
             policy.check_shell_command("rm >/dev/null src/ok.rs"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("rm</dev/null src/ok.rs"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("cat<docs/POLICY.md"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("(cd src && cargo test)"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            policy.check_shell_command("cargo fmt\ncargo test"),
             ScopeVerdict::Allowed
         );
         assert_eq!(
