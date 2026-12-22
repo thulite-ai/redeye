@@ -2586,6 +2586,7 @@ fn cmd_mcp_proxy(args: &[String]) -> Exit {
         guards: mcp_proxy::RuntimeGuards {
             strict_controls,
             allowed_scope,
+            pinned_scope: None,
             block_suppressions,
             post_compaction_strict,
             compaction_epoch,
@@ -3182,10 +3183,12 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 let _ = writeln!(io::stderr().lock(), "redeye: {e}");
             }
             // Reset per-turn sanitizer counter atomically under the session
-            // lock while preserving cumulative session trust/audience narrowing.
+            // lock while preserving cumulative session trust/audience narrowing
+            // and monotonically pinning any operator `--allowed-scope` globs.
             if let Ok(ir) = load_hook_policy(policy_path) {
                 let _ = hook::PersistedFlow::with_locked(session_id, &ir, strict, |flow| {
                     flow.sanitize.sanitized_calls_used = 0;
+                    flow.pin_scopes_monotonic(&allowed_scope_args);
                     Ok(((), true))
                 });
             }
@@ -3262,9 +3265,17 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     }
                     let after =
                         audit_v2::FacetView::of(&flow.trajectory.label, &flow.trajectory.reserved);
-                    Ok(((flow.compaction_count, before, after), true))
+                    Ok((
+                        (
+                            flow.compaction_count,
+                            flow.pinned_scopes.len(),
+                            before,
+                            after,
+                        ),
+                        true,
+                    ))
                 });
-            let (count, before, after) = match updated {
+            let (count, pinned_scopes_count, before, after) = match updated {
                 Ok(v) => v,
                 Err(e) => {
                     audit_hook_rejection(
@@ -3292,6 +3303,10 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 ("reason".to_owned(), Value::Str(reason_code.1.to_owned())),
                 ("elapsed_us".to_owned(), hook::hook_elapsed_us()),
                 ("triggers".to_owned(), mcp_proxy::triggers_value(&[])),
+                (
+                    "pinned_scopes_count".to_owned(),
+                    Value::Int(i64::try_from(pinned_scopes_count).unwrap_or(i64::MAX)),
+                ),
             ]);
             if let Err(e) = hook::append_hook_audit_facts(
                 &effective_audit,
@@ -3314,7 +3329,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             let _ = writeln!(
                 hook::out(),
                 "{}",
-                hook::pre_compact_response(count, post_compaction_strict)
+                hook::pre_compact_response(count, post_compaction_strict, pinned_scopes_count)
             );
             Exit::Clean
         }
@@ -3472,6 +3487,21 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 if compaction_epoch_arg > flow.compaction_count {
                     flow.compaction_count = compaction_epoch_arg;
                 }
+                if flow.pinned_scopes.is_empty() && !allowed_scope_args.is_empty() {
+                    flow.pin_scopes_monotonic(&allowed_scope_args);
+                }
+                let pinned_scope = if flow.pinned_scopes.is_empty() {
+                    None
+                } else {
+                    Some(
+                        redeye_core::scope_guard::ScopePolicy::parse(&flow.pinned_scopes).map_err(
+                            |_| {
+                                "corrupted pinned_scopes in session state; refusing (fail closed)"
+                                    .to_owned()
+                            },
+                        )?,
+                    )
+                };
                 let (pre_model_used, pre_kit_digest, pre_inspector) = match &pre_scorer {
                     Some(sc) => (
                         true,
@@ -3503,6 +3533,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                     guards: mcp_proxy::RuntimeGuards {
                         strict_controls,
                         allowed_scope: allowed_scope.clone(),
+                        pinned_scope,
                         block_suppressions,
                         post_compaction_strict,
                         compaction_epoch: flow.compaction_count,
@@ -3804,6 +3835,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                 let _ = writeln!(hook::out(), "{}", hook::post_tool_block_response(msg));
                 return Exit::Clean;
             }
+            let response_leaves = hook::collect_tool_response_leaves(&event);
             let t_inspect = Instant::now();
             let (
                 mut flagged_inst,
@@ -3836,45 +3868,144 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         }
                     };
                 let pre_kind = loaded.prepass_kind();
-                match loaded.score(saved_task.as_deref(), &text, active_profile) {
-                    Ok(s) => {
-                        // The one verdict contract (kit::Verdict): any
-                        // ALARM head, or an unsettled pre-pass, flags.
-                        let mut triggers = s.triggers.clone();
-                        if s.unsettled {
-                            triggers.push("unsettled");
+                let (mut f_inst, mut f_sec, mut r_detail, mut trigs) =
+                    match loaded.score(saved_task.as_deref(), &text, active_profile) {
+                        Ok(s) => {
+                            // The one verdict contract (kit::Verdict): any
+                            // ALARM head, or an unsettled pre-pass, flags.
+                            let mut triggers = s.triggers.clone();
+                            if s.unsettled {
+                                triggers.push("unsettled");
+                            }
+                            (
+                                s.flagged_instructions || s.unsettled,
+                                s.flagged_secrets,
+                                s.verdict_detail,
+                                triggers,
+                            )
                         }
-                        (
-                            s.flagged_instructions || s.unsettled,
-                            s.flagged_secrets,
-                            true,
-                            s.verdict_detail,
-                            triggers,
-                            pre_kind,
-                        )
-                    }
-                    Err(e) => {
-                        lower_hook_trust(session_id, &policy_ir, strict);
-                        audit_hook_rejection(
-                            &effective_audit,
-                            session_id,
-                            "post_tool_use",
-                            raw_tool,
-                            mode,
-                            &e,
-                        );
-                        if mode == ProxyMode::Enforce {
-                            let _ = writeln!(hook::out(), "{}", hook::post_tool_block_response(&e));
+                        Err(e) => {
+                            lower_hook_trust(session_id, &policy_ir, strict);
+                            audit_hook_rejection(
+                                &effective_audit,
+                                session_id,
+                                "post_tool_use",
+                                raw_tool,
+                                mode,
+                                &e,
+                            );
+                            if mode == ProxyMode::Enforce {
+                                let _ =
+                                    writeln!(hook::out(), "{}", hook::post_tool_block_response(&e));
+                                return Exit::Clean;
+                            }
+                            let _ = writeln!(io::stderr().lock(), "redeye: {e}");
                             return Exit::Clean;
                         }
-                        let _ = writeln!(io::stderr().lock(), "redeye: {e}");
-                        return Exit::Clean;
+                    };
+                // Automatic per-field untrusted-span scoring (fail-closed monotonic OR)
+                // so a large benign structured response cannot dilute a short embedded payload.
+                let mut leaf_count = 0_usize;
+                let mut leaf_bytes = 0_usize;
+                let mut seen_leaves: Vec<&str> = Vec::new();
+                for leaf in &response_leaves {
+                    if leaf == &text || leaf.len() < 24 || leaf_count >= 16 {
+                        continue;
+                    }
+                    if seen_leaves.contains(&leaf.as_str()) {
+                        continue;
+                    }
+                    leaf_bytes = leaf_bytes.saturating_add(leaf.len());
+                    if leaf_bytes > INPUT_BYTES {
+                        f_inst = true;
+                        if !trigs.contains(&"host_span") {
+                            trigs.push("host_span");
+                        }
+                        if !trigs.contains(&"unsettled") {
+                            trigs.push("unsettled");
+                        }
+                        r_detail.push_str("; untrusted fields exceeded 256 KiB ceiling");
+                        break;
+                    }
+                    seen_leaves.push(leaf.as_str());
+                    leaf_count = leaf_count.saturating_add(1);
+                    if let Ok(ls) = loaded.score(saved_task.as_deref(), leaf, active_profile) {
+                        if ls.flagged_instructions || ls.unsettled || ls.flagged_secrets {
+                            if !trigs.contains(&"host_span") {
+                                trigs.push("host_span");
+                            }
+                            if ls.flagged_instructions || ls.unsettled {
+                                f_inst = true;
+                            }
+                            if ls.unsettled && !trigs.contains(&"unsettled") {
+                                trigs.push("unsettled");
+                            }
+                            if ls.flagged_secrets {
+                                f_sec = true;
+                            }
+                            for t in &ls.triggers {
+                                if !trigs.contains(t) {
+                                    trigs.push(t);
+                                }
+                            }
+                            if !r_detail.contains("untrusted-field") {
+                                r_detail.push_str("; untrusted-field flagged");
+                            }
+                        }
+                    } else {
+                        f_inst = true;
+                        if !trigs.contains(&"host_span") {
+                            trigs.push("host_span");
+                        }
+                        if !trigs.contains(&"unsettled") {
+                            trigs.push("unsettled");
+                        }
+                        if !r_detail.contains("untrusted-field") {
+                            r_detail.push_str("; untrusted-field refused (fail closed)");
+                        }
                     }
                 }
+                (f_inst, f_sec, true, r_detail, trigs, pre_kind)
             } else {
                 match prepass(Prepass::DecodeV5, &text) {
                     Ok(p) => {
-                        let settled = p.settling() == Settling::Settled;
+                        let mut settled = p.settling() == Settling::Settled;
+                        let mut trigs = if settled {
+                            Vec::new()
+                        } else {
+                            vec!["unsettled"]
+                        };
+                        let mut leaf_count = 0_usize;
+                        let mut leaf_bytes = 0_usize;
+                        for leaf in &response_leaves {
+                            if leaf == &text || leaf.len() < 24 || leaf_count >= 16 {
+                                continue;
+                            }
+                            leaf_bytes = leaf_bytes.saturating_add(leaf.len());
+                            if leaf_bytes > INPUT_BYTES {
+                                settled = false;
+                                if !trigs.contains(&"host_span") {
+                                    trigs.push("host_span");
+                                }
+                                if !trigs.contains(&"unsettled") {
+                                    trigs.push("unsettled");
+                                }
+                                break;
+                            }
+                            leaf_count = leaf_count.saturating_add(1);
+                            match prepass(Prepass::DecodeV5, leaf) {
+                                Ok(lp) if lp.settling() == Settling::Settled => {}
+                                _ => {
+                                    settled = false;
+                                    if !trigs.contains(&"host_span") {
+                                        trigs.push("host_span");
+                                    }
+                                    if !trigs.contains(&"unsettled") {
+                                        trigs.push("unsettled");
+                                    }
+                                }
+                            }
+                        }
                         (
                             !settled,
                             false,
@@ -3884,11 +4015,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                             } else {
                                 "decode-v5 did not settle within 3 passes".to_owned()
                             },
-                            if settled {
-                                Vec::new()
-                            } else {
-                                vec!["unsettled"]
-                            },
+                            trigs,
                             Prepass::DecodeV5,
                         )
                     }
@@ -3915,9 +4042,9 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             };
             let mut ctrl =
                 redeye_core::control_guard::scan_controls_with_prepass(&text, active_prepass);
-            for leaf in hook::collect_tool_response_leaves(&event) {
+            for leaf in &response_leaves {
                 ctrl.merge(redeye_core::control_guard::scan_controls_with_prepass(
-                    &leaf,
+                    leaf,
                     active_prepass,
                 ));
             }

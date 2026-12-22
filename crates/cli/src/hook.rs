@@ -716,6 +716,9 @@ pub(crate) struct PersistedFlow {
     /// Monotonic context-compaction counter observed in this session
     /// (`PreCompact` / `--compaction-epoch`; `arXiv:2612.09551` policy-drift guard).
     pub compaction_count: u32,
+    /// Owner-pinned `--allowed-scope` globs persisted monotonically across context
+    /// compactions (never widened or cleared by `PreCompact`).
+    pub pinned_scopes: Vec<String>,
 }
 
 impl PersistedFlow {
@@ -758,6 +761,17 @@ impl PersistedFlow {
             self.pending.remove(0);
         }
         Ok(())
+    }
+
+    /// Pin owner `--allowed-scope` globs monotonically on the session. Once
+    /// pinned, scopes are never cleared or widened by later turns or compactions.
+    pub(crate) fn pin_scopes_monotonic(&mut self, raw_scopes: &[String]) {
+        if !self.pinned_scopes.is_empty() || raw_scopes.is_empty() {
+            return;
+        }
+        if let Ok(policy) = redeye_core::scope_guard::ScopePolicy::parse(raw_scopes) {
+            self.pinned_scopes = policy.patterns().to_vec();
+        }
     }
 
     /// Settle the call `tool_use_id`: its entry is removed, and only when
@@ -1068,6 +1082,24 @@ fn pending_from_json(val: Option<&Value>) -> Result<Vec<(String, Vec<Name>)>, St
     Ok(out)
 }
 
+fn parse_pinned_scopes(val: Option<&Value>) -> Result<Vec<String>, String> {
+    match val {
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) if items.is_empty() => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut raw = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item.as_str().ok_or_else(|| corrupt("pinned_scopes"))?;
+                raw.push(s.to_owned());
+            }
+            let parsed = redeye_core::scope_guard::ScopePolicy::parse(&raw)
+                .map_err(|_| corrupt("pinned_scopes"))?;
+            Ok(parsed.patterns().to_vec())
+        }
+        Some(_) => Err(corrupt("pinned_scopes")),
+    }
+}
+
 impl PersistedFlow {
     /// The genuine new root of a session under `policy`.
     fn root(policy: &PolicyIr) -> Self {
@@ -1080,6 +1112,7 @@ impl PersistedFlow {
             },
             pending: Vec::new(),
             compaction_count: 0,
+            pinned_scopes: Vec::new(),
         }
     }
 
@@ -1161,6 +1194,7 @@ impl PersistedFlow {
                 .and_then(|n| u32::try_from(n).ok())
                 .ok_or_else(|| corrupt("compaction_count"))?,
         };
+        let pinned_scopes = parse_pinned_scopes(val.get("pinned_scopes"))?;
 
         let label = match val.get("label").and_then(Value::as_str) {
             Some("known") => {
@@ -1200,6 +1234,9 @@ impl PersistedFlow {
         flow.sanitize.sanitized_calls_used = sanitized_calls_used;
         flow.pending = pending;
         flow.compaction_count = flow.compaction_count.max(compaction_count);
+        if !pinned_scopes.is_empty() {
+            flow.pinned_scopes = pinned_scopes;
+        }
         Ok(flow)
     }
 
@@ -1285,6 +1322,17 @@ impl PersistedFlow {
             fields.push((
                 "compaction_count".to_owned(),
                 Value::Int(i64::from(self.compaction_count)),
+            ));
+        }
+        if !self.pinned_scopes.is_empty() {
+            fields.push((
+                "pinned_scopes".to_owned(),
+                Value::Array(
+                    self.pinned_scopes
+                        .iter()
+                        .map(|s| Value::Str(s.clone()))
+                        .collect(),
+                ),
             ));
         }
         Value::Object(fields).to_json_string()
@@ -1959,14 +2007,25 @@ pub(crate) fn post_tool_block_response(reason: &str) -> String {
 /// Format a Claude Code `PreCompact` hook response re-anchoring owner rules
 /// right before context compaction (`arXiv:2612.09551` policy-drift defense).
 #[must_use]
-pub(crate) fn pre_compact_response(compaction_count: u32, strict_active: bool) -> String {
+pub(crate) fn pre_compact_response(
+    compaction_count: u32,
+    strict_active: bool,
+    pinned_scopes_count: usize,
+) -> String {
+    let scope_note = if pinned_scopes_count > 0 {
+        format!(
+            " Owner-pinned allowed-scope boundaries ({pinned_scopes_count} glob(s)) and task intent remain strictly enforced across compaction."
+        )
+    } else {
+        String::new()
+    };
     let note = if strict_active {
         format!(
-            "redeye: context compaction #{compaction_count} recorded; post-compaction strict mode is active (session trust lowered to suspicious and verification-bypass/suppression blocking enforced). Re-verify owner rules before any mutating or external tool call."
+            "redeye: context compaction #{compaction_count} recorded; post-compaction strict mode is active (session trust lowered to suspicious and verification-bypass/suppression blocking enforced).{scope_note} Re-verify owner rules before any mutating or external tool call."
         )
     } else {
         format!(
-            "redeye: context compaction #{compaction_count} recorded. Re-anchor owner rules (AGENTS.md / CLAUDE.md / Redeye policy) before running mutating or external tool calls."
+            "redeye: context compaction #{compaction_count} recorded.{scope_note} Re-anchor owner rules (AGENTS.md / CLAUDE.md / Redeye policy) before running mutating or external tool calls."
         )
     };
     Value::Object(vec![("systemMessage".to_owned(), Value::Str(note))]).to_json_string()
@@ -2052,8 +2111,10 @@ mod tests {
             },
             pending: vec![(super::call_key("toolu_1"), names(&["sends"]))],
             compaction_count: 2,
+            pinned_scopes: vec!["src/**".to_owned()],
         };
         let back = round_trip("full", &flow).unwrap();
+        assert_eq!(back.pinned_scopes, flow.pinned_scopes);
         assert_eq!(back.trajectory, flow.trajectory);
         assert_eq!(back.sanitize, flow.sanitize);
         assert_eq!(back.pending, flow.pending);

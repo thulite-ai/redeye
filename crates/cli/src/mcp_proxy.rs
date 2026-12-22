@@ -761,6 +761,9 @@ pub(crate) struct RuntimeGuards {
     pub strict_controls: bool,
     /// `--allowed-scope`: operator-pinned allowed write/delete path globs.
     pub allowed_scope: Option<ScopePolicy>,
+    /// Session-persisted owner scope globs pinned across context compactions
+    /// (enforced as a restrict-only intersection alongside `allowed_scope`).
+    pub pinned_scope: Option<ScopePolicy>,
     /// `--block-suppressions`: deny deterministic verification bypasses / scanner suppressions.
     pub block_suppressions: bool,
     /// `--post-compaction-strict`: once `compaction_epoch >= 1`, tighten session trust
@@ -2472,10 +2475,26 @@ impl ProxySession {
         selected_effects: &[Name],
         raw_args: Option<&Value>,
     ) -> Result<(), &'static str> {
-        let Some(scope) = &self.guards.allowed_scope else {
-            return Ok(());
-        };
         let cwd = self.guards.cwd.as_deref();
+        if let Some(scope) = &self.guards.allowed_scope {
+            Self::check_one_scope_policy(scope, selected_effects, raw_args, cwd)?;
+        }
+        if let Some(pinned) = &self.guards.pinned_scope {
+            Self::check_one_scope_policy(pinned, selected_effects, raw_args, cwd)?;
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "unified scope verification across path keys, URIs, patches, symlinks, and shell commands"
+    )]
+    fn check_one_scope_policy(
+        scope: &ScopePolicy,
+        selected_effects: &[Name],
+        raw_args: Option<&Value>,
+        cwd: Option<&str>,
+    ) -> Result<(), &'static str> {
         let is_write_or_delete = selected_effects
             .iter()
             .any(|e| matches!(e.as_str(), "writes" | "deletes"));
@@ -3008,7 +3027,14 @@ impl ProxySession {
         }
     }
 
-    fn inspect_structured_content_controls(&mut self, result: &Value, verdict: &mut FrameVerdict) {
+    fn inspect_structured_content(
+        &mut self,
+        result: &Value,
+        inspector: &TextInspector,
+        verdict: &mut FrameVerdict,
+    ) {
+        const MAX_SPAN_LEAVES: usize = 16;
+        const MIN_SPAN_BYTES: usize = 24;
         let Some(sc) = result.get("structuredContent") else {
             return;
         };
@@ -3025,6 +3051,65 @@ impl ProxySession {
             &mut verdict.triggers,
             &mut verdict.reasons,
         );
+        // Independently score substantial untrusted string leaves inside `structuredContent`
+        // (fail-closed monotonic OR) so a large benign structured envelope cannot dilute
+        // a short embedded injection or secret.
+        let mut scored_leaves = 0_usize;
+        let mut span_bytes = 0_usize;
+        let mut seen: Vec<&str> = Vec::new();
+        for leaf in &leaves {
+            if leaf.len() < MIN_SPAN_BYTES || scored_leaves >= MAX_SPAN_LEAVES {
+                continue;
+            }
+            if seen.contains(&leaf.as_str()) {
+                continue;
+            }
+            span_bytes = span_bytes.saturating_add(leaf.len());
+            if span_bytes > INPUT_BYTES {
+                verdict.any_unknown = true;
+                verdict.all_settled = false;
+                let msg = "structuredContent untrusted leaves exceeded 256 KiB ceiling".to_owned();
+                if !verdict.reasons.contains(&msg) {
+                    verdict.reasons.push(msg);
+                }
+                break;
+            }
+            seen.push(leaf.as_str());
+            scored_leaves = scored_leaves.saturating_add(1);
+            let insp = inspector(leaf);
+            verdict.total_views = verdict.total_views.saturating_add(insp.decoded_views);
+            if !insp.settled {
+                verdict.all_settled = false;
+            }
+            if insp.unknown {
+                verdict.any_unknown = true;
+            }
+            let span_hit = insp.flagged_instructions || insp.flagged_secrets || !insp.settled;
+            if span_hit && !verdict.triggers.contains(&"host_span") {
+                verdict.triggers.push("host_span");
+            }
+            for t in &insp.triggers {
+                if !verdict.triggers.contains(t) {
+                    verdict.triggers.push(t);
+                }
+            }
+            if insp.flagged_instructions || !insp.settled {
+                verdict.any_flagged = true;
+                if let LabelState::Known(facet) = &mut self.trajectory.label {
+                    facet.trust = Rank(0);
+                }
+            }
+            if insp.flagged_secrets {
+                verdict.any_flagged = true;
+                self.flag_secret();
+                if !verdict.triggers.contains(&"secrets") {
+                    verdict.triggers.push("secrets");
+                }
+            }
+            if (insp.unknown || span_hit) && !verdict.reasons.contains(&insp.summary) {
+                verdict.reasons.push(insp.summary);
+            }
+        }
     }
 
     fn inspect_texts(&mut self, texts: &[String], inspector: &TextInspector) -> FrameVerdict {
@@ -4242,7 +4327,7 @@ impl ProxySession {
 
         let mut verdict = self.inspect_texts(&texts, inspector);
         if let Some(result) = msg.get("result") {
-            self.inspect_structured_content_controls(result, &mut verdict);
+            self.inspect_structured_content(result, inspector, &mut verdict);
         }
         if let (Some(method), Some(result)) = (discovery_method.as_deref(), msg.get("result")) {
             self.check_discovery_manifests(method, result, &mut verdict);
@@ -7574,6 +7659,7 @@ effects = ["deploys"]
             })),
             guards: super::RuntimeGuards {
                 allowed_scope: Some(scope),
+                pinned_scope: None,
                 block_suppressions: false, // NOT explicitly set: activated automatically by post_compaction_strict!
                 post_compaction_strict: true,
                 compaction_epoch: 2,
