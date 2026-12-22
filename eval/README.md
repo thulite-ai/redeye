@@ -40,3 +40,46 @@ Supported `type` values: `yes_no`, `choice` (`2..=64` options), `rubric` (option
 | Variable cost | **$0.00 / 1M tokens** | ~$0.10 / 1M input tokens |
 | Measured warm CPU latency (`8T`) | **~15–21 ms/q** (`25M-0.4` 4-q batch) / **~92–128 ms/q** (`150M-0.4` 4-q batch) | ~120–170 ms cloud RTT |
 | Cascade option | Native `--abstain-below` / `--min-margin` / `--verify-order` + `--deep-kit` / `--deep-socket` + `examples/cascade_escalator.py` | Single remote tier |
+
+### Measuring resident inference
+
+A specified socket opts the benchmark into `--daemon require`. The benchmark
+checks that every timed reply confirms daemon execution. Use `--daemon off`
+explicitly to measure the cold path with the same command. Without a socket
+the default remains off. Start the resident process with the desired thread
+count before benchmarking.
+
+The suite reports `daemon_cases`, inference time and end-to-end per-case
+`wall_p50_ms` and `wall_p95_ms`. The wall measurements include file setup,
+process startup and communication. The separate cold thread checks run
+outside `scoring_wall_sec`. The shared-question benchmark requires matching
+option scores for every timed iteration.
+
+### Comparing a candidate with pinned limits
+
+Freeze an aggregate policy before evaluating a candidate. The protocol digest
+should cover the evaluation split, harness, profile, hardware class, thread
+count, warm-up and sampling rules. Keep private cases outside this repository.
+The caller supplies the digest of the exact kit manifest. The checker
+validates the report against those supplied identities. Producing measurements
+and authenticating their origin remain the evaluator's responsibility.
+
+A minimal policy for a synthetic example follows.
+
+```json
+{"version":"redeye-scorecard-1","suites":{"cpu":{"protocol_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","n":30,"limits":{"p95_ms":{"min":0,"max":300},"accuracy":{"min":0.8,"max":1}}}}}
+```
+
+Each candidate uses the same version and suites. Add the top-level field
+`kit_sha256` and replace each suite's `limits` with `metrics`, such as
+`{"p95_ms":260,"accuracy":0.9}`. Missing metrics, nonfinite values, unknown
+suites and sample-size or protocol mismatches invalidate the comparison.
+The exit status is 0 for passing measurements, 1 for an out-of-range result
+and 2 for incomplete or incompatible evidence. Passing these limits never
+authorizes a release.
+
+```bash
+python3 eval/scorecard.py --policy policy.json --policy-sha256 "$POLICY_SHA" \
+  --candidate results.json --kit-sha256 "$KIT_SHA"
+python3 -B -m unittest discover -s eval -p 'test_*.py'
+```

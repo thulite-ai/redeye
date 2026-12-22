@@ -334,7 +334,7 @@ def run_question_set(
     abstain_below: float | None,
     min_margin: float | None,
     threads: int,
-    daemon: str = "off",
+    daemon: str | None = None,
     socket: str | None = None,
     deep_socket: str | None = None,
 ) -> dict[str, Any]:
@@ -361,6 +361,8 @@ def run_question_set(
             cmd.extend(["--abstain-below", str(abstain_below)])
         if min_margin is not None:
             cmd.extend(["--min-margin", str(min_margin)])
+        if daemon is None:
+            daemon = "require" if socket or deep_socket else "off"
         if daemon != "off":
             cmd.extend(["--daemon", daemon])
         if socket:
@@ -368,7 +370,10 @@ def run_question_set(
         proc = subprocess.run(cmd, input=payload, capture_output=True, text=True, check=False)
         if proc.returncode not in (0, 1):
             raise RuntimeError(f"redeye decide failed ({proc.returncode}): {proc.stderr[:300]}")
-        return json.loads(proc.stdout)
+        result = json.loads(proc.stdout)
+        if daemon == "require" and result.get("daemon") is not True:
+            raise RuntimeError("required resident scorer did not confirm daemon execution")
+        return result
     finally:
         pathlib.Path(q_path).unlink(missing_ok=True)
 
@@ -383,7 +388,7 @@ def run_case(
     abstain_below: float | None,
     min_margin: float | None,
     threads: int,
-    daemon: str = "off",
+    daemon: str | None = None,
     socket: str | None = None,
     deep_socket: str | None = None,
 ) -> dict[str, Any]:
@@ -443,7 +448,20 @@ def run_multi_question_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     batched_ms: list[float] = []
     solo_totals_ms: list[float] = []
     last_batched: dict[str, Any] = {}
-    last_solos: list[dict[str, Any]] = []
+    exact = [True] * len(questions)
+
+    def score_bits(result: dict[str, Any]) -> list[tuple[str, ...]]:
+        returned = result["questions"]
+        if len(returned) != len(questions):
+            raise RuntimeError("missing or extra questions")
+        bits = []
+        for inp, out in zip(questions, returned):
+            if out["id"] != inp["id"] or not out["options"]:
+                raise RuntimeError("unexpected question or empty scores")
+            if inp.get("options") and [opt["label"] for opt in out["options"]] != inp["options"]:
+                raise RuntimeError("option order or spelling changed")
+            bits.append(tuple(opt["bits_hex"] for opt in out["options"]))
+        return bits
 
     iters = max(1, int(args.bench_iters))
     for _ in range(iters):
@@ -456,17 +474,15 @@ def run_multi_question_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         for q in questions:
             res_s = run_question_set(args.redeye_bin, args.kit, args.deep_kit, task=task, payload=payload, questions=[q], threads=args.threads, **common)
             solo_sum += float(res_s["infer_ms"])
+            if len(res_s["questions"]) != 1:
+                raise RuntimeError("expected a single question")
             solos.append(res_s["questions"][0])
         solo_totals_ms.append(solo_sum)
-        last_solos = solos
+        for i, (batch, solo) in enumerate(zip(score_bits(res_b), score_bits({"questions": solos}))):
+            exact[i] &= batch == solo
 
-    # 0-ULP non-interference check: every option's IEEE-754 `bits_hex` in batched == solo
-    non_interference_matches = 0
-    for q_b, q_s in zip(last_batched["questions"], last_solos):
-        hb = [o["bits_hex"] for o in q_b["options"]]
-        hs = [o["bits_hex"] for o in q_s["options"]]
-        if hb == hs:
-            non_interference_matches += 1
+    # A later successful iteration must not erase an earlier mismatch.
+    non_interference_matches = sum(exact)
     non_interference_exact = non_interference_matches == len(questions)
 
     # 0-ULP thread invariance check on the full batched question set (1T vs --threads)
@@ -480,10 +496,7 @@ def run_multi_question_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         task=task, payload=payload, questions=questions,
         temperature=args.temperature, abstain_below=None, min_margin=None, threads=args.threads,
     )
-    thread_exact = all(
-        [o["bits_hex"] for o in q1["options"]] == [o["bits_hex"] for o in qn["options"]]
-        for q1, qn in zip(res_1t["questions"], res_nt["questions"])
-    )
+    thread_exact = score_bits(res_1t) == score_bits(res_nt)
 
     solo_p50 = statistics.median(solo_totals_ms)
     batched_p50 = statistics.median(batched_ms)
@@ -523,7 +536,8 @@ def main() -> None:
     ap.add_argument("--abstain-below", type=float, default=None)
     ap.add_argument("--min-margin", type=float, default=None)
     ap.add_argument("--threads", type=int, default=8)
-    ap.add_argument("--daemon", choices=("off", "auto", "require"), default="off")
+    ap.add_argument("--daemon", choices=("off", "auto", "require"),
+                    help="Defaults to require with a socket, off otherwise")
     ap.add_argument("--socket", default=None, help="Optional resident daemon Unix socket path")
     ap.add_argument("--deep-socket", default=None, help="Optional resident deep-tier daemon Unix socket path")
     ap.add_argument("--multi-question-bench", action="store_true", help="Benchmark shared-state multi-question speedup and 0-ULP non-interference")
@@ -534,6 +548,10 @@ def main() -> None:
     ap.add_argument("--fit-temp-val", action="store_true", help="Report fitted never-sharpening temperature (T >= 1.0)")
     ap.add_argument("--out-json", type=pathlib.Path, default=None)
     args = ap.parse_args()
+    if args.daemon is None:
+        args.daemon = "require" if args.socket or args.deep_socket else "off"
+    if args.deep_socket and not args.deep_kit:
+        ap.error("--deep-socket requires --deep-kit")
 
     if args.multi_question_bench:
         report = run_multi_question_benchmark(args)
@@ -564,9 +582,12 @@ def main() -> None:
     infer_ms_list: list[float] = []
     abstain_tp = abstain_fp = abstain_fn = 0
     cascaded_count = 0
+    daemon_count = 0
+    wall_ms_list: list[float] = []
     group_hits: dict[str, list[int]] = {}
 
     for c in cases:
+        start = time.perf_counter()
         res = run_case(
             args.redeye_bin,
             args.kit,
@@ -580,6 +601,8 @@ def main() -> None:
             socket=args.socket,
             deep_socket=args.deep_socket,
         )
+        wall_ms_list.append((time.perf_counter() - start) * 1000)
+        daemon_count += int(res.get("daemon") is True)
         infer_ms_list.append(float(res["infer_ms"]))
         if res.get("cascaded"):
             cascaded_count += 1
@@ -602,11 +625,10 @@ def main() -> None:
         targets_all.append(tgt)
 
         gt_abstain = bool(c.get("should_abstain", False))
-        opt0 = str(c.get("options", [""])[0]).lower()
+        selected = str(c["options"][pred]).strip().lower()
         pred_abstain = bool(
             q0.get("escalate", False)
-            or (pred == 0 and opt0.startswith("abstain"))
-            or (pred == 1 and str(c.get("options", ["", ""])[1]).lower().startswith("request_for_info"))
+            or selected.startswith(("abstain", "request_for_info"))
         )
         if gt_abstain and pred_abstain:
             abstain_tp += 1
@@ -615,6 +637,7 @@ def main() -> None:
         elif gt_abstain and (not pred_abstain):
             abstain_fn += 1
 
+    scoring_wall_sec = time.perf_counter() - t0
     # Verify exact 0-ULP thread invariance on case 0 (1 thread vs --threads)
     r1 = run_case(args.redeye_bin, args.kit, None, cases[0], temperature=args.temperature, abstain_below=None, min_margin=None, threads=1)
     rn = run_case(args.redeye_bin, args.kit, None, cases[0], temperature=args.temperature, abstain_below=None, min_margin=None, threads=args.threads)
@@ -645,6 +668,11 @@ def main() -> None:
         "abstain_recall": round(rec, 4),
         "abstain_f1": round(abs_f1, 4),
         "cascaded_rate": round(cascaded_count / len(cases), 4),
+        "daemon": args.daemon,
+        "daemon_cases": daemon_count,
+        "scoring_wall_sec": round(scoring_wall_sec, 4),
+        "wall_p50_ms": round(statistics.median(wall_ms_list), 2),
+        "wall_p95_ms": round(sorted(wall_ms_list)[math.ceil(.95 * len(cases)) - 1], 2),
         "latency_p50_ms": round(p50, 2),
         "latency_p99_ms": round(p99, 2),
         "zero_ulp_thread_exact": zero_ulp_exact,
