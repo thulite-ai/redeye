@@ -288,8 +288,37 @@ pub(super) fn reserved<T>(n: usize) -> Result<Vec<T>, Refusal> {
     Ok(out)
 }
 
+/// Same bounded 3-pass decoder as [`decode_boundary`], but omitting step 6
+/// (`lookalikes`) so [`crate::control_guard`] sees multi-layer HTML/JSON/URL
+/// decoded and combining-mark-rejoined text BEFORE Cyrillic/Greek look-alikes
+/// are folded to ASCII. Does not alter [`decode_boundary`] (`0-ULP` preserved).
+/// # Errors
+/// [`Refusal::InputTooLarge`] past [`crate::bounds::tokenizer::INPUT_BYTES`] or
+/// [`Refusal::ResourcePlanExceeded`].
+pub(crate) fn decode_boundary_preserving_lookalikes(text: &str) -> Result<String, Refusal> {
+    if text.len() > crate::bounds::tokenizer::INPUT_BYTES {
+        return Err(Refusal::InputTooLarge);
+    }
+    let mut scratch = Scratch::for_text(text)?;
+    let mut current = reserved_string(text.len())?;
+    current.push_str(text);
+    let mut next = reserved_string(text.len())?;
+    for _ in 0..PASSES {
+        pass_inner(&current, &mut next, &mut scratch, false);
+        if next == current {
+            return Ok(current);
+        }
+        core::mem::swap(&mut current, &mut next);
+    }
+    Ok(current)
+}
+
 /// One pass, `text` to `out`.
 fn pass(text: &str, out: &mut String, scratch: &mut Scratch) {
+    pass_inner(text, out, scratch, true);
+}
+
+fn pass_inner(text: &str, out: &mut String, scratch: &mut Scratch, fold_lookalikes: bool) {
     let Scratch {
         a,
         b,
@@ -304,7 +333,12 @@ fn pass(text: &str, out: &mut String, scratch: &mut Scratch) {
     scan(a, b, '\\', escape); // step 3, second scan
     percent(b, a, bytes); // step 4
     combining(a, b); // step 5
-    lookalikes(b, a); // step 6
+    if fold_lookalikes {
+        lookalikes(b, a); // step 6
+    } else {
+        a.clear();
+        a.push_str(b);
+    }
     let [space, dot, dash, underscore] = SEPARATORS;
     spaced(a, b, space, chars, pairs, last); // step 7
     spaced(b, a, dot, chars, pairs, last);

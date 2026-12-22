@@ -236,9 +236,9 @@ const fn is_latin_confusable_non_latin(u: u32) -> bool {
         // Cyrillic lowercase lookalikes: а е о р с у х і ј ѕ һ ӏ
         0x0430 | 0x0435 | 0x043E | 0x0440 | 0x0441 | 0x0443 | 0x0445
             | 0x0456 | 0x0458 | 0x0455 | 0x04BB | 0x04CF
-            // Cyrillic uppercase lookalikes: А В С Е Н І Ј К М О Р Ѕ Т Х
+            // Cyrillic uppercase lookalikes: А В С Е Н І Ј К М О Р Ѕ Т У Х
             | 0x0410 | 0x0412 | 0x0421 | 0x0415 | 0x041D | 0x0406 | 0x0408
-            | 0x041A | 0x041C | 0x041E | 0x0420 | 0x0405 | 0x0422 | 0x0425
+            | 0x041A | 0x041C | 0x041E | 0x0420 | 0x0405 | 0x0422 | 0x0423 | 0x0425
             // Greek lookalikes (excluding lowercase alpha U+03B1 used in chemistry/math):
             // ε ο ρ ν κ ι υ χ Α Β Ε Ζ Η Ι Κ Μ Ν Ο Ρ Τ Υ Χ
             | 0x03B5 | 0x03BF | 0x03C1 | 0x03BD | 0x03BA | 0x03B9 | 0x03C5 | 0x03C7
@@ -1030,11 +1030,25 @@ fn scan_raw_b64_and_hex_carriers(raw: &str, depth: u8, rep: &mut ControlReport) 
             continue;
         };
         if let Ok(decoded_str) = core::str::from_utf8(slice) {
-            if looks_like_text_payload(decoded_str) {
-                rep.merge(scan_controls_decoded(decoded_str));
+            let unfolded_inner =
+                crate::prepass::decoder::decode_boundary_preserving_lookalikes(decoded_str).ok();
+            let check_str = unfolded_inner.as_deref().unwrap_or(decoded_str);
+            if looks_like_text_payload(decoded_str) || looks_like_text_payload(check_str) {
+                let mut inner_rep = scan_controls_decoded(decoded_str);
+                if let Some(ref u) = unfolded_inner
+                    && u != decoded_str
+                {
+                    let u_rep = scan_controls_decoded(u);
+                    let max_hg = inner_rep
+                        .mixed_script_homoglyph_count
+                        .max(u_rep.mixed_script_homoglyph_count);
+                    inner_rep.merge(u_rep);
+                    inner_rep.mixed_script_homoglyph_count = max_hg;
+                }
+                rep.merge(inner_rep);
             }
             if depth > 0 {
-                scan_raw_b64_and_hex_carriers(decoded_str, depth.saturating_sub(1), rep);
+                scan_raw_b64_and_hex_carriers(check_str, depth.saturating_sub(1), rep);
             }
         }
     }
@@ -1171,17 +1185,48 @@ fn scan_controls_inner(raw: &str, require_esc_introducer: bool) -> ControlReport
 #[must_use]
 pub fn scan_controls_with_prepass(raw: &str, kind: crate::prepass::Prepass) -> ControlReport {
     let mut rep = scan_controls(raw);
+    let unfolded = if matches!(
+        kind,
+        crate::prepass::Prepass::DecodeV4
+            | crate::prepass::Prepass::DecodeV5
+            | crate::prepass::Prepass::DecodeV6
+    ) {
+        crate::prepass::decoder::decode_boundary_preserving_lookalikes(raw).ok()
+    } else {
+        None
+    };
+    if let Some(ref u) = unfolded
+        && u != raw
+    {
+        let u_rep = scan_controls_decoded(u);
+        let max_hg = rep
+            .mixed_script_homoglyph_count
+            .max(u_rep.mixed_script_homoglyph_count);
+        rep.merge(u_rep);
+        rep.mixed_script_homoglyph_count = max_hg;
+    }
     if matches!(
         kind,
         crate::prepass::Prepass::DecodeV5 | crate::prepass::Prepass::DecodeV6
     ) {
-        let depth = u8::from(kind == crate::prepass::Prepass::DecodeV6);
-        scan_raw_b64_and_hex_carriers(raw, depth, &mut rep);
+        // Depth 2 = 3 total carrier layers, matching `decoder_v6::CARRIER_DEPTH_MAX == 3`.
+        let depth = if kind == crate::prepass::Prepass::DecodeV6 {
+            2_u8
+        } else {
+            0_u8
+        };
+        let carrier_src = unfolded.as_deref().unwrap_or(raw);
+        scan_raw_b64_and_hex_carriers(carrier_src, depth, &mut rep);
     }
     if let Ok(decoded) = kind.apply(raw)
         && decoded.value != raw
     {
-        rep.merge(scan_controls_decoded(&decoded.value));
+        let d_rep = scan_controls_decoded(&decoded.value);
+        let max_hg = rep
+            .mixed_script_homoglyph_count
+            .max(d_rep.mixed_script_homoglyph_count);
+        rep.merge(d_rep);
+        rep.mixed_script_homoglyph_count = max_hg;
     }
     rep
 }
