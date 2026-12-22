@@ -43,7 +43,8 @@
 
 use alloc::vec::Vec;
 
-use redeye_core::hash::{DigestBytes, digest};
+use redeye_core::hash::sha256::Sha256;
+use redeye_core::hash::{DigestBytes, FramedDigest, digest};
 use redeye_core::name::Name;
 use redeye_core::wire::ModelIdentity;
 
@@ -56,7 +57,9 @@ use crate::decide_lora::{
 };
 use crate::encoder::{EncoderError, EncoderModel, WeightLoadMode};
 use crate::encoder_annotate::{BundleFiles, Trained};
-use crate::encoder_bundle::{BundleError, EncoderLayout, load_redeye_base, shard_digest};
+use crate::encoder_bundle::{
+    BundleError, EncoderLayout, load_redeye_base, load_redeye_base_owned, shard_digest,
+};
 use crate::encoder_config::{ConfigError, probe_floor, read_redeye_base_configuration};
 use crate::encoder_runner::V1_QUESTIONS;
 use crate::exec::{Executor, Serial};
@@ -67,7 +70,7 @@ use crate::joint_head::{
 };
 use crate::quant_i8::Q8Kernels;
 use crate::question::{Caution, QuestionSet, Shape};
-use crate::safetensors::ShardSet;
+use crate::safetensors::{OwnedShardSet, ShardReadError, ShardSet, ShardSource};
 use crate::scratch::ScratchMeter;
 use crate::tier::{BackboneArch, HeadArch, ModelTier, XRayHeadKind};
 use crate::xray::FiLMHybridStage3XRayHead;
@@ -824,18 +827,27 @@ pub fn admit_joint_card<K: Q8Kernels + Sync>(
         .copied()
         .collect();
 
+    let BundleFiles {
+        mut shards,
+        configuration: config_bytes,
+    } = files;
     let backbone_files = v2.backbone_weights.len();
-    let (backbone, rest) = files
-        .shards
-        .split_at_checked(backbone_files)
-        .ok_or(JointBindError::Shards)?;
-    let (head_file, xray_file) = rest.split_first().ok_or(JointBindError::Shards)?;
-    let refs: Vec<&[u8]> = backbone.iter().map(Vec::as_slice).collect();
-    let set = ShardSet::parse(&refs).map_err(|error| {
-        JointBindError::Admission(BundleError::Encoder(EncoderError::Safetensors(error)))
-    })?;
-    let layout = EncoderLayout::redeye_base(configuration.encoder, WeightLoadMode::Q8Only);
-    let encoder = load_redeye_base(&set, &layout).map_err(JointBindError::Admission)?;
+    if shards.len() <= backbone_files {
+        return Err(JointBindError::Shards);
+    }
+    let tail = shards.split_off(backbone_files);
+    let encoder = {
+        let refs: Vec<&[u8]> = shards.iter().map(Vec::as_slice).collect();
+        let set = ShardSet::parse(&refs).map_err(|error| {
+            JointBindError::Admission(BundleError::Encoder(EncoderError::Safetensors(error)))
+        })?;
+        let layout = EncoderLayout::redeye_base(configuration.encoder, WeightLoadMode::Q8Only);
+        load_redeye_base(&set, &layout).map_err(JointBindError::Admission)?
+    };
+    drop(shards);
+    drop(config_bytes);
+
+    let (head_file, xray_file) = tail.split_first().ok_or(JointBindError::Shards)?;
     let (joint, dynamic) = if fields.head == HeadArch::JointSchemaV1 {
         let (joint, dynamic) = JointFieldHead::with_dynamic_from_safetensors_with_mode(
             head_file,
@@ -861,6 +873,7 @@ pub fn admit_joint_card<K: Q8Kernels + Sync>(
         (false, None) => None,
         _ => return Err(JointBindError::Shards),
     };
+    drop(tail);
     let hidden = encoder.config().hidden_size;
     let width = joint.width();
     if joint.hidden() != hidden
@@ -929,5 +942,414 @@ pub fn admit_joint_card<K: Q8Kernels + Sync>(
             }
         }
     }
+    Ok(bound)
+}
+
+/// Wraps a [`ShardSource`] to feed every single byte read into both
+/// [`FramedDigest`] (content digest) and [`Sha256`] (shard pin) in one pass,
+/// eliminating TOCTOU without holding a duplicate raw shard buffer in RAM.
+struct HashingShardSource<'a, S: ShardSource> {
+    inner: &'a mut S,
+    declared_len: u64,
+    read_bytes: u64,
+    framed: FramedDigest,
+    sha: Sha256,
+    overflowed: bool,
+}
+
+impl<'a, S: ShardSource> HashingShardSource<'a, S> {
+    fn new(inner: &'a mut S) -> Self {
+        let declared_len = inner.len();
+        Self {
+            inner,
+            declared_len,
+            read_bytes: 0,
+            framed: FramedDigest::new(1, declared_len),
+            sha: Sha256::new(),
+            overflowed: false,
+        }
+    }
+
+    /// Drain any unread bytes up to `declared_len` so digest verification runs
+    /// even if streaming aborted early on a malformed header/tensor.
+    fn drain_remaining(&mut self) {
+        let mut buf = [0_u8; 8192];
+        while self.read_bytes < self.declared_len {
+            let rem = self.declared_len.saturating_sub(self.read_bytes);
+            let want = usize::try_from(rem).unwrap_or(buf.len()).min(buf.len());
+            let Some(slot) = buf.get_mut(..want) else {
+                break;
+            };
+            match self.inner.read_chunk(slot) {
+                Ok(0) | Err(ShardReadError) => break,
+                Ok(n) => {
+                    let Some(got) = slot.get(..n) else {
+                        break;
+                    };
+                    self.read_bytes = self
+                        .read_bytes
+                        .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                    if self.framed.update(got).is_err() {
+                        self.overflowed = true;
+                    }
+                    self.sha.update(got);
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Option<(DigestBytes, [u8; 32])> {
+        if self.overflowed || self.read_bytes != self.declared_len {
+            return None;
+        }
+        let content = self.framed.finalize().ok()?;
+        let sha = self.sha.finalize();
+        Some((content, sha))
+    }
+}
+
+impl<S: ShardSource> ShardSource for HashingShardSource<'_, S> {
+    fn len(&self) -> u64 {
+        self.declared_len
+    }
+
+    fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, ShardReadError> {
+        let n = self.inner.read_chunk(buf)?;
+        if n > 0 {
+            let Some(got) = buf.get(..n) else {
+                return Err(ShardReadError);
+            };
+            self.read_bytes = self
+                .read_bytes
+                .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+            if self.framed.update(got).is_err() {
+                self.overflowed = true;
+            }
+            self.sha.update(got);
+        }
+        Ok(n)
+    }
+}
+
+/// Streaming single-pass twin of [`admit_joint_card`]: streams backbone
+/// weight shards sequentially through a 64 KiB read buffer while computing
+/// both their framed BLAKE3 content digests and SHA-256 pins on the exact
+/// bytes loaded (zero TOCTOU, zero duplicate raw shard buffer).
+///
+/// # Errors
+///
+/// Identical to [`admit_joint_card`].
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "one streaming admission, its checks in the exact documented order"
+)]
+pub fn admit_joint_card_streaming<K: Q8Kernels + Sync, S: ShardSource>(
+    card_bytes: &[u8],
+    pin: &EncoderPin,
+    sets: EncoderSets<'_>,
+    backbone_sources: &mut [S],
+    head_shard: Vec<u8>,
+    xray_shard: Option<Vec<u8>>,
+    configuration_bytes: &[u8],
+    k: K,
+) -> Result<JointBoundEncoder<K>, JointBindError> {
+    if digest(1, card_bytes) != pin.card {
+        return Err(JointBindError::CardDigest);
+    }
+    let card = ModelCard::decode(card_bytes).map_err(JointBindError::CardBytes)?;
+    let (Description::V4(description), Some(pins), Some(v4_parts)) =
+        (card.description(), card.pins(), card.v4_parts())
+    else {
+        return Err(JointBindError::Version);
+    };
+    if pins.measured_on != MeasuredOn::RedeyeQ8 {
+        return Err(JointBindError::MeasuredOn);
+    }
+    let fields = description.fields();
+    let v2 = &fields.v3.v2;
+    if v2.tier != ModelTier::Encoder(pin.tier) {
+        return Err(JointBindError::Tier);
+    }
+    if fields.backbone != BackboneArch::RedeyeBaseV1 {
+        return Err(JointBindError::Backbone);
+    }
+    if !fields.head.is_joint() {
+        return Err(JointBindError::Head);
+    }
+    if fields.xray == XRayHeadKind::SpanV21 {
+        return Err(JointBindError::XRayKind);
+    }
+
+    let a2_set = sets.a2.ok_or(JointBindError::QuestionSet)?;
+    let (v1, a2) = (sets.v1.digest(), a2_set.digest());
+    if v2.question_sets.len() != 2
+        || !v2.question_sets.contains(&v1)
+        || !v2.question_sets.contains(&a2)
+    {
+        return Err(JointBindError::QuestionSet);
+    }
+    let v1_ids = sets
+        .v1
+        .questions()
+        .iter()
+        .map(|question| question.id.as_str());
+    let a2_ids = a2_set
+        .questions()
+        .iter()
+        .map(|question| question.id.as_str());
+    if !v1_ids.eq(V1_QUESTIONS)
+        || !a2_ids.eq(CANONICAL_FIELDS.iter().skip(V1_FIELDS).copied())
+        || !cautious_nouls(sets.v1)
+        || !cautious_nouls(a2_set)
+    {
+        return Err(JointBindError::Questions);
+    }
+    let order = (0..V1_FIELDS)
+        .map(|question| (v1, question))
+        .chain((0..A2_FIELDS).map(|question| (a2, question)));
+    let mut points = Vec::new();
+    points
+        .try_reserve_exact(JOINT_FIELDS)
+        .map_err(|_| JointBindError::Probe(EncoderError::Resource))?;
+    for (field, (set, question)) in order.enumerate() {
+        let point = u16::try_from(question)
+            .ok()
+            .and_then(|question| card.point(&set, question))
+            .ok_or(JointBindError::Points { field })?;
+        points.push(*point);
+    }
+    if v4_parts.points.len() != JOINT_FIELDS {
+        return Err(JointBindError::Points {
+            field: JOINT_FIELDS,
+        });
+    }
+
+    let film = fields.xray == XRayHeadKind::FiLMHybridStage3;
+    let named: Vec<&DigestBytes> = v2
+        .backbone_weights
+        .iter()
+        .chain(v2.head.as_ref())
+        .chain(fields.xray_weights.as_ref())
+        .collect();
+    let backbone_count = v2.backbone_weights.len();
+    let total_shards = backbone_sources
+        .len()
+        .saturating_add(1)
+        .saturating_add(usize::from(xray_shard.is_some()));
+    if backbone_sources.len() != backbone_count
+        || total_shards != named.len()
+        || pins.shards.len() != named.len()
+        || v2.head.is_none()
+        || film != xray_shard.is_some()
+    {
+        return Err(JointBindError::Shards);
+    }
+
+    // Stream and hash every backbone shard in one sequential pass.
+    let mut hashing: Vec<HashingShardSource<'_, S>> = backbone_sources
+        .iter_mut()
+        .map(HashingShardSource::new)
+        .collect();
+    let stream_res = OwnedShardSet::parse_streaming(&mut hashing);
+    if stream_res.is_err() {
+        for h in &mut hashing {
+            h.drain_remaining();
+        }
+    }
+    let mut backbone_digests = Vec::new();
+    backbone_digests
+        .try_reserve_exact(backbone_count)
+        .map_err(|_| JointBindError::Probe(EncoderError::Resource))?;
+    for (shard, h) in hashing.into_iter().enumerate() {
+        let Some(pair) = h.finish() else {
+            return Err(JointBindError::Weights { shard });
+        };
+        backbone_digests.push(pair);
+    }
+    // Check all content digests first (backbone, head, optional xray), then all SHA-256 pins.
+    for (shard, ((got_content, _), want)) in backbone_digests.iter().zip(&named).enumerate() {
+        if got_content != *want {
+            return Err(JointBindError::Weights { shard });
+        }
+    }
+    if let Some(want_head) = named.get(backbone_count) {
+        if digest(1, &head_shard) != **want_head {
+            return Err(JointBindError::Weights {
+                shard: backbone_count,
+            });
+        }
+    } else {
+        return Err(JointBindError::Shards);
+    }
+    if let Some(xray_bytes) = xray_shard.as_deref() {
+        let xray_idx = backbone_count.saturating_add(1);
+        if let Some(want_xray) = named.get(xray_idx) {
+            if digest(1, xray_bytes) != **want_xray {
+                return Err(JointBindError::Weights { shard: xray_idx });
+            }
+        } else {
+            return Err(JointBindError::Shards);
+        }
+    }
+    for (shard, ((_, got_sha), want)) in backbone_digests.iter().zip(&pins.shards).enumerate() {
+        if got_sha != want {
+            return Err(JointBindError::ShardDigest { shard });
+        }
+    }
+    if let Some(want_head_sha) = pins.shards.get(backbone_count) {
+        if shard_digest(&head_shard) != *want_head_sha {
+            return Err(JointBindError::ShardDigest {
+                shard: backbone_count,
+            });
+        }
+    } else {
+        return Err(JointBindError::Shards);
+    }
+    if let Some(xray_bytes) = xray_shard.as_deref() {
+        let xray_idx = backbone_count.saturating_add(1);
+        if let Some(want_xray_sha) = pins.shards.get(xray_idx) {
+            if shard_digest(xray_bytes) != *want_xray_sha {
+                return Err(JointBindError::ShardDigest { shard: xray_idx });
+            }
+        } else {
+            return Err(JointBindError::Shards);
+        }
+    }
+
+    let mut owned_shards = stream_res.map_err(|error| {
+        JointBindError::Admission(BundleError::Encoder(EncoderError::Safetensors(error)))
+    })?;
+
+    let configuration = read_redeye_base_configuration(configuration_bytes, &fields.v3)
+        .map_err(JointBindError::Configuration)?;
+    let floor = probe_floor(fields.v3.profile, configuration.sliding_window);
+    if pins.probe.tokens.len() < floor {
+        return Err(JointBindError::ProbeFloor {
+            tokens: pins.probe.tokens.len(),
+            floor,
+        });
+    }
+    let probe_bits = |set: &DigestBytes, width: usize| {
+        pins.probe
+            .heads
+            .iter()
+            .find(|head| head.set == *set)
+            .map(|head| head.bits.as_slice())
+            .filter(|bits| bits.len() == width)
+            .ok_or(JointBindError::ProbeWidth)
+    };
+    let expected: Vec<u32> = probe_bits(&v1, V1_FIELDS)?
+        .iter()
+        .chain(probe_bits(&a2, A2_FIELDS)?)
+        .copied()
+        .collect();
+
+    let layout = EncoderLayout::redeye_base(configuration.encoder, WeightLoadMode::Q8Only);
+    let encoder =
+        load_redeye_base_owned(&mut owned_shards, &layout).map_err(JointBindError::Admission)?;
+    drop(owned_shards);
+
+    let (joint, dynamic) = if fields.head == HeadArch::JointSchemaV1 {
+        let (joint, dynamic) = JointFieldHead::with_dynamic_from_safetensors_with_mode(
+            &head_shard,
+            JOINT_HEADS,
+            WeightLoadMode::Q8Only,
+        )
+        .map_err(JointBindError::HeadFile)?;
+        (joint, Some(dynamic))
+    } else {
+        let joint = JointFieldHead::from_safetensors_with_mode(
+            &head_shard,
+            JOINT_HEADS,
+            WeightLoadMode::Q8Only,
+        )
+        .map_err(JointBindError::HeadFile)?;
+        (joint, None)
+    };
+    drop(head_shard);
+
+    let film = match (film, xray_shard.as_deref()) {
+        (true, Some(bytes)) => Some(
+            FiLMHybridStage3XRayHead::from_safetensors_with_mode(bytes, WeightLoadMode::Q8Only)
+                .map_err(JointBindError::HeadFile)?,
+        ),
+        (false, None) => None,
+        _ => return Err(JointBindError::Shards),
+    };
+    drop(xray_shard);
+
+    let hidden = encoder.config().hidden_size;
+    let width = joint.width();
+    if joint.hidden() != hidden
+        || film
+            .as_ref()
+            .is_some_and(|head| head.hidden() != hidden || head.width() != width)
+    {
+        return Err(JointBindError::Widths);
+    }
+
+    let a2_names = a2_set.questions().iter().map(|q| q.id.clone()).collect();
+    let bound = JointBoundEncoder {
+        encoder,
+        joint,
+        dynamic,
+        film,
+        decide_lora: None,
+        k,
+        points: JointPoints { v1, a2, points },
+        identity: card.identity(),
+        trained: Trained {
+            tokenizer: v2.backbone_tokenizer,
+            prepass: fields.v3.prepass,
+            profile: fields.v3.profile,
+            framing: fields.v3.framing,
+        },
+        a2_names,
+        shard_sha256: pins.shards.clone(),
+    };
+
+    let (heads, tokens) = bound
+        .score_window(&pins.probe.tokens, bound.has_xray(), &Serial)
+        .map_err(JointBindError::Probe)?;
+    let got = heads.iter().flatten().map(|value| value.to_bits());
+    if let Some(index) = got
+        .clone()
+        .zip(&expected)
+        .position(|(got, want)| got != *want)
+    {
+        return Err(JointBindError::ProbeBits { index });
+    }
+    if got.count() != expected.len() {
+        return Err(JointBindError::ProbeBits {
+            index: expected.len(),
+        });
+    }
+    if let (Some(probe), Some(tokens)) = (
+        card.v4_parts().and_then(|parts| parts.xray_probe.as_ref()),
+        tokens.as_ref(),
+    ) {
+        let mut index = 0_usize;
+        for position in &probe.positions {
+            let at = usize::try_from(*position)
+                .ok()
+                .and_then(|at| at.checked_mul(XRAY_PROBE_QUESTIONS))
+                .ok_or(JointBindError::XRayBits { index })?;
+            for question in 0..XRAY_PROBE_QUESTIONS {
+                let got = at
+                    .checked_add(question)
+                    .and_then(|place| tokens.get(place))
+                    .map(|value| value.to_bits());
+                if got.is_none() || got != probe.bits.get(index).copied() {
+                    return Err(JointBindError::XRayBits { index });
+                }
+                index = index.saturating_add(1);
+            }
+        }
+        if index != probe.bits.len() {
+            return Err(JointBindError::XRayBits { index });
+        }
+    }
+
     Ok(bound)
 }

@@ -3733,6 +3733,56 @@ pub fn check_q8_pairs(shards: &ShardSet<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Owned-shard twin of [`check_q8_pairs`] for single-pass streamed checkpoints.
+///
+/// # Errors
+///
+/// Identical to [`check_q8_pairs`].
+pub fn check_q8_pairs_owned(shards: &crate::safetensors::OwnedShardSet) -> Result<()> {
+    for name in shards.names() {
+        let (dtype, shape, data) = shards
+            .tensor(name)
+            .ok_or(EncoderError::Safetensors(SafetensorsError::Missing))?;
+        if let Some(base) = name.strip_suffix(Q8_SCALE_SUFFIX) {
+            let (w_dtype, w_shape, _) = shards
+                .tensor(base)
+                .filter(|(dt, _, _)| *dt == Dtype::I8)
+                .ok_or(EncoderError::OrphanScale)?;
+            let _ = w_dtype;
+            let rows = match w_shape {
+                [rows, _] => *rows,
+                _ => return Err(EncoderError::Shape),
+            };
+            if dtype != Dtype::F32 {
+                return Err(EncoderError::Safetensors(SafetensorsError::WrongDtype));
+            }
+            if shape != [rows] {
+                return Err(EncoderError::Shape);
+            }
+            let Some(crate::safetensors::OwnedTensorData::F32(scales)) = data else {
+                return Err(EncoderError::Safetensors(SafetensorsError::WrongDtype));
+            };
+            if !scales.iter().all(|s| s.is_finite() && *s > 0.0) {
+                return Err(EncoderError::QuantScale);
+            }
+        } else if dtype == Dtype::I8 {
+            if !matches!(shape, [_, _]) {
+                return Err(EncoderError::Shape);
+            }
+            let Some(crate::safetensors::OwnedTensorData::I8(weights)) = data else {
+                return Err(EncoderError::Safetensors(SafetensorsError::WrongDtype));
+            };
+            if weights.contains(&i8::MIN) {
+                return Err(EncoderError::QuantRange);
+            }
+            if shards.tensor(&scale_name(name)?).is_none() {
+                return Err(EncoderError::Safetensors(SafetensorsError::Missing));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,

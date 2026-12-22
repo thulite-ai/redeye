@@ -89,12 +89,12 @@ use crate::encoder::{
     AffineNorm, ClassifierHead, EncoderArch, EncoderConfig, EncoderError, EncoderLayer,
     EncoderModel, EncoderWeights, HeadTrunk, LoopConfig, MAX_RECURRENT_LOOPS, MultiHeadClassifier,
     MultiHeadModel, NamedHead, OptionHead, OptionModel, Projection, Q8_SCALE_SUFFIX,
-    RedeyeBaseLayerNorms, RedeyeBaseNorms, WeightLoadMode, check_q8_pairs, load_linear_as,
-    load_linear_slice_as, load_vector,
+    RedeyeBaseLayerNorms, RedeyeBaseNorms, WeightLoadMode, check_q8_pairs, check_q8_pairs_owned,
+    load_linear_as, load_linear_slice_as, load_vector,
 };
 use crate::exec::Executor;
-use crate::quant_i8::{LinearLayer, Q8Kernels};
-use crate::safetensors::{Dtype, SafetensorsError, ShardSet};
+use crate::quant_i8::{LinearLayer, Q8Kernels, Q8Matrix};
+use crate::safetensors::{Dtype, OwnedShardSet, SafetensorsError, ShardSet};
 
 /// Every way admission refuses, by name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -963,6 +963,285 @@ pub fn load_redeye_base(
     };
     let model = read_encoder(&mut reader, layout)?;
     reader.finish()?;
+    Ok(model)
+}
+
+fn take_owned_vector(
+    shards: &mut OwnedShardSet,
+    name: &str,
+    len: usize,
+) -> Result<Vec<f32>, EncoderError> {
+    let (dtype, shape, _) = shards
+        .tensor(name)
+        .ok_or(EncoderError::Safetensors(SafetensorsError::Missing))?;
+    if dtype == Dtype::I8 {
+        return Err(EncoderError::Safetensors(SafetensorsError::WrongDtype));
+    }
+    if shape != [len] {
+        return Err(EncoderError::Shape);
+    }
+    shards.take_f32(name).map_err(EncoderError::Safetensors)
+}
+
+fn take_owned_pair(
+    shards: &mut OwnedShardSet,
+    base: &str,
+    len: usize,
+) -> Result<(Vec<f32>, Vec<f32>), EncoderError> {
+    Ok((
+        take_owned_vector(shards, &joined(&[base, ".weight"])?, len)?,
+        take_owned_vector(shards, &joined(&[base, ".bias"])?, len)?,
+    ))
+}
+
+fn take_owned_embeddings(
+    shards: &mut OwnedShardSet,
+    name: &str,
+    vocab: usize,
+    hidden: usize,
+) -> Result<Vec<f32>, EncoderError> {
+    let (dtype, shape, _) = shards
+        .tensor(name)
+        .ok_or(EncoderError::Safetensors(SafetensorsError::Missing))?;
+    if dtype == Dtype::I8 {
+        return Err(EncoderError::Safetensors(SafetensorsError::WrongDtype));
+    }
+    if shape != [vocab, hidden] {
+        return Err(EncoderError::Shape);
+    }
+    shards.take_f32(name).map_err(EncoderError::Safetensors)
+}
+
+fn take_owned_q8_linear(
+    shards: &mut OwnedShardSet,
+    base: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<LinearLayer, EncoderError> {
+    let weight_name = joined(&[base, ".weight"])?;
+    let scale_name = joined(&[&weight_name, Q8_SCALE_SUFFIX])?;
+    let (w_dtype, w_shape, _) = shards
+        .tensor(&weight_name)
+        .ok_or(EncoderError::Safetensors(SafetensorsError::Missing))?;
+    if w_dtype != Dtype::I8 {
+        return Err(EncoderError::Safetensors(SafetensorsError::WrongDtype));
+    }
+    if w_shape != [rows, cols] {
+        return Err(EncoderError::Shape);
+    }
+    let (s_dtype, s_shape, _) = shards
+        .tensor(&scale_name)
+        .ok_or(EncoderError::Safetensors(SafetensorsError::Missing))?;
+    if s_dtype != Dtype::F32 {
+        return Err(EncoderError::Safetensors(SafetensorsError::WrongDtype));
+    }
+    if s_shape != [rows] {
+        return Err(EncoderError::Shape);
+    }
+    let weights = shards
+        .take_i8(&weight_name)
+        .map_err(EncoderError::Safetensors)?;
+    let scales = shards
+        .take_f32(&scale_name)
+        .map_err(EncoderError::Safetensors)?;
+    let matrix = Q8Matrix::from_parts(weights, scales, rows, cols)?;
+    Ok(LinearLayer::Q8 { matrix, bias: None })
+}
+
+fn take_owned_q8_fused(
+    shards: &mut OwnedShardSet,
+    base: &str,
+    part_rows: &[usize],
+    cols: usize,
+) -> Result<Vec<LinearLayer>, EncoderError> {
+    let weight_name = joined(&[base, ".weight"])?;
+    let scale_name = joined(&[&weight_name, Q8_SCALE_SUFFIX])?;
+    let total_rows = part_rows
+        .iter()
+        .try_fold(0_usize, |acc, &r| acc.checked_add(r))
+        .ok_or(EncoderError::Bound)?;
+    let (w_dtype, w_shape, _) = shards
+        .tensor(&weight_name)
+        .ok_or(EncoderError::Safetensors(SafetensorsError::Missing))?;
+    if w_dtype != Dtype::I8 {
+        return Err(EncoderError::Safetensors(SafetensorsError::WrongDtype));
+    }
+    if w_shape != [total_rows, cols] {
+        return Err(EncoderError::Shape);
+    }
+    let (s_dtype, s_shape, _) = shards
+        .tensor(&scale_name)
+        .ok_or(EncoderError::Safetensors(SafetensorsError::Missing))?;
+    if s_dtype != Dtype::F32 {
+        return Err(EncoderError::Safetensors(SafetensorsError::WrongDtype));
+    }
+    if s_shape != [total_rows] {
+        return Err(EncoderError::Shape);
+    }
+    let all_weights = shards
+        .take_i8(&weight_name)
+        .map_err(EncoderError::Safetensors)?;
+    let all_scales = shards
+        .take_f32(&scale_name)
+        .map_err(EncoderError::Safetensors)?;
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(part_rows.len())
+        .map_err(|_| EncoderError::Resource)?;
+    let mut row_cursor = 0_usize;
+    for &rows in part_rows {
+        let row_end = row_cursor.checked_add(rows).ok_or(EncoderError::Bound)?;
+        let w_start = row_cursor.checked_mul(cols).ok_or(EncoderError::Bound)?;
+        let w_end = row_end.checked_mul(cols).ok_or(EncoderError::Bound)?;
+        let w_slice = all_weights.get(w_start..w_end).ok_or(EncoderError::Shape)?;
+        let s_slice = all_scales
+            .get(row_cursor..row_end)
+            .ok_or(EncoderError::Shape)?;
+        let mut weights = Vec::new();
+        weights
+            .try_reserve_exact(w_slice.len())
+            .map_err(|_| EncoderError::Resource)?;
+        weights.extend_from_slice(w_slice);
+        let mut scales = Vec::new();
+        scales
+            .try_reserve_exact(s_slice.len())
+            .map_err(|_| EncoderError::Resource)?;
+        scales.extend_from_slice(s_slice);
+        let matrix = Q8Matrix::from_parts(weights, scales, rows, cols)?;
+        out.push(LinearLayer::Q8 { matrix, bias: None });
+        row_cursor = row_end;
+    }
+    Ok(out)
+}
+
+/// Move a `RedeyeBaseV1` `Q8Only` encoder directly out of a single-pass
+/// streamed [`OwnedShardSet`] without holding a duplicate raw safetensors
+/// buffer in RAM.
+///
+/// # Errors
+///
+/// Identical to [`load_redeye_base`].
+#[allow(
+    clippy::too_many_lines,
+    reason = "mirrors read_redeye_base field-for-field with zero-copy tensor moves"
+)]
+pub fn load_redeye_base_owned(
+    shards: &mut OwnedShardSet,
+    layout: &EncoderLayout,
+) -> Result<EncoderModel, BundleError> {
+    if layout.config.arch != EncoderArch::RedeyeBaseV1
+        || layout.mode != WeightLoadMode::Q8Only
+        || layout.linear_bias
+        || !layout.embedding_norm
+        || !layout.first_attn_norm
+    {
+        return Err(BundleError::Encoder(EncoderError::Shape));
+    }
+    layout.config.validate()?;
+    check_q8_pairs_owned(shards)?;
+    let c = &layout.config;
+    let (h, inter, hd) = (c.hidden_size, c.intermediate_size, c.head_dim);
+    let [embeddings_name, embedding_norm_name, final_norm_name] = REDEYE_BASE_TENSORS;
+    let embeddings = take_owned_embeddings(shards, embeddings_name, c.vocab_size, h)?;
+    let (embedding_norm, embedding_norm_bias) = take_owned_pair(shards, embedding_norm_name, h)?;
+
+    let mut layers = Vec::new();
+    layers
+        .try_reserve_exact(c.num_layers)
+        .map_err(|_| BundleError::Encoder(EncoderError::Resource))?;
+    let mut norms = Vec::new();
+    norms
+        .try_reserve_exact(c.num_layers)
+        .map_err(|_| BundleError::Encoder(EncoderError::Resource))?;
+    for l in 0..c.num_layers {
+        let (attn_norm, attn_norm_bias) = take_owned_pair(shards, &layer_name(l, "attn_norm")?, h)?;
+        let mut qkv =
+            take_owned_q8_fused(shards, &layer_name(l, "qkv")?, &[h, h, h], h)?.into_iter();
+        let (query, key, value) = (part(&mut qkv)?, part(&mut qkv)?, part(&mut qkv)?);
+        let (q_norm_weight, q_norm_bias) = take_owned_pair(shards, &layer_name(l, "q_norm")?, hd)?;
+        let (k_norm_weight, k_norm_bias) = take_owned_pair(shards, &layer_name(l, "k_norm")?, hd)?;
+        let output = take_owned_q8_linear(shards, &layer_name(l, "wo")?, h, h)?;
+        let (mlp_norm, mlp_norm_bias) = take_owned_pair(shards, &layer_name(l, "ffn_norm")?, h)?;
+        let mut wi =
+            take_owned_q8_fused(shards, &layer_name(l, "wi")?, &[inter, inter], h)?.into_iter();
+        let (gate, up) = (part(&mut wi)?, part(&mut wi)?);
+        let down = take_owned_q8_linear(shards, &layer_name(l, "wo_ffn")?, h, inter)?;
+        layers.push(EncoderLayer {
+            pre_attn_norm: Some(attn_norm),
+            query,
+            key,
+            value,
+            output,
+            mlp_norm,
+            gate,
+            up,
+            down,
+        });
+        norms.push(RedeyeBaseLayerNorms {
+            attn_norm_bias,
+            mlp_norm_bias,
+            q_norm_weight,
+            q_norm_bias,
+            k_norm_weight,
+            k_norm_bias,
+        });
+    }
+    let (final_norm, final_norm_bias) = take_owned_pair(shards, final_norm_name, h)?;
+    let mut model = EncoderModel::new_redeye_base(
+        c.clone(),
+        EncoderWeights {
+            embeddings,
+            embedding_norm: Some(embedding_norm),
+            layers,
+            final_norm,
+        },
+        RedeyeBaseNorms {
+            embedding_norm_bias,
+            layers: norms,
+            final_norm_bias,
+        },
+    )?;
+    if shards.tensor(LAYER_TAP_WEIGHTS_TENSOR).is_some() {
+        let tap_weights = take_owned_vector(shards, LAYER_TAP_WEIGHTS_TENSOR, c.num_layers)?;
+        model = model.with_layer_tap_weights(tap_weights)?;
+    }
+    let has_spec = shards.tensor(LOOP_SPEC_TENSOR).is_some();
+    let has_emb = shards.tensor(LOOP_STEP_EMB_TENSOR).is_some();
+    let has_gate = shards.tensor(LOOP_ANCHOR_GATE_TENSOR).is_some();
+    if has_spec || has_emb || has_gate {
+        if !(has_spec && has_emb && has_gate) {
+            return Err(BundleError::Encoder(EncoderError::Shape));
+        }
+        let spec = take_owned_vector(shards, LOOP_SPEC_TENSOR, 4)?;
+        let &[ls, le, def_l, max_l] = spec
+            .first_chunk::<4>()
+            .ok_or(BundleError::Encoder(EncoderError::Shape))?;
+        let loop_start = parse_exact_small_usize(ls, c.num_layers)?;
+        let loop_end = parse_exact_small_usize(le, c.num_layers)?;
+        let max_loops = parse_exact_small_usize(max_l, MAX_RECURRENT_LOOPS)?;
+        let default_loops = parse_exact_small_usize(def_l, max_loops)?;
+        if max_loops == 0 || default_loops == 0 {
+            return Err(BundleError::Encoder(EncoderError::Shape));
+        }
+        let step_emb = take_owned_embeddings(shards, LOOP_STEP_EMB_TENSOR, max_loops, h)?;
+        let anchor_gate = take_owned_vector(shards, LOOP_ANCHOR_GATE_TENSOR, h)?;
+        model = model.with_loop_config(LoopConfig {
+            loop_start,
+            loop_end,
+            default_loops,
+            max_loops,
+            step_emb,
+            anchor_gate,
+        })?;
+    }
+    let unread = shards.remaining_unread();
+    if unread != 0 {
+        let held = shards.len();
+        return Err(BundleError::UnreadTensors {
+            held,
+            read: held.saturating_sub(unread),
+        });
+    }
     Ok(model)
 }
 

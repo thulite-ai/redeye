@@ -854,6 +854,342 @@ impl<'a> ShardSet<'a> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Single-pass streaming safetensors reader (zero duplicate shard buffer).
+// ---------------------------------------------------------------------------
+
+/// Streaming chunk size for sequential safetensors reads (64 KiB, divisible by
+/// every element width: 4, 2, and 1 bytes).
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Error returned by a [`ShardSource`] when an underlying read fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShardReadError;
+
+/// A sequential byte source with a declared length, for single-pass streaming
+/// safetensors admission without buffering whole weight shards in RAM.
+pub trait ShardSource {
+    /// Declared total length of the shard in bytes.
+    fn len(&self) -> u64;
+
+    /// Whether the declared length is zero.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Read up to `buf.len()` bytes into `buf`, returning `Ok(0)` at EOF or
+    /// `Err(ShardReadError)` on I/O failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShardReadError`] on underlying read failure.
+    fn read_chunk(&mut self, buf: &mut [u8]) -> core::result::Result<usize, ShardReadError>;
+}
+
+impl ShardSource for &[u8] {
+    fn len(&self) -> u64 {
+        u64::try_from(<[u8]>::len(self)).unwrap_or(u64::MAX)
+    }
+
+    fn read_chunk(&mut self, buf: &mut [u8]) -> core::result::Result<usize, ShardReadError> {
+        let take = <[u8]>::len(self).min(buf.len());
+        let (head, rest) = self.split_at(take);
+        if let Some(slot) = buf.get_mut(..take) {
+            slot.copy_from_slice(head);
+        }
+        *self = rest;
+        Ok(take)
+    }
+}
+
+/// Decoded payload of a single streamed tensor, held directly in its final
+/// element representation so the model loader moves it with zero duplicate copy.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OwnedTensorData {
+    /// Binary32 elements (`F32` or widened `BF16`), already verified finite.
+    F32(Vec<f32>),
+    /// Two's-complement 8-bit integer elements (`I8`).
+    I8(Vec<i8>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct OwnedEntry {
+    name: String,
+    dtype: Dtype,
+    shape: Vec<usize>,
+    shard: usize,
+    data: Option<OwnedTensorData>,
+}
+
+/// Read exactly `buf.len()` bytes from `source`, handling short reads.
+fn read_exact_source<S: ShardSource>(source: &mut S, mut buf: &mut [u8]) -> Result<()> {
+    while !buf.is_empty() {
+        let n = source
+            .read_chunk(buf)
+            .map_err(|ShardReadError| SafetensorsError::Truncated)?;
+        if n == 0 || n > buf.len() {
+            return Err(SafetensorsError::Truncated);
+        }
+        let (_, rest) = buf.split_at_mut(n);
+        buf = rest;
+    }
+    Ok(())
+}
+
+/// Stream one `F32`, `BF16`, or `I8` tensor payload of `byte_len` bytes using
+/// the reusable `scratch` buffer (whose length must be a non-zero multiple of 4).
+fn stream_tensor_data<S: ShardSource>(
+    source: &mut S,
+    dtype: Dtype,
+    byte_len: usize,
+    scratch: &mut [u8],
+) -> Result<OwnedTensorData> {
+    let elem_bytes = dtype.bytes();
+    let elements = byte_len.checked_div(elem_bytes).unwrap_or(0);
+    match dtype {
+        Dtype::F32 => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(elements)
+                .map_err(|_| SafetensorsError::Resource)?;
+            let mut rem = byte_len;
+            while rem > 0 {
+                let take = rem.min(scratch.len());
+                let buf = scratch.get_mut(..take).ok_or(SafetensorsError::Resource)?;
+                read_exact_source(source, buf)?;
+                for chunk in buf.as_chunks::<4>().0 {
+                    let v = f32::from_le_bytes(*chunk);
+                    if !v.is_finite() {
+                        return Err(SafetensorsError::Nonfinite { index: out.len() });
+                    }
+                    out.push(v);
+                }
+                rem = rem.saturating_sub(take);
+            }
+            Ok(OwnedTensorData::F32(out))
+        }
+        Dtype::Bf16 => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(elements)
+                .map_err(|_| SafetensorsError::Resource)?;
+            let mut rem = byte_len;
+            while rem > 0 {
+                let take = rem.min(scratch.len());
+                let buf = scratch.get_mut(..take).ok_or(SafetensorsError::Resource)?;
+                read_exact_source(source, buf)?;
+                for chunk in buf.as_chunks::<2>().0 {
+                    let v = Bf16::from_bits(u16::from_le_bytes(*chunk)).to_f32();
+                    if !v.is_finite() {
+                        return Err(SafetensorsError::Nonfinite { index: out.len() });
+                    }
+                    out.push(v);
+                }
+                rem = rem.saturating_sub(take);
+            }
+            Ok(OwnedTensorData::F32(out))
+        }
+        Dtype::I8 => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(elements)
+                .map_err(|_| SafetensorsError::Resource)?;
+            let mut rem = byte_len;
+            while rem > 0 {
+                let take = rem.min(scratch.len());
+                let buf = scratch.get_mut(..take).ok_or(SafetensorsError::Resource)?;
+                read_exact_source(source, buf)?;
+                out.extend(buf.iter().map(|b| i8::from_le_bytes([*b])));
+                rem = rem.saturating_sub(take);
+            }
+            Ok(OwnedTensorData::I8(out))
+        }
+    }
+}
+
+/// A streamed, owned checkpoint whose tensors are decoded once in sequential
+/// file order and moved out by the model loader (`take_f32` / `take_i8`)
+/// without holding a duplicate raw shard buffer in RAM.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnedShardSet {
+    shards: usize,
+    entries: Vec<OwnedEntry>,
+}
+
+impl OwnedShardSet {
+    /// Parse and stream one to `SAFETENSORS_SHARDS_MAX` sequential sources in
+    /// a single pass, enforcing every invariant of [`ShardSet::parse`] plus
+    /// exact EOF (`TrailingBytes` if a source yields bytes past `len()`).
+    ///
+    /// # Errors
+    ///
+    /// As [`ShardSet::parse`], plus `Nonfinite { index }` for any NaN or
+    /// infinite `F32`/`BF16` element read while streaming.
+    pub fn parse_streaming<S: ShardSource>(sources: &mut [S]) -> Result<OwnedShardSet> {
+        if sources.is_empty() || sources.len() > SAFETENSORS_SHARDS_MAX {
+            return Err(SafetensorsError::ShardCount);
+        }
+        let mut scratch = Vec::new();
+        scratch
+            .try_reserve_exact(STREAM_CHUNK_BYTES)
+            .map_err(|_| SafetensorsError::Resource)?;
+        scratch.resize(STREAM_CHUNK_BYTES, 0);
+
+        let mut all_entries: Vec<OwnedEntry> = Vec::new();
+        for (shard, source) in sources.iter_mut().enumerate() {
+            let total_len =
+                usize::try_from(source.len()).map_err(|_| SafetensorsError::OutOfBounds)?;
+            let mut len_buf = [0_u8; LENGTH_BYTES];
+            read_exact_source(source, &mut len_buf)?;
+            let declared = u64::from_le_bytes(len_buf);
+            let header_len =
+                usize::try_from(declared).map_err(|_| SafetensorsError::HeaderLength)?;
+            if header_len == 0 || header_len > SAFETENSORS_HEADER_BYTES_MAX {
+                return Err(SafetensorsError::HeaderLength);
+            }
+            let body_len = total_len
+                .checked_sub(LENGTH_BYTES)
+                .and_then(|rest| rest.checked_sub(header_len))
+                .ok_or(SafetensorsError::Truncated)?;
+
+            let mut header_bytes = Vec::new();
+            header_bytes
+                .try_reserve_exact(header_len)
+                .map_err(|_| SafetensorsError::Resource)?;
+            header_bytes.resize(header_len, 0);
+            read_exact_source(source, &mut header_bytes)?;
+
+            let mut entries = parse_header(&header_bytes, shard)?;
+            drop(header_bytes);
+            if all_entries.len().saturating_add(entries.len()) > SAFETENSORS_TENSORS_MAX {
+                return Err(SafetensorsError::TooManyTensors);
+            }
+            for e in &entries {
+                check_entry(e, body_len)?;
+            }
+            check_spans(&entries, body_len)?;
+
+            // Stream tensor payloads in ascending file-offset order (`0..body_len`).
+            entries.sort_unstable_by_key(|e| (e.start, e.end));
+            all_entries
+                .try_reserve(entries.len())
+                .map_err(|_| SafetensorsError::Resource)?;
+            for e in entries {
+                let byte_len = e
+                    .end
+                    .checked_sub(e.start)
+                    .ok_or(SafetensorsError::Offsets)?;
+                let data = stream_tensor_data(source, e.dtype, byte_len, &mut scratch)?;
+                all_entries.push(OwnedEntry {
+                    name: e.name,
+                    dtype: e.dtype,
+                    shape: e.shape,
+                    shard: e.shard,
+                    data: Some(data),
+                });
+            }
+            // Refuse any unexpected bytes beyond the declared length.
+            let mut probe = [0_u8; 1];
+            match source.read_chunk(&mut probe) {
+                Ok(0) => {}
+                Ok(_) => return Err(SafetensorsError::TrailingBytes),
+                Err(ShardReadError) => return Err(SafetensorsError::Truncated),
+            }
+        }
+        all_entries.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.shard.cmp(&b.shard)));
+        for w in all_entries.windows(2) {
+            if let [a, b] = w
+                && a.name == b.name
+            {
+                return Err(SafetensorsError::DuplicateTensor {
+                    first_shard: a.shard.min(b.shard),
+                    second_shard: a.shard.max(b.shard),
+                });
+            }
+        }
+        Ok(OwnedShardSet {
+            shards: sources.len(),
+            entries: all_entries,
+        })
+    }
+
+    /// Number of shard files streamed.
+    #[must_use]
+    pub fn shards(&self) -> usize {
+        self.shards
+    }
+
+    /// Total tensors declared across all shards.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no shard declares any tensor.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Tensor names in ascending order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|e| e.name.as_str())
+    }
+
+    fn index(&self, name: &str) -> Option<usize> {
+        self.entries
+            .binary_search_by(|e| e.name.as_str().cmp(name))
+            .ok()
+    }
+
+    /// Tensor dtype, shape, and remaining payload (if not yet taken).
+    #[must_use]
+    pub fn tensor(&self, name: &str) -> Option<(Dtype, &[usize], Option<&OwnedTensorData>)> {
+        let idx = self.index(name)?;
+        let e = self.entries.get(idx)?;
+        Some((e.dtype, e.shape.as_slice(), e.data.as_ref()))
+    }
+
+    /// Move out a binary32 tensor (`F32` or `BF16`) without copying.
+    ///
+    /// # Errors
+    ///
+    /// `Missing` if absent or already consumed; `WrongDtype` for `I8`.
+    pub fn take_f32(&mut self, name: &str) -> Result<Vec<f32>> {
+        let idx = self.index(name).ok_or(SafetensorsError::Missing)?;
+        let e = self.entries.get_mut(idx).ok_or(SafetensorsError::Missing)?;
+        if e.dtype == Dtype::I8 {
+            return Err(SafetensorsError::WrongDtype);
+        }
+        match e.data.take() {
+            Some(OwnedTensorData::F32(v)) => Ok(v),
+            Some(OwnedTensorData::I8(_)) => Err(SafetensorsError::WrongDtype),
+            None => Err(SafetensorsError::Missing),
+        }
+    }
+
+    /// Move out an `I8` tensor without copying.
+    ///
+    /// # Errors
+    ///
+    /// `Missing` if absent or already consumed; `WrongDtype` unless `I8`.
+    pub fn take_i8(&mut self, name: &str) -> Result<Vec<i8>> {
+        let idx = self.index(name).ok_or(SafetensorsError::Missing)?;
+        let e = self.entries.get_mut(idx).ok_or(SafetensorsError::Missing)?;
+        if e.dtype != Dtype::I8 {
+            return Err(SafetensorsError::WrongDtype);
+        }
+        match e.data.take() {
+            Some(OwnedTensorData::I8(v)) => Ok(v),
+            Some(OwnedTensorData::F32(_)) => Err(SafetensorsError::WrongDtype),
+            None => Err(SafetensorsError::Missing),
+        }
+    }
+
+    /// Number of tensors whose payload has not yet been taken.
+    #[must_use]
+    pub fn remaining_unread(&self) -> usize {
+        self.entries.iter().filter(|e| e.data.is_some()).count()
+    }
+}
+
 /// One tensor to write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TensorSpec<'t> {
