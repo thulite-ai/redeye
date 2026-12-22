@@ -28,6 +28,7 @@ mod kit;
 mod kit_seal;
 mod manifest;
 mod mcp_proxy;
+mod onboard;
 mod packs;
 mod policy;
 mod policy_prove;
@@ -136,6 +137,8 @@ commands:
   audit         Verify tamper-evident BLAKE3 hash-chained audit logs (v3)
   watch         Live zero-text Thulite cyber-defense cockpit over audit logs
   receipt       Verify zero-text, zero-float 0-ULP decision receipts
+  doctor        Inspect SIMD backend, installed kits, daemon health, and hooks
+  demo          Run 4 offline firewall scenarios locally (kit or --no-model)
   help          Show help for redeye or a subcommand
 
 flags:
@@ -326,6 +329,18 @@ fn run(args: &[String]) -> Exit {
         "watch" => cmd_watch(rest),
         "receipt" => cmd_receipt(rest),
         "explain-flow" => cmd_explain_flow(rest),
+        "doctor" => match onboard::cmd_doctor(rest) {
+            onboard::OnboardOutcome::Clean => Exit::Clean,
+            onboard::OnboardOutcome::Refused(Some(e)) => refuse_err(&e),
+            onboard::OnboardOutcome::Refused(None) => Exit::Refused,
+            onboard::OnboardOutcome::Usage(e) => usage_err(&e),
+        },
+        "demo" => match onboard::cmd_demo(rest) {
+            onboard::OnboardOutcome::Clean => Exit::Clean,
+            onboard::OnboardOutcome::Refused(Some(e)) => refuse_err(&e),
+            onboard::OnboardOutcome::Refused(None) => Exit::Refused,
+            onboard::OnboardOutcome::Usage(e) => usage_err(&e),
+        },
         _ => {
             let _ = write!(io::stderr().lock(), "{USAGE}");
             Exit::Usage

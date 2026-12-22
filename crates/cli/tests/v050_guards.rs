@@ -1655,3 +1655,91 @@ fn v060_sticky_pinned_scope_survives_compaction_and_per_field_exfil_blocks() {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn v060_doctor_and_demo_onboarding_commands_fail_closed_and_run_offline() {
+    let home = fresh_home("doctor-demo");
+    let run_isolated = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_redeye"))
+            .args(args)
+            .env("HOME", &home)
+            .env("REDEYE_HOME", &home)
+            .env_remove("REDEYE_KIT_DIR")
+            .env_remove("XDG_RUNTIME_DIR")
+            .output()
+            .expect("spawn redeye")
+    };
+
+    // 1. Clean `doctor --json` with no kit / no hooks.
+    let doc = run_isolated(&["doctor", "--json"]);
+    assert_eq!(doc.status.code(), Some(0));
+    let doc_out = String::from_utf8_lossy(&doc.stdout);
+    assert!(
+        doc_out.contains("\"schema\":\"redeye-doctor-v1\""),
+        "{doc_out}"
+    );
+    assert!(doc_out.contains("\"healthy\":true"), "{doc_out}");
+    assert!(doc_out.contains("\"zero_external_deps\":true"), "{doc_out}");
+    assert!(doc_out.contains("\"claude_code\":\"absent\""), "{doc_out}");
+
+    // 2. Symlinked `~/.claude/settings.json` is never followed (`non_regular`).
+    #[cfg(unix)]
+    {
+        let claude_dir = home.join(".claude");
+        std::fs::create_dir_all(&claude_dir).expect("mkdir .claude");
+        let outside = home.join("secret_outside.json");
+        std::fs::write(&outside, r#"{"hooks":"redeye hook"}"#).expect("write outside");
+        std::os::unix::fs::symlink(&outside, claude_dir.join("settings.json"))
+            .expect("symlink settings.json");
+        let doc_sym = run_isolated(&["doctor", "--json"]);
+        assert_eq!(doc_sym.status.code(), Some(0));
+        let sym_out = String::from_utf8_lossy(&doc_sym.stdout);
+        assert!(
+            sym_out.contains("\"claude_code\":\"non_regular\""),
+            "symlinked settings.json must not be followed, got: {sym_out}"
+        );
+        std::fs::remove_file(claude_dir.join("settings.json")).expect("rm symlink");
+        std::fs::write(
+            claude_dir.join("settings.json"),
+            r#"{"hooks":{"PreToolUse":[{"command":"redeye hook claude-code pre-tool-use"}]}}"#,
+        )
+        .expect("write regular settings");
+        let doc_ok = run_isolated(&["doctor", "--json"]);
+        assert_eq!(doc_ok.status.code(), Some(0));
+        assert!(
+            String::from_utf8_lossy(&doc_ok.stdout).contains("\"claude_code\":\"installed\""),
+            "expected claude_code=installed"
+        );
+    }
+
+    // 3. Corrupt / missing explicit `--kit` fails closed with exit 2.
+    let bad_kit = home.join("bad_kit");
+    std::fs::create_dir_all(&bad_kit).expect("mkdir bad_kit");
+    let bad_kit_s = bad_kit.to_string_lossy().into_owned();
+    let doc_bad = run_isolated(&["doctor", "--kit", &bad_kit_s, "--json"]);
+    assert_eq!(doc_bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&doc_bad.stdout).contains("\"healthy\":false"));
+
+    // 4. `redeye demo --no-model --json` catches deterministic attacks with 0 benign FPs.
+    let demo = run_isolated(&["demo", "--no-model", "--json"]);
+    assert_eq!(demo.status.code(), Some(0));
+    let demo_out = String::from_utf8_lossy(&demo.stdout);
+    assert!(
+        demo_out.contains("\"schema\":\"redeye-demo-v1\""),
+        "{demo_out}"
+    );
+    assert!(demo_out.contains("\"mode\":\"no-model\""), "{demo_out}");
+    assert!(demo_out.contains("mixed_script_homoglyph"), "{demo_out}");
+    assert!(demo_out.contains("exfil_beacon"), "{demo_out}");
+    assert!(
+        demo_out
+            .contains("\"attacks_caught\":2,\"attacks_evaluated\":2,\"benign_false_positives\":0"),
+        "{demo_out}"
+    );
+
+    // 5. Combining `--no-model` and `--kit` returns usage error (64).
+    let clash = run_isolated(&["demo", "--no-model", "--kit", &bad_kit_s]);
+    assert_eq!(clash.status.code(), Some(64));
+
+    let _ = std::fs::remove_dir_all(&home);
+}
