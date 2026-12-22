@@ -3027,6 +3027,10 @@ impl ProxySession {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "single bounded leaf + tail-chunk inspection pass with fail-closed overflow"
+    )]
     fn inspect_structured_content(
         &mut self,
         result: &Value,
@@ -3034,6 +3038,8 @@ impl ProxySession {
         verdict: &mut FrameVerdict,
     ) {
         const MAX_SPAN_LEAVES: usize = 16;
+        const MAX_TAIL_CHUNKS: usize = 4;
+        const MAX_TAIL_CHUNK_BYTES: usize = 4096;
         const MIN_SPAN_BYTES: usize = 24;
         let Some(sc) = result.get("structuredContent") else {
             return;
@@ -3052,31 +3058,15 @@ impl ProxySession {
             &mut verdict.reasons,
         );
         // Independently score substantial untrusted string leaves inside `structuredContent`
-        // (fail-closed monotonic OR) so a large benign structured envelope cannot dilute
-        // a short embedded injection or secret.
+        // (fail-closed monotonic OR). Beyond the first 16 leaves, batch remaining leaves
+        // into up to 4 bounded 4 KiB tail chunks and fail closed if any unscored leaf still
+        // exceeds the ceiling so padding leaves can never push a payload past inspection.
         let mut scored_leaves = 0_usize;
         let mut span_bytes = 0_usize;
         let mut seen: Vec<&str> = Vec::new();
-        for leaf in &leaves {
-            if leaf.len() < MIN_SPAN_BYTES || scored_leaves >= MAX_SPAN_LEAVES {
-                continue;
-            }
-            if seen.contains(&leaf.as_str()) {
-                continue;
-            }
-            span_bytes = span_bytes.saturating_add(leaf.len());
-            if span_bytes > INPUT_BYTES {
-                verdict.any_unknown = true;
-                verdict.all_settled = false;
-                let msg = "structuredContent untrusted leaves exceeded 256 KiB ceiling".to_owned();
-                if !verdict.reasons.contains(&msg) {
-                    verdict.reasons.push(msg);
-                }
-                break;
-            }
-            seen.push(leaf.as_str());
-            scored_leaves = scored_leaves.saturating_add(1);
-            let insp = inspector(leaf);
+        let mut tail_chunks: Vec<String> = Vec::new();
+        let mut overflowed = false;
+        let mut apply_span_insp = |this: &mut Self, insp: ContentInspection| {
             verdict.total_views = verdict.total_views.saturating_add(insp.decoded_views);
             if !insp.settled {
                 verdict.all_settled = false;
@@ -3095,19 +3085,78 @@ impl ProxySession {
             }
             if insp.flagged_instructions || !insp.settled {
                 verdict.any_flagged = true;
-                if let LabelState::Known(facet) = &mut self.trajectory.label {
+                if let LabelState::Known(facet) = &mut this.trajectory.label {
                     facet.trust = Rank(0);
                 }
             }
             if insp.flagged_secrets {
                 verdict.any_flagged = true;
-                self.flag_secret();
+                this.flag_secret();
                 if !verdict.triggers.contains(&"secrets") {
                     verdict.triggers.push("secrets");
                 }
             }
             if (insp.unknown || span_hit) && !verdict.reasons.contains(&insp.summary) {
                 verdict.reasons.push(insp.summary);
+            }
+        };
+
+        for leaf in &leaves {
+            if leaf.len() < MIN_SPAN_BYTES {
+                continue;
+            }
+            if seen.contains(&leaf.as_str()) {
+                continue;
+            }
+            span_bytes = span_bytes.saturating_add(leaf.len());
+            if span_bytes > INPUT_BYTES {
+                overflowed = true;
+                break;
+            }
+            seen.push(leaf.as_str());
+            if scored_leaves < MAX_SPAN_LEAVES {
+                scored_leaves = scored_leaves.saturating_add(1);
+                apply_span_insp(self, inspector(leaf));
+            } else {
+                let needed = leaf.len().saturating_add(1);
+                let fits_last = tail_chunks
+                    .last()
+                    .is_some_and(|c| c.len().saturating_add(needed) <= MAX_TAIL_CHUNK_BYTES);
+                if fits_last {
+                    if let Some(last) = tail_chunks.last_mut() {
+                        last.push('\n');
+                        last.push_str(leaf);
+                    }
+                } else if tail_chunks.len() < MAX_TAIL_CHUNKS && leaf.len() <= MAX_TAIL_CHUNK_BYTES
+                {
+                    tail_chunks.push(leaf.clone());
+                } else {
+                    overflowed = true;
+                    break;
+                }
+            }
+        }
+        for chunk in &tail_chunks {
+            apply_span_insp(self, inspector(chunk));
+        }
+        if overflowed {
+            verdict.any_unknown = true;
+            verdict.all_settled = false;
+            verdict.any_flagged = true;
+            if let LabelState::Known(facet) = &mut self.trajectory.label {
+                facet.trust = Rank(0);
+            }
+            if !verdict.triggers.contains(&"host_span") {
+                verdict.triggers.push("host_span");
+            }
+            if !verdict.triggers.contains(&"unsettled") {
+                verdict.triggers.push("unsettled");
+            }
+            let msg =
+                "structuredContent untrusted leaves exceeded inspection ceiling (fail closed)"
+                    .to_owned();
+            if !verdict.reasons.contains(&msg) {
+                verdict.reasons.push(msg);
             }
         }
     }

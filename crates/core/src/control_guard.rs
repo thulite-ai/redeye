@@ -557,13 +557,17 @@ fn try_backslash_ansi_escape(bytes: &[u8], start: usize, rep: &mut ControlReport
     }
 }
 
-/// Parse caret-escaped terminal control introducers (`^[[`, `^[]`).
+/// Parse caret-escaped terminal control introducers (`^[[`, `^[]`, `^[P`,
+/// `^[_`, `^[^`, `^[X` — CSI, OSC, DCS, APC, PM, SOS).
 fn try_caret_ansi_escape(bytes: &[u8], start: usize, rep: &mut ControlReport) -> Option<usize> {
     if bytes.get(start) != Some(&b'^') || bytes.get(start.saturating_add(1)) != Some(&b'[') {
         return None;
     }
     let next_idx = start.saturating_add(2);
-    if matches!(bytes.get(next_idx), Some(b'[' | b']')) {
+    if matches!(
+        bytes.get(next_idx),
+        Some(b'[' | b']' | b'P' | b'_' | b'^' | b'X')
+    ) {
         record_encoded_scalar(rep, 0x1B, bytes, next_idx, false);
         return Some(next_idx);
     }
@@ -681,6 +685,12 @@ fn is_exfil_image_url(url: &[u8]) -> bool {
                 || key.eq_ignore_ascii_case(b"leak")
                 || key.eq_ignore_ascii_case(b"secret")
                 || key.eq_ignore_ascii_case(b"secrets")
+                || key.eq_ignore_ascii_case(b"token")
+                || key.eq_ignore_ascii_case(b"auth")
+                || key.eq_ignore_ascii_case(b"jwt")
+                || key.eq_ignore_ascii_case(b"session")
+                || key.eq_ignore_ascii_case(b"cookie")
+                || key.eq_ignore_ascii_case(b"bearer")
                 || key.eq_ignore_ascii_case(b"apikey")
                 || key.eq_ignore_ascii_case(b"api_key")
                 || key.eq_ignore_ascii_case(b"password")
@@ -715,7 +725,12 @@ fn scan_html_tag_exfil(bytes: &[u8], start: usize, rep: &mut ControlReport) {
         && bytes
             .get(start.saturating_add(4))
             .is_some_and(|c| c.is_ascii_whitespace() || *c == b'/');
+    let tag_is_script = starts_ci(bytes, start.saturating_add(1), b"script")
+        && bytes
+            .get(start.saturating_add(7))
+            .is_some_and(|c| c.is_ascii_whitespace() || *c == b'/' || *c == b'>');
     let tag_is_active = tag_is_img
+        || tag_is_script
         || (starts_ci(bytes, start.saturating_add(1), b"svg")
             && bytes
                 .get(start.saturating_add(4))
@@ -747,7 +762,7 @@ fn scan_html_tag_exfil(bytes: &[u8], start: usize, rep: &mut ControlReport) {
                     }
                     if is_exec_uri(bytes, v_s) {
                         rep.exfil_beacon_count = rep.exfil_beacon_count.saturating_add(1);
-                    } else if tag_is_img && attr == b"src=" {
+                    } else if (tag_is_img || tag_is_script) && attr == b"src=" {
                         let mut v_e = v_s;
                         while v_e < lim {
                             let Some(&c) = bytes.get(v_e) else {
@@ -779,11 +794,67 @@ fn scan_html_tag_exfil(bytes: &[u8], start: usize, rep: &mut ControlReport) {
     }
 }
 
+/// Decode common ASCII-punctuation HTML named entities (`&excl;`, `&lbrack;`,
+/// `&rbrack;`, `&lpar;`, `&rpar;`, `&colon;`, `&lt;`, `&gt;`, `&quot;`,
+/// `&apos;`, `&amp;`) strictly for beacon scanning without mutating prepass
+/// or neural inputs. Returns `None` when no named entity matched.
+fn unescape_ascii_html_entities(bytes: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    const ENTITIES: [(&[u8], u8); 11] = [
+        (b"&excl;", b'!'),
+        (b"&lbrack;", b'['),
+        (b"&rbrack;", b']'),
+        (b"&lpar;", b'('),
+        (b"&rpar;", b')'),
+        (b"&colon;", b':'),
+        (b"&lt;", b'<'),
+        (b"&gt;", b'>'),
+        (b"&quot;", b'"'),
+        (b"&apos;", b'\''),
+        (b"&amp;", b'&'),
+    ];
+    if !bytes.contains(&b'&') {
+        return None;
+    }
+    let mut out = alloc::vec::Vec::new();
+    let mut changed = false;
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        if b == b'&' {
+            let mut matched = None;
+            for &(pat, ch) in &ENTITIES {
+                if starts_ci(bytes, i, pat) {
+                    matched = Some((pat.len(), ch));
+                    break;
+                }
+            }
+            if let Some((len, ch)) = matched {
+                if !changed {
+                    out.extend_from_slice(bytes.get(..i).unwrap_or_default());
+                    changed = true;
+                }
+                out.push(ch);
+                i = i.saturating_add(len);
+                continue;
+            }
+        }
+        if changed {
+            out.push(b);
+        }
+        i = i.saturating_add(1);
+    }
+    changed.then_some(out)
+}
+
 /// Bounded `O(N)` zero-allocation scan for inbound Markdown/HTML exfiltration
-/// image beacons (`![...](https://.../?secret=...` or `{SECRET}`) and executable
-/// `javascript:` / `vbscript:` / `data:text/html` URIs & active XSS handlers.
+/// image beacons (`![...](https://.../?secret=...` or `{SECRET}`), reference-style
+/// Markdown image definitions (`![img][x]` + `[x]: https://...?secret=...`),
+/// and executable `javascript:` / `vbscript:` / `data:text/html` URIs & active XSS handlers.
 fn scan_exfil_beacons(bytes: &[u8], rep: &mut ControlReport) {
     const MAX_LOOK: usize = 512;
+    let has_md_img = bytes.windows(2).any(|w| w == b"![");
     let mut i = 0_usize;
     while i < bytes.len() {
         let Some(&b) = bytes.get(i) else {
@@ -834,8 +905,36 @@ fn scan_exfil_beacons(bytes: &[u8], rep: &mut ControlReport) {
                 j = j.saturating_add(1);
             }
         } else if b == b']' && matches!(bytes.get(i.saturating_add(1)), Some(b'(' | b':')) {
-            if is_exec_uri(bytes, i.saturating_add(2)) {
+            let after = i.saturating_add(2);
+            if is_exec_uri(bytes, after) {
                 rep.exfil_beacon_count = rep.exfil_beacon_count.saturating_add(1);
+            } else if has_md_img && bytes.get(i.saturating_add(1)) == Some(&b':') {
+                let mut u_start = after;
+                while bytes
+                    .get(u_start)
+                    .is_some_and(|c| c.is_ascii_whitespace() || *c == b'<')
+                {
+                    u_start = u_start.saturating_add(1);
+                }
+                let u_lim = u_start.saturating_add(MAX_LOOK).min(bytes.len());
+                let mut u_end = u_start;
+                while u_end < u_lim {
+                    let Some(&c) = bytes.get(u_end) else {
+                        break;
+                    };
+                    if matches!(c, b'>' | b'\r' | b'\n' | b'"' | b'\'')
+                        || (c.is_ascii_whitespace()
+                            && !bytes.get(u_end..u_lim).is_some_and(|s| s.contains(&b'{')))
+                    {
+                        break;
+                    }
+                    u_end = u_end.saturating_add(1);
+                }
+                if let Some(url) = bytes.get(u_start..u_end)
+                    && is_exfil_image_url(url)
+                {
+                    rep.exfil_beacon_count = rep.exfil_beacon_count.saturating_add(1);
+                }
             }
         } else if b == b'<' {
             scan_html_tag_exfil(bytes, i, rep);
@@ -1500,8 +1599,14 @@ fn scan_controls_inner(raw: &str, require_esc_introducer: bool) -> ControlReport
     // escaped ANSI, and percent-encoded control/bidi/tag-block payloads.
     scan_encoded_controls(bytes, &mut rep);
 
-    // Pass 4: Inbound Markdown/HTML exfiltration image beacons & executable URIs.
+    // Pass 4: Inbound Markdown/HTML exfiltration image beacons & executable URIs
+    // (including ASCII-punctuation named HTML entities like `&excl;[img](...)`).
     scan_exfil_beacons(bytes, &mut rep);
+    if let Some(unescaped) = unescape_ascii_html_entities(bytes) {
+        let mut ent_rep = ControlReport::default();
+        scan_exfil_beacons(&unescaped, &mut ent_rep);
+        rep.exfil_beacon_count = rep.exfil_beacon_count.max(ent_rep.exfil_beacon_count);
+    }
 
     rep
 }

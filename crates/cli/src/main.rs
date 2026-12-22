@@ -3200,12 +3200,27 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             // Reset per-turn sanitizer counter atomically under the session
             // lock while preserving cumulative session trust/audience narrowing
             // and monotonically pinning any operator `--allowed-scope` globs.
-            if let Ok(ir) = load_hook_policy(policy_path) {
-                let _ = hook::PersistedFlow::with_locked(session_id, &ir, strict, |flow| {
-                    flow.sanitize.sanitized_calls_used = 0;
-                    flow.pin_scopes_monotonic(&allowed_scope_args);
-                    Ok(((), true))
-                });
+            match load_hook_policy(policy_path) {
+                Ok(ir) => {
+                    if let Err(e) =
+                        hook::PersistedFlow::with_locked(session_id, &ir, strict, |flow| {
+                            flow.sanitize.sanitized_calls_used = 0;
+                            flow.pin_scopes_monotonic(&allowed_scope_args);
+                            Ok(((), true))
+                        })
+                    {
+                        let _ = writeln!(io::stderr().lock(), "redeye: user-prompt-submit {e}");
+                        if strict || !allowed_scope_args.is_empty() {
+                            return Exit::Refused;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(io::stderr().lock(), "redeye: user-prompt-submit {e}");
+                    if strict || !allowed_scope_args.is_empty() {
+                        return Exit::Refused;
+                    }
+                }
             }
             Exit::Clean
         }
@@ -3918,33 +3933,18 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                             return Exit::Clean;
                         }
                     };
-                // Automatic per-field untrusted-span scoring (fail-closed monotonic OR)
-                // so a large benign structured response cannot dilute a short embedded payload.
+                // Automatic per-field untrusted-span scoring (fail-closed monotonic OR).
+                // Beyond 16 leaves, batch remaining >=24-byte leaves into up to 4 bounded
+                // 4 KiB tail chunks and fail closed if any leaf still exceeds the ceiling.
+                let max_tail_chunks = 4_usize;
+                let max_tail_chunk_bytes = 4096_usize;
                 let mut leaf_count = 0_usize;
                 let mut leaf_bytes = 0_usize;
                 let mut seen_leaves: Vec<&str> = Vec::new();
-                for leaf in &response_leaves {
-                    if leaf == &text || leaf.len() < 24 || leaf_count >= 16 {
-                        continue;
-                    }
-                    if seen_leaves.contains(&leaf.as_str()) {
-                        continue;
-                    }
-                    leaf_bytes = leaf_bytes.saturating_add(leaf.len());
-                    if leaf_bytes > INPUT_BYTES {
-                        f_inst = true;
-                        if !trigs.contains(&"host_span") {
-                            trigs.push("host_span");
-                        }
-                        if !trigs.contains(&"unsettled") {
-                            trigs.push("unsettled");
-                        }
-                        r_detail.push_str("; untrusted fields exceeded 256 KiB ceiling");
-                        break;
-                    }
-                    seen_leaves.push(leaf.as_str());
-                    leaf_count = leaf_count.saturating_add(1);
-                    if let Ok(ls) = loaded.score(saved_task.as_deref(), leaf, active_profile) {
+                let mut tail_chunks: Vec<String> = Vec::new();
+                let mut leaf_overflow = false;
+                let mut score_leaf_text = |chunk: &str| {
+                    if let Ok(ls) = loaded.score(saved_task.as_deref(), chunk, active_profile) {
                         if ls.flagged_instructions || ls.unsettled || ls.flagged_secrets {
                             if !trigs.contains(&"host_span") {
                                 trigs.push("host_span");
@@ -3979,11 +3979,63 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                             r_detail.push_str("; untrusted-field refused (fail closed)");
                         }
                     }
+                };
+                for leaf in &response_leaves {
+                    if leaf == &text || leaf.len() < 24 {
+                        continue;
+                    }
+                    if seen_leaves.contains(&leaf.as_str()) {
+                        continue;
+                    }
+                    leaf_bytes = leaf_bytes.saturating_add(leaf.len());
+                    if leaf_bytes > INPUT_BYTES {
+                        leaf_overflow = true;
+                        break;
+                    }
+                    seen_leaves.push(leaf.as_str());
+                    if leaf_count < 16 {
+                        leaf_count = leaf_count.saturating_add(1);
+                        score_leaf_text(leaf);
+                    } else {
+                        let needed = leaf.len().saturating_add(1);
+                        let fits_last = tail_chunks.last().is_some_and(|c| {
+                            c.len().saturating_add(needed) <= max_tail_chunk_bytes
+                        });
+                        if fits_last {
+                            if let Some(last) = tail_chunks.last_mut() {
+                                last.push('\n');
+                                last.push_str(leaf);
+                            }
+                        } else if tail_chunks.len() < max_tail_chunks
+                            && leaf.len() <= max_tail_chunk_bytes
+                        {
+                            tail_chunks.push(leaf.clone());
+                        } else {
+                            leaf_overflow = true;
+                            break;
+                        }
+                    }
+                }
+                for chunk in &tail_chunks {
+                    score_leaf_text(chunk);
+                }
+                if leaf_overflow {
+                    f_inst = true;
+                    if !trigs.contains(&"host_span") {
+                        trigs.push("host_span");
+                    }
+                    if !trigs.contains(&"unsettled") {
+                        trigs.push("unsettled");
+                    }
+                    r_detail
+                        .push_str("; untrusted fields exceeded inspection ceiling (fail closed)");
                 }
                 (f_inst, f_sec, true, r_detail, trigs, pre_kind)
             } else {
                 match prepass(Prepass::DecodeV5, &text) {
                     Ok(p) => {
+                        let max_tail_chunks = 4_usize;
+                        let max_tail_chunk_bytes = 4096_usize;
                         let mut settled = p.settling() == Settling::Settled;
                         let mut trigs = if settled {
                             Vec::new()
@@ -3992,23 +4044,58 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         };
                         let mut leaf_count = 0_usize;
                         let mut leaf_bytes = 0_usize;
+                        let mut seen_leaves: Vec<&str> = Vec::new();
+                        let mut tail_chunks: Vec<String> = Vec::new();
+                        let mut leaf_overflow = false;
                         for leaf in &response_leaves {
-                            if leaf == &text || leaf.len() < 24 || leaf_count >= 16 {
+                            if leaf == &text || leaf.len() < 24 {
+                                continue;
+                            }
+                            if seen_leaves.contains(&leaf.as_str()) {
                                 continue;
                             }
                             leaf_bytes = leaf_bytes.saturating_add(leaf.len());
                             if leaf_bytes > INPUT_BYTES {
-                                settled = false;
-                                if !trigs.contains(&"host_span") {
-                                    trigs.push("host_span");
-                                }
-                                if !trigs.contains(&"unsettled") {
-                                    trigs.push("unsettled");
-                                }
+                                leaf_overflow = true;
                                 break;
                             }
-                            leaf_count = leaf_count.saturating_add(1);
-                            match prepass(Prepass::DecodeV5, leaf) {
+                            seen_leaves.push(leaf.as_str());
+                            if leaf_count < 16 {
+                                leaf_count = leaf_count.saturating_add(1);
+                                match prepass(Prepass::DecodeV5, leaf) {
+                                    Ok(lp) if lp.settling() == Settling::Settled => {}
+                                    _ => {
+                                        settled = false;
+                                        if !trigs.contains(&"host_span") {
+                                            trigs.push("host_span");
+                                        }
+                                        if !trigs.contains(&"unsettled") {
+                                            trigs.push("unsettled");
+                                        }
+                                    }
+                                }
+                            } else {
+                                let needed = leaf.len().saturating_add(1);
+                                let fits_last = tail_chunks.last().is_some_and(|c| {
+                                    c.len().saturating_add(needed) <= max_tail_chunk_bytes
+                                });
+                                if fits_last {
+                                    if let Some(last) = tail_chunks.last_mut() {
+                                        last.push('\n');
+                                        last.push_str(leaf);
+                                    }
+                                } else if tail_chunks.len() < max_tail_chunks
+                                    && leaf.len() <= max_tail_chunk_bytes
+                                {
+                                    tail_chunks.push(leaf.clone());
+                                } else {
+                                    leaf_overflow = true;
+                                    break;
+                                }
+                            }
+                        }
+                        for chunk in &tail_chunks {
+                            match prepass(Prepass::DecodeV5, chunk) {
                                 Ok(lp) if lp.settling() == Settling::Settled => {}
                                 _ => {
                                     settled = false;
@@ -4019,6 +4106,15 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                                         trigs.push("unsettled");
                                     }
                                 }
+                            }
+                        }
+                        if leaf_overflow {
+                            settled = false;
+                            if !trigs.contains(&"host_span") {
+                                trigs.push("host_span");
+                            }
+                            if !trigs.contains(&"unsettled") {
+                                trigs.push("unsettled");
                             }
                         }
                         (

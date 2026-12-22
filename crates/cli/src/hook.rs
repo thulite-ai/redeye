@@ -916,15 +916,115 @@ fn read_state(file: fs::File) -> Result<String, String> {
 /// disk.
 const LOCK_MARKER: &[u8] = b"redeye-hook-lock-v1\n";
 
-/// Mark a held session lock as initialized: its marker written from the
-/// start and synced.
-fn mark_lock(lock: &mut fs::File) -> Result<(), String> {
+/// Format tag for the tamper-evident sibling session scope-pin anchor (`flow-<key>.pin`).
+const PIN_STATE_FORMAT: &str = "redeye-hook-pin-v1";
+
+/// Mark a held session lock as initialized, optionally recording the BLAKE3
+/// digest of the session's monotonic owner-pinned scopes so deleting or
+/// editing `flow-<key>.json` or `flow-<key>.pin` fails closed.
+fn mark_lock_with_pin(lock: &mut fs::File, pin_hex: Option<&str>) -> Result<(), String> {
     use std::io::{Seek as _, SeekFrom};
     let fail = |e: io::Error| format!("cannot mark flow state lock: {e}");
     lock.set_len(0).map_err(fail)?;
     lock.seek(SeekFrom::Start(0)).map_err(fail)?;
     lock.write_all(LOCK_MARKER).map_err(fail)?;
+    if let Some(hex) = pin_hex {
+        lock.write_all(b"pin=").map_err(fail)?;
+        lock.write_all(hex.as_bytes()).map_err(fail)?;
+        lock.write_all(b"\n").map_err(fail)?;
+    }
     lock.sync_data().map_err(fail)
+}
+
+/// Mark a held session lock as initialized: its marker written from the
+/// start and synced.
+fn mark_lock(lock: &mut fs::File) -> Result<(), String> {
+    mark_lock_with_pin(lock, None)
+}
+
+/// Read initialization status and any anchored scope-pin digest from the held lock file.
+fn read_lock_state(lock: &mut fs::File) -> Result<(bool, Option<String>), String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let fail = |e: io::Error| format!("cannot read flow state lock: {e}");
+    lock.seek(SeekFrom::Start(0)).map_err(fail)?;
+    let mut raw = String::new();
+    lock.take(512).read_to_string(&mut raw).map_err(fail)?;
+    if raw.is_empty() {
+        return Ok((false, None));
+    }
+    let mut pin_hex = None;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("pin=") {
+            if rest.len() == 64 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                pin_hex = Some(rest.to_owned());
+            } else {
+                return Err("corrupted flow state lock pin digest; refusing".to_owned());
+            }
+        }
+    }
+    Ok((true, pin_hex))
+}
+
+/// Domain-separated BLAKE3 digest binding a session's monotonically pinned scopes
+/// to its session key and policy digest.
+fn pin_anchor_digest(key: &str, policy: &str, scopes: &[String]) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"redeye-hook-pin-v1\0");
+    h.update(key.as_bytes());
+    h.update(b"\0");
+    h.update(policy.as_bytes());
+    h.update(b"\0");
+    for s in scopes {
+        h.update(s.as_bytes());
+        h.update(b"\0");
+    }
+    hex_string(&h.finalize())
+}
+
+fn serialize_pin_anchor(binding: Binding<'_>, scopes: &[String]) -> String {
+    Value::Object(vec![
+        ("format".to_owned(), Value::Str(PIN_STATE_FORMAT.to_owned())),
+        ("session_key".to_owned(), Value::Str(binding.key.to_owned())),
+        (
+            "policy_digest".to_owned(),
+            Value::Str(binding.policy.to_owned()),
+        ),
+        (
+            "pinned_scopes".to_owned(),
+            Value::Array(scopes.iter().map(|s| Value::Str(s.clone())).collect()),
+        ),
+    ])
+    .to_json_string()
+}
+
+fn parse_pin_anchor(raw: &str, binding: Binding<'_>) -> Result<Vec<String>, String> {
+    let val = json::parse(raw)
+        .map_err(|e| format!("corrupted hook pin anchor ({}); refusing", e.name()))?;
+    if !matches!(val, Value::Object(_)) {
+        return Err(corrupt("pin anchor non-object"));
+    }
+    if val.get("format").and_then(Value::as_str) != Some(PIN_STATE_FORMAT) {
+        return Err(corrupt("pin anchor format"));
+    }
+    let stored_key = val
+        .get("session_key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| corrupt("pin anchor session_key"))?;
+    let stored_policy = val
+        .get("policy_digest")
+        .and_then(Value::as_str)
+        .ok_or_else(|| corrupt("pin anchor policy_digest"))?;
+    if binding.strict && stored_key != binding.key {
+        return Err("hook pin anchor belongs to another session; refusing".to_owned());
+    }
+    if binding.strict && stored_policy != binding.policy {
+        return Err("hook pin anchor was written under another policy; refusing".to_owned());
+    }
+    let scopes = parse_pinned_scopes(val.get("pinned_scopes"))?;
+    if scopes.is_empty() {
+        return Err(corrupt("empty pin anchor"));
+    }
+    Ok(scopes)
 }
 
 /// The persisted flow state's format tag. A state file without it (the
@@ -1415,6 +1515,10 @@ impl PersistedFlow {
     }
 
     /// [`PersistedFlow::with_locked`] on the state files in `dir`.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "single atomic locked transaction over flow state, lock marker, and pin anchor"
+    )]
     fn with_locked_in<T, F>(
         dir: &Path,
         key: &str,
@@ -1441,6 +1545,7 @@ impl PersistedFlow {
         ensure_private_dir(dir)?;
         let lock_path = dir.join(format!("flow-{key}.lock"));
         let state_path = dir.join(format!("flow-{key}.json"));
+        let pin_path = dir.join(format!("flow-{key}.pin"));
 
         if fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err("refusing flow state lock: it is a symbolic link".to_owned());
@@ -1475,16 +1580,44 @@ impl PersistedFlow {
         lock_file
             .lock()
             .map_err(|e| format!("cannot acquire flow state lock: {e}"))?;
-        let lock_initialized = lock_file
-            .metadata()
-            .map_err(|e| format!("cannot read flow state lock: {e}"))?
-            .len()
-            > 0;
+        let (lock_initialized, lock_pin_hex) = read_lock_state(&mut lock_file)?;
+        let anchor_scopes: Option<Vec<String>> = match open_state(&pin_path) {
+            Ok(pf) => {
+                let scopes = parse_pin_anchor(&read_state(pf)?, binding)?;
+                if let Some(expected_hex) = &lock_pin_hex
+                    && pin_anchor_digest(key, &policy_hex, &scopes) != *expected_hex
+                {
+                    return Err(
+                        "hook flow pinned_scopes tampered (pin anchor digest mismatch); refusing"
+                            .to_owned(),
+                    );
+                }
+                Some(scopes)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if lock_pin_hex.is_some() {
+                    return Err(
+                        "hook flow pin anchor is missing beside its session lock; refusing"
+                            .to_owned(),
+                    );
+                }
+                None
+            }
+            Err(e) => return Err(format!("cannot read persisted hook pin anchor: {e}")),
+        };
         let mut flow = match open_state(&state_path) {
             Ok(file) => {
                 let flow = Self::parse(&read_state(file)?, policy, binding)?;
                 if !lock_initialized {
                     mark_lock(&mut lock_file)?;
+                }
+                if let Some(anchored) = &anchor_scopes
+                    && flow.pinned_scopes != *anchored
+                {
+                    return Err(
+                        "hook flow pinned_scopes tampered, widened, or removed (disagrees with session pin anchor); refusing"
+                            .to_owned(),
+                    );
                 }
                 flow
             }
@@ -1492,6 +1625,12 @@ impl PersistedFlow {
                 if lock_initialized && strict {
                     return Err(
                         "hook flow state is missing beside its session lock (inconsistent state); refusing in enforce mode"
+                            .to_owned(),
+                    );
+                }
+                if anchor_scopes.is_some() {
+                    return Err(
+                        "hook flow state is missing beside its pinned session anchor; refusing"
                             .to_owned(),
                     );
                 }
@@ -1508,7 +1647,22 @@ impl PersistedFlow {
         };
         let (out, should_save) = f(&mut flow)?;
         if should_save {
+            if let Some(anchored) = &anchor_scopes
+                && flow.pinned_scopes != *anchored
+            {
+                return Err(
+                    "refusing to weaken or replace anchored session pinned_scopes".to_owned(),
+                );
+            }
             write_private_file(&state_path, &flow.serialize(binding))?;
+            if !flow.pinned_scopes.is_empty() && anchor_scopes.is_none() {
+                write_private_file(
+                    &pin_path,
+                    &serialize_pin_anchor(binding, &flow.pinned_scopes),
+                )?;
+                let digest_hex = pin_anchor_digest(key, &policy_hex, &flow.pinned_scopes);
+                mark_lock_with_pin(&mut lock_file, Some(&digest_hex))?;
+            }
         }
         drop(lock_file);
         Ok(out)
