@@ -25,7 +25,11 @@ use redeye_model::card::{
     Calibration, CardError, EncoderPin, MeasuredOn, OperatingCuts, QuestionPoint, calibrated_ppm,
     log_odds_to_ppm,
 };
-use redeye_model::encoder::{EncoderError, Q8_SCALE_SUFFIX};
+use redeye_model::decide_lora::{
+    DecideLayoutKind, DecideLoraSidecar, EncoderLayerLora, EncoderLora, PackedSpanReadoutHead,
+    PackedSpanReadoutParts, SYMBOLIC_COPY_FEATURES,
+};
+use redeye_model::encoder::{AffineNorm, EncoderConfig, EncoderError, Q8_SCALE_SUFFIX};
 use redeye_model::encoder_bundle::{BundleError, shard_digest};
 use redeye_model::encoder_config::ConfigError;
 use redeye_model::encoder_joint::JointBindError;
@@ -34,9 +38,12 @@ use redeye_model::encoder_text::{
     Settling, TextError, score_ids_joint, score_options_joint, score_question_set_joint,
 };
 use redeye_model::exec::Serial;
-use redeye_model::framing::TaskMode;
-use redeye_model::identity::Prepass;
-use redeye_model::joint_head::{CANONICAL_FIELDS, JOINT_FIELDS, V1_FIELDS};
+use redeye_model::framing::{FramingError, TaskMode, TaskRead};
+use redeye_model::identity::{Prepass, TrainedProfile};
+use redeye_model::joint_head::{
+    AttentionProjections, CANONICAL_FIELDS, CrossFieldLayer, FeedForward, JOINT_FIELDS, V1_FIELDS,
+};
+use redeye_model::quant_i8::LinearLayer;
 use redeye_model::question::QuestionSet;
 use redeye_model::safetensors::{
     Dtype, SafetensorsError, ShardSet, TensorSpec, encode_safetensors,
@@ -962,6 +969,319 @@ fn score_question_set_joint_shares_context_supports_typed_questions_calibration_
         assert_eq!(
             a.expected_score.map(f32::to_bits),
             b.expected_score.map(f32::to_bits)
+        );
+    }
+}
+
+fn ascii_bpe_artifact_128() -> Vec<u8> {
+    let mut base = [None; 256];
+    let mut next_id = 0_u32;
+    for b in 32_u8..=126 {
+        base[usize::from(b)] = Some(next_id);
+        next_id += 1;
+    }
+    base[usize::from(b'\n')] = Some(next_id);
+    // CLS=125, SEP=126, PAD=127 all < VOCAB (128).
+    redeye_text::canonical_encoder_bpe_bytes(
+        redeye_text::PreTokenizerKind::Gpt2ByteLevel,
+        VOCAB,
+        &base,
+        &[125, 126, 127],
+        &[],
+        redeye_text::Framing {
+            cls: Some(125),
+            sep: Some(126),
+            pad: Some(127),
+        },
+    )
+    .unwrap()
+}
+
+fn det_q8_linear(rows: usize, cols: usize, seed: usize, with_bias: bool) -> LinearLayer {
+    let mut w = Vec::with_capacity(rows * cols);
+    for i in 0..(rows * cols) {
+        let v = (((i.wrapping_mul(37).wrapping_add(seed * 13)) % 29) as f32 - 14.0) * 0.02;
+        w.push(v);
+    }
+    let b = with_bias.then(|| vec![0.01_f32; rows]);
+    LinearLayer::f32(w, b, rows, cols).unwrap().to_q8().unwrap()
+}
+
+fn make_decide_lora_sidecar(cfg: &EncoderConfig, layout: DecideLayoutKind) -> DecideLoraSidecar {
+    let (h, inter, r) = (cfg.hidden_size, cfg.intermediate_size, 2_usize);
+    let mut lora_layers = Vec::with_capacity(cfg.num_layers);
+    for l in 0..cfg.num_layers {
+        lora_layers.push(EncoderLayerLora {
+            qkv_a: det_q8_linear(r, h, l * 20 + 1, false),
+            query_b: det_q8_linear(h, r, l * 20 + 2, false),
+            key_b: det_q8_linear(h, r, l * 20 + 3, false),
+            value_b: det_q8_linear(h, r, l * 20 + 4, false),
+            output_a: det_q8_linear(r, h, l * 20 + 5, false),
+            output_b: det_q8_linear(h, r, l * 20 + 6, false),
+            wi_a: det_q8_linear(r, h, l * 20 + 7, false),
+            gate_b: det_q8_linear(inter, r, l * 20 + 8, false),
+            up_b: det_q8_linear(inter, r, l * 20 + 9, false),
+            down_a: det_q8_linear(r, inter, l * 20 + 10, false),
+            down_b: det_q8_linear(h, r, l * 20 + 11, false),
+        });
+    }
+    let width = 16_usize;
+    let ff = 32_usize;
+    let norm = |len: usize| AffineNorm {
+        weight: vec![1.0_f32; len],
+        bias: vec![0.0_f32; len],
+        eps: 1e-5,
+    };
+    let readout = PackedSpanReadoutHead::new(
+        PackedSpanReadoutParts {
+            span_norm: norm(h),
+            attn_w: det_q8_linear(1, h, 101, true),
+            proj: det_q8_linear(width, h * 3, 102, true),
+            sym_proj_0: det_q8_linear(width, SYMBOLIC_COPY_FEATURES, 103, true),
+            sym_proj_2: det_q8_linear(width, width, 104, true),
+            cf: CrossFieldLayer {
+                norm1: norm(width),
+                attn: AttentionProjections {
+                    q_proj: det_q8_linear(width, width, 105, true),
+                    k_proj: det_q8_linear(width, width, 106, true),
+                    v_proj: det_q8_linear(width, width, 107, true),
+                    o_proj: det_q8_linear(width, width, 108, true),
+                },
+                ffn: FeedForward {
+                    norm: norm(width),
+                    ff1: det_q8_linear(ff, width, 109, true),
+                    ff2: det_q8_linear(width, ff, 110, true),
+                },
+            },
+            out_norm: norm(width),
+            scorer_0: det_q8_linear(width, width, 111, true),
+            scorer_2: det_q8_linear(1, width, 112, true),
+        },
+        2,
+    )
+    .unwrap();
+    DecideLoraSidecar {
+        lora: EncoderLora {
+            scale: 2.0,
+            rank: r,
+            layers: lora_layers,
+        },
+        readout,
+        layout,
+    }
+}
+
+#[test]
+fn decide_lora_plans_covering_windows_and_reports_task_truncation_honestly() {
+    // Configure a 2048-context kit matching real Redeye-Base framing (window=2048, overlap=64).
+    let mut kit = Kit::new(HeadArch::JointSchemaV1, true);
+    kit.config = config_json(&[("max_position_embeddings", Some("2048"))]);
+    kit.artifact = ascii_bpe_artifact_128();
+    kit.fields.v3.v2.backbone_configuration = digest(1, &kit.config);
+    kit.fields.v3.v2.backbone_tokenizer = digest(1, &kit.artifact);
+    kit.fields.v3.profile = TrainedProfile {
+        window: 2048,
+        overlap: 64,
+        task_max: 256,
+    };
+    let mut long_probe = vec![125_u32];
+    for i in 0..129_u32 {
+        long_probe.push(i % 90);
+    }
+    long_probe.push(126_u32);
+    kit.probe(&long_probe);
+
+    let specs = [DynamicQuestionSpec {
+        kind: QuestionKind::YesNo,
+        question: "Trigger?",
+        options: &["no", "yes"],
+        rubric_scores: None,
+    }];
+
+    // 1,500-token synthetic document (each ASCII byte = 1 token in our byte-level BPE).
+    let doc_plain = "a".repeat(1500);
+    let mut doc_mid_marker = "a".repeat(800);
+    doc_mid_marker.push_str(&"Z".repeat(50));
+    doc_mid_marker.push_str(&"a".repeat(650));
+    assert_eq!(doc_mid_marker.len(), 1500);
+
+    let mut doc_late_marker = "a".repeat(1000);
+    doc_late_marker.push_str(&"Q".repeat(50));
+    doc_late_marker.push_str(&"a".repeat(450));
+    assert_eq!(doc_late_marker.len(), 1500);
+
+    for layout in [
+        DecideLayoutKind::SharedStateNoQuestions,
+        DecideLayoutKind::LegacyBidirectional,
+    ] {
+        let mut bound = kit.admit().unwrap();
+        let sidecar = make_decide_lora_sidecar(bound.config(), layout);
+        bound.attach_decide_lora(sidecar).unwrap();
+        let tok = AdmittedTokenizer::admit_joint(&bound, kit.artifact.clone()).unwrap();
+
+        // Short doc (<= doc_rem) uses exactly 1 window and reports TaskRead::Whole.
+        let short_res = score_question_set_joint(
+            &bound,
+            &tok,
+            &specs,
+            Some("Check doc"),
+            "short benign payload",
+            TaskMode::Refuse,
+            DecisionCalibration::default(),
+            &Serial,
+        )
+        .unwrap();
+        assert_eq!(short_res.windows, 1);
+        assert_eq!(short_res.task, TaskRead::Whole { ids: 9 });
+
+        // 1,500-token doc MUST plan multiple covering windows instead of silently truncating to 1!
+        let plain_res = score_question_set_joint(
+            &bound,
+            &tok,
+            &specs,
+            Some("Check doc"),
+            &doc_plain,
+            TaskMode::Refuse,
+            DecisionCalibration::default(),
+            &Serial,
+        )
+        .unwrap();
+        let expected_min_windows = match layout {
+            DecideLayoutKind::SharedStateNoQuestions => 3,
+            DecideLayoutKind::LegacyBidirectional => 2,
+        };
+        assert!(
+            plain_res.windows >= expected_min_windows,
+            "{layout:?}: expected >= {expected_min_windows} windows for 1500-token doc, got {}",
+            plain_res.windows
+        );
+        assert_eq!(plain_res.task, TaskRead::Whole { ids: 9 });
+
+        // Perturbing tokens past the old truncation cliff (800..850 for SharedState, 1000..1050
+        // for LegacyBidirectional) must be observed and affect logits — zero blind spot!
+        // Because `YesNo` keeps the window with lower `probs[0]`, check across both option
+        // polarities: any genuine logit delta on Window 1 lowers `probs[0]` in at least one
+        // polarity (or changes the logits directly).
+        let marker_doc = match layout {
+            DecideLayoutKind::SharedStateNoQuestions => &doc_mid_marker,
+            DecideLayoutKind::LegacyBidirectional => &doc_late_marker,
+        };
+        let specs_rev = [DynamicQuestionSpec {
+            kind: QuestionKind::YesNo,
+            question: "Trigger?",
+            options: &["yes", "no"],
+            rubric_scores: None,
+        }];
+        let mut observed_delta = false;
+        for q_specs in [&specs, &specs_rev] {
+            let base = score_question_set_joint(
+                &bound,
+                &tok,
+                q_specs,
+                Some("Check doc"),
+                &doc_plain,
+                TaskMode::Refuse,
+                DecisionCalibration::default(),
+                &Serial,
+            )
+            .unwrap();
+            let marked = score_question_set_joint(
+                &bound,
+                &tok,
+                q_specs,
+                Some("Check doc"),
+                marker_doc,
+                TaskMode::Refuse,
+                DecisionCalibration::default(),
+                &Serial,
+            )
+            .unwrap();
+            assert_eq!(marked.windows, base.windows);
+            let base_bits: Vec<u32> = base.decisions[0]
+                .logits
+                .iter()
+                .copied()
+                .map(f32::to_bits)
+                .collect();
+            let marked_bits: Vec<u32> = marked.decisions[0]
+                .logits
+                .iter()
+                .copied()
+                .map(f32::to_bits)
+                .collect();
+            if base_bits != marked_bits {
+                observed_delta = true;
+            }
+        }
+        assert!(
+            observed_delta,
+            "{layout:?}: marker beyond old truncation cliff must not be a blind spot"
+        );
+
+        // Task exceeding the 180-char LoRA cap MUST refuse under TaskMode::Refuse and report
+        // TaskRead::Cut honestly under TaskMode::CutAsTrained.
+        let long_task_300 = "T".repeat(300);
+        assert!(matches!(
+            score_question_set_joint(
+                &bound,
+                &tok,
+                &specs,
+                Some(&long_task_300),
+                "short content",
+                TaskMode::Refuse,
+                DecisionCalibration::default(),
+                &Serial,
+            ),
+            Err(TextError::Framing(FramingError::TaskTooLong { len, limit })) if len > limit
+        ));
+        let cut_300 = score_question_set_joint(
+            &bound,
+            &tok,
+            &specs,
+            Some(&long_task_300),
+            "short content",
+            TaskMode::CutAsTrained,
+            DecisionCalibration::default(),
+            &Serial,
+        )
+        .unwrap();
+        assert!(
+            matches!(cut_300.task, TaskRead::Cut { had: 300, read } if read < 300),
+            "{layout:?}: expected TaskRead::Cut for 300-char task, got {:?}",
+            cut_300.task
+        );
+
+        // Task <= 180 chars (120 chars) that still exceeds the 96-token LoRA prefix/header cap
+        // MUST also refuse under TaskMode::Refuse and report TaskRead::Cut under CutAsTrained.
+        let long_task_120 = "K".repeat(120);
+        assert!(matches!(
+            score_question_set_joint(
+                &bound,
+                &tok,
+                &specs,
+                Some(&long_task_120),
+                "short content",
+                TaskMode::Refuse,
+                DecisionCalibration::default(),
+                &Serial,
+            ),
+            Err(TextError::Framing(FramingError::TaskTooLong { len: 120, limit })) if limit < 120
+        ));
+        let cut_120 = score_question_set_joint(
+            &bound,
+            &tok,
+            &specs,
+            Some(&long_task_120),
+            "short content",
+            TaskMode::CutAsTrained,
+            DecisionCalibration::default(),
+            &Serial,
+        )
+        .unwrap();
+        assert!(
+            matches!(cut_120.task, TaskRead::Cut { had: 120, read } if read < 120),
+            "{layout:?}: expected TaskRead::Cut for 120-token task, got {:?}",
+            cut_120.task
         );
     }
 }

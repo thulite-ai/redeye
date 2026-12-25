@@ -642,6 +642,78 @@ impl DecideLoraSidecar {
     }
 }
 
+/// Maximum content token budget (`doc_rem`) and header token cap (`header_cap`)
+/// available inside one [`pack_decision_tokens`] bidirectional sequence.
+///
+/// Mirrors [`pack_decision_tokens`] exactly so callers can plan covering
+/// windows over long documents without silent truncation.
+///
+/// # Errors
+///
+/// `Shape` if `options_ids.len() < 2` or `max_len < 64`; `Bound` if
+/// `options_ids.len() > ENCODER_OPTIONS_MAX`, `max_len > ENCODER_SEQ_MAX`,
+/// or the packed options exceed `max_len`.
+pub fn legacy_decision_doc_budget(
+    header_len: usize,
+    opt_prefix_len: usize,
+    options_ids: &[&[u32]],
+    doc_prefix_len: usize,
+    max_len: usize,
+    max_opt_toks: usize,
+) -> Result<(usize, usize)> {
+    let k = options_ids.len();
+    if k < 2 || max_len < 64 {
+        return Err(EncoderError::Shape);
+    }
+    if k > ENCODER_OPTIONS_MAX || max_len > ENCODER_SEQ_MAX {
+        return Err(EncoderError::Bound);
+    }
+    let header_cap = 96_usize.min(max_len.checked_div(3).unwrap_or(0));
+    let header_take = header_len.min(header_cap);
+    let reserve_doc = if max_len >= 512 {
+        280
+    } else {
+        max_len.checked_div(4).unwrap_or(0)
+    };
+    let avail_for_opts = max_len
+        .saturating_sub(header_take)
+        .saturating_sub(reserve_doc);
+    let per_opt_slot = avail_for_opts.checked_div(k).unwrap_or(0);
+    let min_opt = if max_len < 512 {
+        1
+    } else if k > 16 {
+        6
+    } else {
+        16
+    };
+    let opt_cap = max_opt_toks.min(
+        per_opt_slot
+            .saturating_sub(opt_prefix_len)
+            .saturating_sub(1)
+            .max(min_opt),
+    );
+
+    let mut used = 2_usize.saturating_add(header_take);
+    for &raw_opt in options_ids {
+        let o_len = raw_opt.len().min(opt_cap).max(1);
+        let needed = opt_prefix_len.saturating_add(o_len).saturating_add(1);
+        if used
+            .saturating_add(needed)
+            .saturating_add(doc_prefix_len)
+            .saturating_add(2)
+            > max_len
+        {
+            return Err(EncoderError::Bound);
+        }
+        used = used.saturating_add(needed);
+    }
+    let doc_rem = max_len
+        .saturating_sub(used)
+        .saturating_sub(doc_prefix_len)
+        .saturating_sub(1);
+    Ok((doc_rem, header_cap))
+}
+
 /// Output of [`pack_decision_tokens`]: one bidirectional sequence containing
 /// header, every option with its exact span, and document content.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -815,6 +887,33 @@ pub struct PackedSharedStateChunk {
     pub questions: Vec<PackedSharedQuestionMeta>,
 }
 
+/// Maximum content token budget (`doc_rem`) and state-prefix token cap
+/// (`prefix_cap`) available inside one `state_sees_no_questions` shared state `S`.
+///
+/// Mirrors [`pack_shared_state_chunks`] exactly so callers can plan covering
+/// windows over long documents without silent truncation.
+///
+/// # Errors
+///
+/// `Shape` if `max_seq_len < 64`; `Bound` if `max_seq_len > ENCODER_SEQ_MAX`.
+pub fn shared_state_doc_budget(
+    state_prefix_len: usize,
+    max_seq_len: usize,
+) -> Result<(usize, usize)> {
+    if max_seq_len < 64 {
+        return Err(EncoderError::Shape);
+    }
+    if max_seq_len > ENCODER_SEQ_MAX {
+        return Err(EncoderError::Bound);
+    }
+    let state_cap = max_seq_len.checked_div(2).unwrap_or(32).clamp(32, 640);
+    let state_body_cap = state_cap.saturating_sub(2);
+    let prefix_cap = state_body_cap.min(96);
+    let prefix_take = state_prefix_len.min(prefix_cap);
+    let doc_rem = state_body_cap.saturating_sub(prefix_take);
+    Ok((doc_rem, prefix_cap))
+}
+
 /// Pack ONE shared context state `S` (`[CLS] <state_prefix> <content> [SEP]`) and
 /// `M` independent questions `Q_0..Q_{M-1}` into one or more
 /// `state_sees_no_questions` chunks (`len <= PACKED_SHARED_SEQ_MAX`, every
@@ -854,10 +953,8 @@ pub fn pack_shared_state_chunks(
     }
 
     // 1. Build shared context `S` strictly from `max_seq_len` alone (question-invariant!).
-    let state_cap = max_seq_len.checked_div(2).unwrap_or(32).clamp(32, 640);
-    let state_body_cap = state_cap.saturating_sub(2);
-    let prefix_take = state_prefix_ids.len().min(state_body_cap.min(96));
-    let doc_rem = state_body_cap.saturating_sub(prefix_take);
+    let (doc_rem, prefix_cap) = shared_state_doc_budget(state_prefix_ids.len(), max_seq_len)?;
+    let prefix_take = state_prefix_ids.len().min(prefix_cap);
     let doc_take = content_ids.len().min(doc_rem);
 
     let mut state_tokens = Vec::new();
@@ -1808,6 +1905,103 @@ mod tests {
             }
             .validate(70, 64),
             Err(EncoderError::Bound)
+        );
+    }
+
+    #[test]
+    fn budget_helpers_plan_covering_windows_for_1500_token_doc_with_zero_blind_spots() {
+        let state_prefix = vec![4_u32; 18];
+        let q_prefix = vec![6_u32, 7];
+        let opt_prefix = vec![8_u32, 9];
+        let doc_prefix = vec![10_u32, 11];
+        let q_ids = vec![12_u32; 8];
+        let o0 = vec![13_u32; 4];
+        let o1 = vec![14_u32; 4];
+        let opts: [&[u32]; 2] = [&o0, &o1];
+
+        // Distinct 1,500-token synthetic document with a unique marker at 800..850.
+        let body: Vec<u32> = (0_u32..1500).map(|i| 100 + i).collect();
+
+        // 1. SharedStateNoQuestions budget & window coverage.
+        let (shared_rem, prefix_cap) = shared_state_doc_budget(state_prefix.len(), 2048).unwrap();
+        assert_eq!(prefix_cap, 96);
+        assert_eq!(shared_rem, 620);
+        let shared_ranges =
+            crate::window::plan(shared_rem, 0, body.len(), 64_usize.min(shared_rem - 1)).unwrap();
+        assert!(
+            shared_ranges.len() >= 3,
+            "expected >= 3 windows for 1500-token doc, got {}",
+            shared_ranges.len()
+        );
+        let mut covered = vec![false; body.len()];
+        for range in &shared_ranges {
+            let win = &body[range.clone()];
+            let chunks = pack_shared_state_chunks(
+                1,
+                2,
+                &state_prefix,
+                win,
+                &q_prefix,
+                &opt_prefix,
+                &[(&q_ids, &opts)],
+                2048,
+                64,
+            )
+            .unwrap();
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(
+                chunks[0].doc_ids, win,
+                "window must fit with zero truncation"
+            );
+            for (offset, &tok) in chunks[0].doc_ids.iter().enumerate() {
+                assert_eq!(tok, body[range.start + offset]);
+                covered[range.start + offset] = true;
+            }
+        }
+        assert!(
+            covered.iter().all(|&c| c),
+            "every token in 0..1500 (including 800..850) must enter at least one chunk"
+        );
+
+        // 2. LegacyBidirectional budget & window coverage.
+        let header = vec![5_u32; 24];
+        let (legacy_rem, header_cap) = legacy_decision_doc_budget(
+            header.len(),
+            opt_prefix.len(),
+            &opts,
+            doc_prefix.len(),
+            896,
+            64,
+        )
+        .unwrap();
+        assert_eq!(header_cap, 96);
+        assert!(legacy_rem > 0 && legacy_rem < 896);
+        let legacy_ranges =
+            crate::window::plan(legacy_rem, 0, body.len(), 64_usize.min(legacy_rem - 1)).unwrap();
+        assert!(legacy_ranges.len() >= 2);
+        let mut covered_legacy = vec![false; body.len()];
+        for range in &legacy_ranges {
+            let win = &body[range.clone()];
+            let packed =
+                pack_decision_tokens(1, 2, &header, &opt_prefix, &opts, &doc_prefix, win, 896, 64)
+                    .unwrap();
+            assert_eq!(
+                packed.doc_ids, win,
+                "legacy window must fit with zero truncation"
+            );
+            for (offset, &tok) in packed.doc_ids.iter().enumerate() {
+                assert_eq!(tok, body[range.start + offset]);
+                covered_legacy[range.start + offset] = true;
+            }
+        }
+        assert!(covered_legacy.iter().all(|&c| c));
+
+        // 3. Zero remaining budget (max_seq_len = 64 -> state_body_cap = 30, prefix_len = 30 -> doc_rem = 0).
+        let (zero_rem, _) = shared_state_doc_budget(30, 64).unwrap();
+        assert_eq!(zero_rem, 0);
+        assert_eq!(
+            crate::window::plan(zero_rem, 0, 10, 0),
+            Err(crate::window::WindowError::Context)
         );
     }
 }

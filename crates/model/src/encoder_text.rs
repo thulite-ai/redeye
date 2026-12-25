@@ -59,12 +59,16 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::ops::Range;
 
-use crate::decide_lora::{DecideLayoutKind, pack_decision_tokens, pack_shared_state_chunks};
+use crate::decide_lora::{
+    DecideLayoutKind, legacy_decision_doc_budget, pack_decision_tokens, pack_shared_state_chunks,
+    shared_state_doc_budget,
+};
 use crate::encoder::EncoderError;
 use crate::exec::Executor;
 use crate::ops;
 use crate::prim;
 use crate::quant_i8::Q8Kernels;
+use crate::window::{self, WindowError};
 use crate::xray::XRaySpanHead;
 use redeye_core::bounds::encoder::ENCODER_OPTIONS_MAX;
 use redeye_core::hash::{DigestBytes, digest};
@@ -1016,6 +1020,107 @@ fn shannon_entropy_nats(probs: &[f32]) -> Result<f32, TextError> {
     Ok(ent)
 }
 
+/// Maximum characters of user task text placed into a `decide_lora` header.
+const LORA_TASK_CHAR_LIMIT: usize = 180;
+
+/// Plan covering content windows sized to a `decide_lora` layout's exact
+/// document token budget `doc_rem`, failing closed if `doc_rem == 0` or the
+/// document exceeds `WINDOWS_MAX`.
+fn plan_lora_windows(
+    body_len: usize,
+    doc_rem: usize,
+    overlap: usize,
+) -> Result<Vec<Range<usize>>, TextError> {
+    let eff_overlap = overlap.min(doc_rem.saturating_sub(1));
+    window::plan(doc_rem, 0, body_len, eff_overlap).map_err(|e| match e {
+        WindowError::Context | WindowError::Shape => TextError::Framing(FramingError::Room),
+        WindowError::TooMany => TextError::Encoder(EncoderError::Bound),
+    })
+}
+
+/// First `LORA_TASK_CHAR_LIMIT` Unicode scalar values of `s`, plus whether any
+/// character was dropped.
+fn slice_lora_chars(s: &str) -> (&str, bool) {
+    match s.char_indices().nth(LORA_TASK_CHAR_LIMIT) {
+        Some((byte_idx, _)) => (s.get(..byte_idx).unwrap_or(s), true),
+        None => (s, false),
+    }
+}
+
+/// Determine honest [`TaskRead`] accounting (and enforce [`TaskMode::Refuse`])
+/// for a `decide_lora` header/prefix that truncates `task` at
+/// `LORA_TASK_CHAR_LIMIT` chars and/or `prefix_cap` tokens.
+fn resolve_lora_task_read(
+    tok: &AdmittedTokenizer,
+    task: Option<&str>,
+    full_task_ids_len: usize,
+    prefix_len_after_chars: usize,
+    prefix_cap: usize,
+    mode: TaskMode,
+) -> Result<TaskRead, TextError> {
+    let Some(raw_task) = task else {
+        return Ok(TaskRead::None);
+    };
+    if raw_task.is_empty() {
+        return Ok(TaskRead::Whole { ids: 0 });
+    }
+    let (task_cut, char_cut) = slice_lora_chars(raw_task);
+    let kept_after_chars = if char_cut {
+        let (cut_ids, _) = tok.encode(task_cut)?;
+        cut_ids.len().min(full_task_ids_len)
+    } else {
+        full_task_ids_len
+    };
+    let tok_cut = prefix_len_after_chars > prefix_cap;
+    let kept_ids = if tok_cut {
+        let overhead = prefix_len_after_chars.saturating_sub(kept_after_chars);
+        let tok_limit = prefix_cap.saturating_sub(overhead);
+        kept_after_chars.min(tok_limit)
+    } else {
+        kept_after_chars
+    };
+    if char_cut || tok_cut {
+        match mode {
+            TaskMode::Refuse => {
+                if kept_ids < full_task_ids_len {
+                    return Err(TextError::Framing(FramingError::TaskTooLong {
+                        len: full_task_ids_len,
+                        limit: kept_ids,
+                    }));
+                }
+                let char_len = raw_task.chars().count();
+                return Err(TextError::Framing(FramingError::TaskTooLong {
+                    len: if char_cut {
+                        char_len
+                    } else {
+                        prefix_len_after_chars
+                    },
+                    limit: if char_cut {
+                        LORA_TASK_CHAR_LIMIT
+                    } else {
+                        prefix_cap
+                    },
+                }));
+            }
+            TaskMode::CutAsTrained => {
+                return Ok(TaskRead::Cut {
+                    had: full_task_ids_len,
+                    read: kept_ids.min(full_task_ids_len),
+                });
+            }
+        }
+    }
+    Ok(TaskRead::Whole {
+        ids: full_task_ids_len,
+    })
+}
+
+struct LegacyQuestionPlan {
+    header_ids: Vec<u32>,
+    max_len: usize,
+    ranges: Vec<Range<usize>>,
+}
+
 type WindowChoice = (Vec<f32>, Vec<f32>, Vec<f32>);
 
 /// One pre-encoded question + candidate option vectors ready for zero-overhead
@@ -1327,20 +1432,6 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
         body.as_slice(),
     ];
     check_ids(&pieces, |id| tok.table.is_special(id), outside)?;
-    let framed = framing::frame(
-        trained.profile,
-        tok.lines.cls,
-        tok.lines.sep,
-        LineIds {
-            task_line: &tok.lines.task_line,
-            newline: &tok.lines.newline,
-            content_line: &tok.lines.content_line,
-        },
-        task_ids.as_deref(),
-        body.len(),
-        mode,
-    )
-    .map_err(TextError::Framing)?;
 
     // Run ONE backbone + joint pass per document window, keeping each question's cautious window.
     let mut best_per_q: Vec<Option<WindowChoice>> = Vec::new();
@@ -1349,7 +1440,13 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
         .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
     best_per_q.resize_with(prepared.questions.len(), || None);
 
+    let windows_run: usize;
+    let task_read: TaskRead;
+
     if let Some(lora_layout) = bound.decide_lora_layout() {
+        let overlap = usize::try_from(trained.profile.overlap)
+            .map_err(|_| TextError::Framing(FramingError::Profile))?;
+        let full_task_ids_len = task_ids.as_ref().map_or(0, Vec::len);
         let (opt_prefix_ids, _) = tok.encode("Option: ")?;
         let (doc_prefix_ids, _) = tok.encode("Content:\n")?;
         let (q_prefix_ids, _) = tok.encode("Question: ")?;
@@ -1369,21 +1466,33 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
             Some(t) if !t.is_empty() => t,
             _ => "Evaluate this payload.",
         };
+        let (task_cut, _) = slice_lora_chars(task_str);
         let mut header_buf = String::new();
 
         match lora_layout {
             DecideLayoutKind::SharedStateNoQuestions => {
                 header_buf.clear();
-                let _ = write!(&mut header_buf, "Task: ");
-                for ch in task_str.chars().take(180) {
-                    header_buf.push(ch);
-                }
-                header_buf.push_str("\nContent:\n");
+                let _ = write!(&mut header_buf, "Task: {task_cut}\nContent:\n");
                 let (state_prefix_ids, sp_set) = tok.encode(&header_buf)?;
                 check_ids(&[&state_prefix_ids], |id| tok.table.is_special(id), outside)?;
                 if sp_set == Settling::Unsettled {
                     settling = Settling::Unsettled;
                 }
+                let max_seq = bound.config().max_seq_len;
+                let (doc_rem, prefix_cap) =
+                    shared_state_doc_budget(state_prefix_ids.len(), max_seq)
+                        .map_err(TextError::Encoder)?;
+                task_read = resolve_lora_task_read(
+                    tok,
+                    task,
+                    full_task_ids_len,
+                    state_prefix_ids.len(),
+                    prefix_cap,
+                    mode,
+                )?;
+                let ranges = plan_lora_windows(body.len(), doc_rem, overlap)?;
+                windows_run = ranges.len();
+
                 let opt_slice_storage: Vec<Vec<&[u32]>> = prepared
                     .questions
                     .iter()
@@ -1395,9 +1504,8 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
                     .zip(&opt_slice_storage)
                     .map(|(pq, opts)| (pq.question_ids.as_slice(), opts.as_slice()))
                     .collect();
-                let max_seq = bound.config().max_seq_len;
 
-                for range in framed.ranges() {
+                for range in &ranges {
                     let body_win = body.get(range.clone()).unwrap_or(&[]);
                     let chunks = pack_shared_state_chunks(
                         tok.lines.cls,
@@ -1452,36 +1560,72 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
                 }
             }
             DecideLayoutKind::LegacyBidirectional => {
-                for range in framed.ranges() {
-                    let body_win = body.get(range.clone()).unwrap_or(&[]);
-                    for (slot, pq) in best_per_q.iter_mut().zip(&prepared.questions) {
-                        header_buf.clear();
-                        let _ = write!(&mut header_buf, "Task: ");
-                        for ch in task_str.chars().take(180) {
-                            header_buf.push(ch);
-                        }
-                        header_buf.push_str("\nQuestion: ");
-                        for ch in pq.question_text.chars().take(180) {
-                            header_buf.push(ch);
-                        }
-                        let (header_ids, hdr_set) = tok.encode(&header_buf)?;
-                        check_ids(&[&header_ids], |id| tok.table.is_special(id), outside)?;
-                        if hdr_set == Settling::Unsettled {
-                            settling = Settling::Unsettled;
-                        }
-                        let opt_slices: Vec<&[u32]> =
-                            pq.option_ids.iter().map(Vec::as_slice).collect();
-                        let seq_cap = if pq.option_count > 16 { 1024 } else { 896 };
-                        let max_len = bound.config().max_seq_len.min(seq_cap);
+                // Measure the task-prefix token length once so task truncation is reported
+                // accurately against each question's header cap.
+                header_buf.clear();
+                let _ = write!(&mut header_buf, "Task: {task_cut}");
+                let (task_hdr_ids, _) = tok.encode(&header_buf)?;
+                let mut min_header_cap = usize::MAX;
+                let mut max_q_windows = 0_usize;
+
+                let mut plans = Vec::new();
+                plans
+                    .try_reserve_exact(prepared.questions.len())
+                    .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+                for pq in &prepared.questions {
+                    header_buf.clear();
+                    let (q_cut, _) = slice_lora_chars(&pq.question_text);
+                    let _ = write!(&mut header_buf, "Task: {task_cut}\nQuestion: {q_cut}");
+                    let (header_ids, hdr_set) = tok.encode(&header_buf)?;
+                    check_ids(&[&header_ids], |id| tok.table.is_special(id), outside)?;
+                    if hdr_set == Settling::Unsettled {
+                        settling = Settling::Unsettled;
+                    }
+                    let opt_slices: Vec<&[u32]> = pq.option_ids.iter().map(Vec::as_slice).collect();
+                    let seq_cap = if pq.option_count > 16 { 1024 } else { 896 };
+                    let max_len = bound.config().max_seq_len.min(seq_cap);
+                    let (doc_rem, header_cap) = legacy_decision_doc_budget(
+                        header_ids.len(),
+                        opt_prefix_ids.len(),
+                        &opt_slices,
+                        doc_prefix_ids.len(),
+                        max_len,
+                        64,
+                    )
+                    .map_err(TextError::Encoder)?;
+                    min_header_cap = min_header_cap.min(header_cap);
+                    let ranges = plan_lora_windows(body.len(), doc_rem, overlap)?;
+                    max_q_windows = max_q_windows.max(ranges.len());
+                    plans.push(LegacyQuestionPlan {
+                        header_ids,
+                        max_len,
+                        ranges,
+                    });
+                }
+                task_read = resolve_lora_task_read(
+                    tok,
+                    task,
+                    full_task_ids_len,
+                    task_hdr_ids.len(),
+                    min_header_cap,
+                    mode,
+                )?;
+                windows_run = max_q_windows;
+
+                for ((slot, pq), plan) in best_per_q.iter_mut().zip(&prepared.questions).zip(&plans)
+                {
+                    let opt_slices: Vec<&[u32]> = pq.option_ids.iter().map(Vec::as_slice).collect();
+                    for range in &plan.ranges {
+                        let body_win = body.get(range.clone()).unwrap_or(&[]);
                         let packed = pack_decision_tokens(
                             tok.lines.cls,
                             tok.lines.sep,
-                            &header_ids,
+                            &plan.header_ids,
                             &opt_prefix_ids,
                             &opt_slices,
                             &doc_prefix_ids,
                             body_win,
-                            max_len,
+                            plan.max_len,
                             64,
                         )
                         .map_err(TextError::Encoder)?;
@@ -1522,6 +1666,22 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
             }
         }
     } else {
+        let framed = framing::frame(
+            trained.profile,
+            tok.lines.cls,
+            tok.lines.sep,
+            LineIds {
+                task_line: &tok.lines.task_line,
+                newline: &tok.lines.newline,
+                content_line: &tok.lines.content_line,
+            },
+            task_ids.as_deref(),
+            body.len(),
+            mode,
+        )
+        .map_err(TextError::Framing)?;
+        windows_run = framed.ranges().len();
+        task_read = framed.task();
         for index in 0..framed.ranges().len() {
             let window = framed
                 .window(&body, tok.lines.sep, index)
@@ -1646,11 +1806,11 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
     }
 
     Ok(ScoredQuestionSet {
-        windows: framed.ranges().len(),
+        windows: windows_run,
         decisions,
         any_abstained,
         settling,
-        task: framed.task(),
+        task: task_read,
     })
 }
 
@@ -2176,5 +2336,32 @@ mod tests {
             Err(TextError::Shape)
         );
         Ok(())
+    }
+
+    #[test]
+    fn plan_lora_windows_refuses_zero_budget_and_excess_windows() {
+        use super::{EncoderError, FramingError, plan_lora_windows};
+        assert_eq!(
+            plan_lora_windows(100, 0, 64),
+            Err(TextError::Framing(FramingError::Room))
+        );
+        // 1-token budget with 500 tokens exceeds WINDOWS_MAX (256) and fails closed.
+        assert_eq!(
+            plan_lora_windows(500, 1, 64),
+            Err(TextError::Encoder(EncoderError::Bound))
+        );
+        // Short doc <= doc_rem yields a single full range (0-ULP preserved).
+        assert_eq!(plan_lora_windows(620, 620, 64), Ok(alloc::vec![0..620]));
+        // 1,500-token doc with doc_rem = 620 and overlap = 64 produces >= 3 covering windows.
+        let ranges = plan_lora_windows(1500, 620, 64).unwrap_or_default();
+        assert!(ranges.len() >= 3);
+        assert_eq!(ranges.first().map(|r| r.start), Some(0));
+        assert_eq!(ranges.last().map(|r| r.end), Some(1500));
+        for pair in ranges.windows(2) {
+            if let [a, b] = pair {
+                assert!(b.start < a.end, "adjacent windows must overlap");
+                assert!(a.len() <= 620 && b.len() <= 620);
+            }
+        }
     }
 }
