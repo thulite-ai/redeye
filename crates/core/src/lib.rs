@@ -42,6 +42,12 @@
 //! * [`composed_receipt`]: fail-closed dual-gate composition and verification
 //!   (`REDEYE-COMPOSED-RECEIPT-V1`) linking [`dialogue_proof`] and
 //!   [`neutral_cal`].
+//! * [`multilabel_fold`]: the nine clause event tags as an exact `u16` mask,
+//!   their slot-swap involution, and the canonical five-tier expansion of
+//!   multi-label clauses into [`dialogue_proof`] events.
+//! * [`dual_v4_cal`]: the integer-only `DualV4Calibration` invariant verifier
+//!   and the fail-closed dual-model consensus receipt
+//!   (`REDEYE-DUAL-CONSENSUS-RECEIPT-V1`) over two [`composed_receipt`]s.
 //! * [`hash`]: BLAKE3-256 in the `"REDEYE-CONTENT-V1"` frame, and SHA-256.
 //! * [`wire`]: the byte discipline every codec shares, and the digest tags.
 //! * [`bounds`]: every bound, as a named constant.
@@ -84,12 +90,16 @@ pub mod composed_receipt;
 pub mod control_guard;
 pub mod dialogue_proof;
 pub mod drift;
+#[deny(clippy::float_arithmetic)]
+pub mod dual_v4_cal;
 pub mod eval;
 pub mod flow;
 pub mod hash;
 pub mod ir;
 pub mod label;
 pub mod memory_guard;
+#[deny(clippy::float_arithmetic)]
+pub mod multilabel_fold;
 pub mod name;
 #[deny(clippy::float_arithmetic)]
 pub mod neutral_cal;
