@@ -4836,7 +4836,7 @@ fn parse_ansi_c_quoted(chars: &mut core::iter::Peekable<core::str::Chars<'_>>, c
     }
 }
 
-fn split_shell_tokens(raw: &str) -> Vec<String> {
+pub(crate) fn split_shell_tokens(raw: &str) -> Vec<String> {
     let normalized = strip_posix_line_continuations(raw);
     let mut tokens = Vec::new();
     let mut cur = String::new();

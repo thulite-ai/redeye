@@ -304,7 +304,34 @@ pub(crate) fn decode_boundary_preserving_lookalikes(text: &str) -> Result<String
     current.push_str(text);
     let mut next = reserved_string(text.len())?;
     for _ in 0..PASSES {
-        pass_inner(&current, &mut next, &mut scratch, false);
+        pass_inner(&current, &mut next, &mut scratch, false, false);
+        if next == current {
+            return Ok(current);
+        }
+        core::mem::swap(&mut current, &mut next);
+    }
+    Ok(current)
+}
+
+/// Control-guard-only bounded 3-pass decoder that decodes multi-layer HTML,
+/// JSON/UTF-16 surrogate, and percent escapes (plus fullwidth/styled ASCII)
+/// while preserving bidi overrides/isolates, Unicode tag-block scalars,
+/// variation selectors, and zero-width/invisible format characters so
+/// [`crate::control_guard`] observes them after multi-layer decoding.
+/// Does not alter [`decode_boundary`] (`0-ULP` preserved).
+/// # Errors
+/// [`Refusal::InputTooLarge`] past [`crate::bounds::tokenizer::INPUT_BYTES`] or
+/// [`Refusal::ResourcePlanExceeded`].
+pub(crate) fn decode_boundary_preserving_controls(text: &str) -> Result<String, Refusal> {
+    if text.len() > crate::bounds::tokenizer::INPUT_BYTES {
+        return Err(Refusal::InputTooLarge);
+    }
+    let mut scratch = Scratch::for_text(text)?;
+    let mut current = reserved_string(text.len())?;
+    current.push_str(text);
+    let mut next = reserved_string(text.len())?;
+    for _ in 0..PASSES {
+        pass_inner(&current, &mut next, &mut scratch, false, true);
         if next == current {
             return Ok(current);
         }
@@ -315,10 +342,16 @@ pub(crate) fn decode_boundary_preserving_lookalikes(text: &str) -> Result<String
 
 /// One pass, `text` to `out`.
 fn pass(text: &str, out: &mut String, scratch: &mut Scratch) {
-    pass_inner(text, out, scratch, true);
+    pass_inner(text, out, scratch, true, false);
 }
 
-fn pass_inner(text: &str, out: &mut String, scratch: &mut Scratch, fold_lookalikes: bool) {
+fn pass_inner(
+    text: &str,
+    out: &mut String,
+    scratch: &mut Scratch,
+    fold_lookalikes: bool,
+    preserve_controls: bool,
+) {
     let Scratch {
         a,
         b,
@@ -327,12 +360,21 @@ fn pass_inner(text: &str, out: &mut String, scratch: &mut Scratch, fold_lookalik
         pairs,
         last,
     } = scratch;
-    fold(text, a); // step 1
+    if preserve_controls {
+        fold_preserving_controls(text, a);
+    } else {
+        fold(text, a); // step 1
+    }
     scan(a, b, '&', reference); // step 2
     scan(b, a, '\\', surrogate_pair); // step 3, first scan
     scan(a, b, '\\', escape); // step 3, second scan
     percent(b, a, bytes); // step 4
-    combining(a, b); // step 5
+    if preserve_controls {
+        b.clear();
+        b.push_str(a);
+    } else {
+        combining(a, b); // step 5
+    }
     if fold_lookalikes {
         lookalikes(b, a); // step 6
     } else {
@@ -344,7 +386,30 @@ fn pass_inner(text: &str, out: &mut String, scratch: &mut Scratch, fold_lookalik
     spaced(b, a, dot, chars, pairs, last);
     spaced(a, b, dash, chars, pairs, last);
     spaced(b, a, underscore, chars, pairs, last);
-    fold(a, out); // step 8
+    if preserve_controls {
+        fold_preserving_controls(a, out);
+    } else {
+        fold(a, out); // step 8
+    }
+}
+
+/// Fold fullwidth ASCII, ideographic space, and styled Latin to ASCII while
+/// keeping bidi controls, Unicode tag-block scalars, variation selectors, and
+/// invisible format characters intact for [`crate::control_guard`]. Never
+/// lengthens the text in scalars or UTF-8 bytes.
+fn fold_preserving_controls(src: &str, dst: &mut String) {
+    dst.clear();
+    for c in src.chars() {
+        let mapped = match u32::from(c) {
+            0xFF01..=0xFF5E => char::from_u32(u32::from(c).wrapping_sub(0xFEE0)),
+            0x3000 => Some(' '),
+            0x0305 | 0x0331..=0x0338 | 0x20D0..=0x20FF => None,
+            _ => Some(styled(c).unwrap_or(c)),
+        };
+        if let Some(ch) = mapped {
+            dst.push(ch);
+        }
+    }
 }
 
 /// Steps 1 and 8: the boundary fold, then styled Latin to ASCII.

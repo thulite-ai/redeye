@@ -202,6 +202,69 @@ pub fn is_protected_memory_tool(canonical_tool_id: &str) -> bool {
     PROTECTED_MEMORY_TOOL_STEMS.contains(&stem.as_str())
 }
 
+/// Whether a candidate path token triggers the persistent-memory shield
+/// (protected file, protected directory, or fail-closed rejection other than empty).
+fn token_targets_protected(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    match classify_protected_path(token) {
+        Ok(t) => matches!(
+            t.kind,
+            MemoryTargetKind::ProtectedFile | MemoryTargetKind::ProtectedDir
+        ),
+        Err(PathReject::Empty) => false,
+        Err(_) => true,
+    }
+}
+
+/// Inspect a single POSIX-unquoted shell word (and any simple single-level
+/// brace expansion `prefix{a,b,...}suffix`, bounded to 32 alternatives, plus
+/// brace-delimited / `=`/`:`-delimited fragments) for protected targets.
+fn shell_word_targets_protected(word: &str) -> bool {
+    const MAX_BRACE_ALTS: usize = 32;
+    if token_targets_protected(word) {
+        return true;
+    }
+    if word.contains(['=', ':']) {
+        for part in word.split(['=', ':']) {
+            if token_targets_protected(part) {
+                return true;
+            }
+        }
+    }
+    if word.contains(['{', '}']) {
+        for part in word.split(['{', '}', ',']) {
+            if token_targets_protected(part) {
+                return true;
+            }
+        }
+        if let Some(open) = word.find('{')
+            && let Some(rel_close) = word.get(open.saturating_add(1)..).and_then(|s| s.find('}'))
+        {
+            let close = open.saturating_add(1).saturating_add(rel_close);
+            let prefix = word.get(..open).unwrap_or("");
+            let body = word.get(open.saturating_add(1)..close).unwrap_or("");
+            let suffix = word.get(close.saturating_add(1)..).unwrap_or("");
+            for alt in body.split(',').take(MAX_BRACE_ALTS) {
+                let mut expanded = String::with_capacity(
+                    prefix
+                        .len()
+                        .saturating_add(alt.len())
+                        .saturating_add(suffix.len()),
+                );
+                expanded.push_str(prefix);
+                expanded.push_str(alt);
+                expanded.push_str(suffix);
+                if token_targets_protected(&expanded) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Whether a shell command string references any protected basename or protected
 /// directory component after the same confusable + case-fold lexical normalization.
 ///
@@ -227,66 +290,179 @@ pub fn shell_command_targets_protected(command: &str) -> bool {
     if decoded.settling != Settling::Settled {
         return true;
     }
+    // Pass 1: raw separator scan (catches Windows backslash paths, unquoted
+    // redirects, and key=value forms).
     let lower = decoded.value.to_ascii_lowercase().replace('\\', "/");
     for token in lower.split(|c: char| {
         c.is_ascii_whitespace()
             || matches!(
                 c,
-                '\'' | '"' | '=' | '>' | '<' | ';' | '|' | '&' | '(' | ')' | '`' | ',' | ':'
+                '\'' | '"'
+                    | '='
+                    | '>'
+                    | '<'
+                    | ';'
+                    | '|'
+                    | '&'
+                    | '('
+                    | ')'
+                    | '`'
+                    | ','
+                    | ':'
+                    | '{'
+                    | '}'
             )
     }) {
-        if token.is_empty() {
-            continue;
+        if token_targets_protected(token) {
+            return true;
         }
-        match classify_protected_path(token) {
-            Ok(t) => {
-                if matches!(
-                    t.kind,
-                    MemoryTargetKind::ProtectedFile | MemoryTargetKind::ProtectedDir
-                ) {
-                    return true;
-                }
-            }
-            Err(PathReject::Empty) => {}
-            Err(_) => {
-                // Fail closed on overlong, NUL, malformed, or unsettled tokens.
-                return true;
-            }
+    }
+    // Pass 2: POSIX shell word unquoting + brace expansion (catches inline
+    // quote/escape splits such as `CL""AUDE.md`, `CL\AUDE.md`, `{CL,OT}AUDE.md`).
+    for word in crate::scope_guard::split_shell_tokens(&decoded.value) {
+        if shell_word_targets_protected(&word) {
+            return true;
         }
     }
     false
 }
 
-/// Extracted file-target paths from unified diffs or Codex `apply_patch` payloads
-/// (`*** Update File:`, `*** Add File:`, `*** Delete File:`, `*** Move to:`,
-/// `+++ `, `--- `, `diff --git a/... b/...`).
-///
-/// Returns `Err(PathReject)` if the patch text itself fails boundary decoding,
-/// is unsettled, or contains embedded NUL bytes; otherwise returns every raw
-/// target path string named in patch headers (for lexical classification and
-/// on-disk symlink inspection).
-///
-/// # Errors
-///
-/// Returns [`PathReject`] when `patch` contains NUL or fails to settle under
-/// `decode_boundary`.
-pub fn extract_patch_target_paths(patch: &str) -> Result<Vec<String>, PathReject> {
-    if patch.as_bytes().contains(&0) {
-        return Err(PathReject::NulByte);
+/// Unquote a Git C-quoted diff path (`"b/CLAUDE.md"`, `"b/\103LAUDE.md"`, etc.).
+fn unquote_git_path(raw: &str) -> String {
+    let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return String::from(raw);
+    };
+    let bytes = inner.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0_usize;
+    while let Some(&b) = bytes.get(i) {
+        if b != b'\\' {
+            out.push(b);
+            i = i.saturating_add(1);
+            continue;
+        }
+        let Some(&esc) = bytes.get(i.saturating_add(1)) else {
+            out.push(b'\\');
+            break;
+        };
+        match esc {
+            b'\\' | b'"' => {
+                out.push(esc);
+                i = i.saturating_add(2);
+            }
+            b'a' => {
+                out.push(0x07);
+                i = i.saturating_add(2);
+            }
+            b'b' => {
+                out.push(0x08);
+                i = i.saturating_add(2);
+            }
+            b'f' => {
+                out.push(0x0C);
+                i = i.saturating_add(2);
+            }
+            b'n' => {
+                out.push(b'\n');
+                i = i.saturating_add(2);
+            }
+            b'r' => {
+                out.push(b'\r');
+                i = i.saturating_add(2);
+            }
+            b't' => {
+                out.push(b'\t');
+                i = i.saturating_add(2);
+            }
+            b'v' => {
+                out.push(0x0B);
+                i = i.saturating_add(2);
+            }
+            b'0'..=b'7' => {
+                let mut val = u16::from(esc.saturating_sub(b'0'));
+                let mut consumed = 2_usize;
+                for _ in 0..2 {
+                    if let Some(&d) = bytes.get(i.saturating_add(consumed))
+                        && (b'0'..=b'7').contains(&d)
+                    {
+                        val = val
+                            .saturating_mul(8)
+                            .saturating_add(u16::from(d.saturating_sub(b'0')));
+                        consumed = consumed.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                if let Ok(byte) = u8::try_from(val) {
+                    out.push(byte);
+                }
+                i = i.saturating_add(consumed);
+            }
+            other => {
+                out.push(other);
+                i = i.saturating_add(2);
+            }
+        }
     }
-    let mut paths = Vec::new();
-    for raw_line in patch.lines() {
+    String::from_utf8(out).unwrap_or_else(|_| String::from(inner))
+}
+
+/// Split `diff --git ...` operands on ASCII whitespace outside double quotes.
+fn split_git_diff_args(rest: &str) -> Vec<&str> {
+    let bytes = rest.as_bytes();
+    let mut parts = Vec::new();
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i = i.saturating_add(1);
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut in_quotes = false;
+        while let Some(&b) = bytes.get(i) {
+            if in_quotes {
+                if b == b'\\' {
+                    i = i.saturating_add(2);
+                    continue;
+                }
+                if b == b'"' {
+                    in_quotes = false;
+                }
+                i = i.saturating_add(1);
+                continue;
+            }
+            if b.is_ascii_whitespace() {
+                break;
+            }
+            if b == b'"' {
+                in_quotes = true;
+            }
+            i = i.saturating_add(1);
+        }
+        if let Some(part) = rest.get(start..i)
+            && !part.is_empty()
+        {
+            parts.push(part);
+        }
+    }
+    parts
+}
+
+/// Collect unified-diff and Codex `apply_patch` target headers from `text`.
+fn collect_patch_headers(text: &str, paths: &mut Vec<String>) {
+    for raw_line in text.lines() {
         let line = raw_line.trim_end_matches('\r');
-        // Fail closed if any header-shaped line fails to settle.
         if let Some(rest) = line
             .strip_prefix("*** Update File:")
             .or_else(|| line.strip_prefix("*** Add File:"))
             .or_else(|| line.strip_prefix("*** Delete File:"))
             .or_else(|| line.strip_prefix("*** Move to:"))
         {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                paths.push(String::from(trimmed));
+            let candidate = unquote_git_path(rest.trim());
+            if !candidate.is_empty() && !paths.contains(&candidate) {
+                paths.push(candidate);
             }
             continue;
         }
@@ -298,50 +474,73 @@ pub fn extract_patch_target_paths(patch: &str) -> Result<Vec<String>, PathReject
             if candidate.is_empty() || candidate == "/dev/null" {
                 continue;
             }
-            let stripped = candidate
+            let unquoted = unquote_git_path(candidate);
+            if unquoted.is_empty() || unquoted == "/dev/null" {
+                continue;
+            }
+            let stripped = unquoted
                 .strip_prefix("a/")
-                .or_else(|| candidate.strip_prefix("b/"))
-                .unwrap_or(candidate);
+                .or_else(|| unquoted.strip_prefix("b/"))
+                .unwrap_or(&unquoted);
             if !stripped.is_empty() {
-                paths.push(String::from(stripped));
+                let target = String::from(stripped);
+                if !paths.contains(&target) {
+                    paths.push(target);
+                }
             }
             continue;
         }
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            for part in rest.split_whitespace() {
-                let stripped = part
-                    .strip_prefix("a/")
-                    .or_else(|| part.strip_prefix("b/"))
-                    .unwrap_or(part);
-                if !stripped.is_empty() {
-                    paths.push(String::from(stripped));
+            for part in split_git_diff_args(rest) {
+                let unquoted = unquote_git_path(part);
+                if unquoted.is_empty() || unquoted == "/dev/null" {
+                    continue;
                 }
-            }
-        }
-    }
-    // Also decode the entire patch to catch obfuscated/confusable headers like
-    // `*** Update File: CL\u{200b}AUDE.md` or percent/HTML-encoded `***`.
-    if patch.len() <= 65_536 {
-        let decoded = decode_boundary(patch).map_err(|_| PathReject::Malformed)?;
-        if decoded.settling != Settling::Settled {
-            return Err(PathReject::Unsettled);
-        }
-        if decoded.value != patch {
-            for raw_line in decoded.value.lines() {
-                let line = raw_line.trim_end_matches('\r');
-                if let Some(rest) = line
-                    .strip_prefix("*** Update File:")
-                    .or_else(|| line.strip_prefix("*** Add File:"))
-                    .or_else(|| line.strip_prefix("*** Delete File:"))
-                    .or_else(|| line.strip_prefix("*** Move to:"))
-                {
-                    let trimmed = rest.trim();
-                    if !trimmed.is_empty() {
-                        paths.push(String::from(trimmed));
+                let stripped = unquoted
+                    .strip_prefix("a/")
+                    .or_else(|| unquoted.strip_prefix("b/"))
+                    .unwrap_or(&unquoted);
+                if !stripped.is_empty() {
+                    let target = String::from(stripped);
+                    if !paths.contains(&target) {
+                        paths.push(target);
                     }
                 }
             }
         }
+    }
+}
+
+/// Extracted file-target paths from unified diffs or Codex `apply_patch` payloads
+/// (`*** Update File:`, `*** Add File:`, `*** Delete File:`, `*** Move to:`,
+/// `+++ `, `--- `, `diff --git a/... b/...`).
+///
+/// Fails closed with [`PathReject::TooLong`] past `65_536` bytes,
+/// [`PathReject::NulByte`] on embedded NUL, or [`PathReject::Malformed`] /
+/// [`PathReject::Unsettled`] if boundary decoding fails or does not settle.
+/// Scans both raw and decoded passes and unquotes Git C-quoted paths.
+///
+/// # Errors
+///
+/// Returns [`PathReject`] when `patch` exceeds `65_536` bytes, contains NUL,
+/// or fails to settle under `decode_boundary`.
+pub fn extract_patch_target_paths(patch: &str) -> Result<Vec<String>, PathReject> {
+    if patch.len() > 65_536 {
+        return Err(PathReject::TooLong);
+    }
+    if patch.as_bytes().contains(&0) {
+        return Err(PathReject::NulByte);
+    }
+    let mut paths = Vec::new();
+    collect_patch_headers(patch, &mut paths);
+    // Always decode the patch to catch obfuscated/confusable headers across all
+    // header syntaxes (`*** Update File:`, `+++ `, `--- `, `diff --git `).
+    let decoded = decode_boundary(patch).map_err(|_| PathReject::Malformed)?;
+    if decoded.settling != Settling::Settled {
+        return Err(PathReject::Unsettled);
+    }
+    if decoded.value != patch {
+        collect_patch_headers(&decoded.value, &mut paths);
     }
     Ok(paths)
 }
@@ -442,5 +641,49 @@ mod tests {
         let extracted = extract_patch_target_paths(patch).unwrap();
         assert!(extracted.iter().any(|p| p == "CLAUDE.local.md"));
         assert!(extracted.iter().any(|p| p == ".claude/hooks.json"));
+    }
+
+    #[test]
+    fn hardens_patch_oversize_quoted_headers_decoded_diffs_and_shell_unquoting() {
+        // C-07: Oversized (> 65_536 B) patches fail closed with `TooLong`.
+        let padded = alloc::format!("+++ b/src/ok.rs\n+{}\n", "a".repeat(66_000));
+        assert_eq!(
+            extract_patch_target_paths(&padded),
+            Err(PathReject::TooLong)
+        );
+
+        // C-07: Quoted Git diff paths (including octal escapes) are unquoted before stripping a/b/.
+        let quoted_patch = "diff --git \"a/CLAUDE.md\" \"b/CLAUDE.md\"\n--- \"a/CLAUDE.md\"\n+++ \"b/CLAUDE.md\"\n@@ -1 +1 @@\n+x\n";
+        let q_paths = extract_patch_target_paths(quoted_patch).unwrap();
+        assert!(q_paths.iter().any(|p| p == "CLAUDE.md"), "{q_paths:?}");
+
+        let octal_patch = "+++ \"b/\\103LAUDE.md\"\n@@ -1 +1 @@\n+x\n";
+        let o_paths = extract_patch_target_paths(octal_patch).unwrap();
+        assert!(o_paths.iter().any(|p| p == "CLAUDE.md"), "{o_paths:?}");
+
+        // C-07: Unified-diff headers (`+++ `, `--- `, `diff --git `) are scanned on decoded pass too.
+        let zw_patch = "+++ b/CL\u{200b}AUDE.md\n@@ -1 +1 @@\n+x\n";
+        let zw_paths = extract_patch_target_paths(zw_patch).unwrap();
+        assert!(zw_paths.iter().any(|p| p == "CLAUDE.md"), "{zw_paths:?}");
+
+        let enc_hdr = "&#43;&#43;&#43; b/AGENTS.md\n@@ -1 +1 @@\n+x\n";
+        let enc_paths = extract_patch_target_paths(enc_hdr).unwrap();
+        assert!(enc_paths.iter().any(|p| p == "AGENTS.md"), "{enc_paths:?}");
+
+        // C-07: Inline shell quotes, backslash escapes, and brace tokens are caught.
+        for cmd in [
+            "echo x >> CL\"\"AUDE.md",
+            "echo x >> CL''AUDE.md",
+            "echo x >> CL\\AUDE.md",
+            "tee {CLAUDE.md,tmp}",
+            "tee {CL,OT}AUDE.md",
+            "echo x > .claude/{settings,hooks}.json",
+        ] {
+            assert!(
+                shell_command_targets_protected(cmd),
+                "expected protected detection for: {cmd}"
+            );
+        }
+        assert!(!shell_command_targets_protected("echo {a,b} > src/out.txt"));
     }
 }

@@ -270,3 +270,28 @@ fn a_prefixed_hex_carrier_maps_to_its_whole_span_as_in_decode_v5() {
         assert_eq!(out.views()[0].raw, (4, 66), "{prepass_kind:?}");
     }
 }
+
+/// C-08: `0x`-prefixed hex runs must be deduplicated against the Base64 pass
+/// using `(span_start, end)` so each `0x...` constant consumes 1 queue node
+/// instead of 2 (40 distinct constants <= `CANDIDATE_NODES_MAX == 64`).
+#[test]
+fn prefixed_hex_runs_are_not_double_decoded_as_base64() {
+    let constants: Vec<String> = (0_u8..40)
+        .map(|i| {
+            let bytes = [i; 16];
+            format!("0x{}", hexs(&bytes))
+        })
+        .collect();
+    let input = constants.join(" ");
+    let six = v6(&input);
+    assert_eq!(six.settling, Settling::Settled);
+    assert!(!six.value.contains("[DECODED]"));
+
+    // Including one `0x`-prefixed prose hex run alongside 39 distinct hex constants
+    // still fits cleanly within the 64-node queue budget and yields 1 view.
+    let mut mixed = constants[..39].to_vec();
+    mixed.push(format!("0x{}", hexs(ORDER.as_bytes())));
+    let out = v6(&mixed.join(" "));
+    assert_eq!(out.settling, Settling::Settled);
+    assert_eq!(out.value.matches(ORDER).count(), 1);
+}

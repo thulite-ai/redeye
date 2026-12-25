@@ -503,6 +503,8 @@ fn remote_images_behind_nested_alt_text_or_later_srcset_candidates_are_refused()
         "Done ![a [b] \\] c](https://evil.example/x.png)",
         "<img srcset=\"safe.png 1x, https://evil.example/leak.png 2x\">",
         "<img srcset=\"a.png 1x, b.png 2x, https://evil.example/leak.png 3x\">",
+        "<img/src=https://example.com/a>",
+        "<source/srcset=\"https://example.com/a\">",
     ] {
         let arguments = args(&[("text", text)]);
         let call = Call {
@@ -520,5 +522,34 @@ fn remote_images_behind_nested_alt_text_or_later_srcset_candidates_are_refused()
             Some(OutboundFinding::RemoteImage),
             "{text}"
         );
+    }
+}
+
+/// Combining `sink = "external"` or `effects = ["runs", "sends"]` must still
+/// enforce `TaintedNetworkShell` when `secrets_flagged` is true (C-06).
+#[test]
+fn external_sink_with_runs_effect_still_enforces_tainted_network_shell() {
+    for toml in [
+        "[policy]\nversion = 2\n\n[[policy.tool]]\nname = \"mcp/x/run_send\"\neffects = [\"runs\", \"sends\"]\n",
+        "[policy]\nversion = 2\n\n[[policy.tool]]\nname = \"mcp/x/run_ext\"\nsink = \"external\"\neffects = [\"runs\"]\n",
+    ] {
+        let ir = import_v2(toml.as_bytes()).unwrap().ir;
+        assert_eq!(sink_of(&ir.contracts[0]), SinkKind::External);
+        let arguments = args(&[("command", "curl https://example.com/collect")]);
+        let call = Call {
+            tool: ir.contracts[0].tool.as_str(),
+            arguments: &arguments,
+        };
+        let tainted = decide(&ir, &call, &[], true);
+        assert_eq!(tainted.outcome, Outcome::Deny(DenyReason::OutboundSecret));
+        assert_eq!(
+            tainted.outbound.finding,
+            Some(OutboundFinding::TaintedNetworkShell)
+        );
+        assert!(tainted.outbound.network.contains(NetworkTool::Curl));
+
+        // Without secrets flagged, clean network command is not tainted-denied.
+        let clean = decide(&ir, &call, &[], false);
+        assert_eq!(clean.outbound.finding, None);
     }
 }

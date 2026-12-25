@@ -251,8 +251,9 @@ fn html_image(bytes: &[u8], from: usize) -> bool {
         match at(bytes, index) {
             Some(b'>') | None => return false,
             Some(_) => {
-                let word_start = before(bytes, index)
-                    .is_none_or(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\'');
+                let word_start = before(bytes, index).is_none_or(|b| {
+                    b.is_ascii_whitespace() || b == b'"' || b == b'\'' || b == b'/'
+                });
                 if word_start && starts_with_ci(bytes, index, b"src") {
                     let mut after = index.saturating_add(3);
                     let set = starts_with_ci(bytes, after, b"set");
@@ -593,6 +594,10 @@ mod tests {
             "<img srcset=a.png,https://evil.example/leak.png>",
             "<picture><source srcset=\"/s.webp 1x, https://evil.example/l.webp 2x\"></picture>",
             "<SOURCE src=https://evil.example/v.mp4>",
+            // Slash separator immediately after `<img` / `<source` (HTML5).
+            "<img/src=https://example.com/a>",
+            "<img/src=\"https://example.com/pixel.png\">",
+            "<source/srcset=\"https://example.com/a\">",
         ] {
             assert!(remote_image_in(text), "{text}");
             assert_eq!(outbound_finding(text), Some(OutboundFinding::RemoteImage));

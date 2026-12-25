@@ -593,9 +593,10 @@ fn outbound_checks(
     report.network = network;
     report.finding = match sink {
         SinkKind::None => None,
-        SinkKind::External => {
-            external.or(incomplete.then_some(OutboundFinding::IncompleteInspection))
-        }
+        SinkKind::External => external
+            .or(incomplete.then_some(OutboundFinding::IncompleteInspection))
+            .or((classify && !network.is_empty() && secrets_flagged)
+                .then_some(OutboundFinding::TaintedNetworkShell)),
         SinkKind::Shell => {
             if !network.is_empty() && credential.is_some() {
                 credential

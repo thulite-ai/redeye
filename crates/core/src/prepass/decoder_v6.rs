@@ -293,7 +293,7 @@ fn carriers(
         hex_spans
             .try_reserve(1)
             .map_err(|_| Refusal::ResourcePlanExceeded)?;
-        hex_spans.push((run, end));
+        hex_spans.push((span_start, end));
         if let Some(decoded) = scratch.get(..count) {
             queue.push(decoded, how.depth, source((span_start, end)), views)?;
         }
