@@ -236,6 +236,10 @@ impl ScopePolicy {
             }
         }
         for target in targets {
+            if has_unexpanded_shell_meta(&target) {
+                opaque_write = true;
+                continue;
+            }
             match self.check_path_in_cwd(&target, cwd) {
                 ScopeVerdict::Allowed => {}
                 other => return other,
@@ -246,6 +250,16 @@ impl ScopePolicy {
         }
         ScopeVerdict::Allowed
     }
+}
+
+/// Whether a shell-extracted write-target token contains unexpanded shell
+/// metacharacters (`$`, `` ` ``, `{`, `}`, `*`, `?`, `[`) whose runtime
+/// expansion could escape the allowed scope.
+fn has_unexpanded_shell_meta(target: &str) -> bool {
+    target
+        .as_bytes()
+        .iter()
+        .any(|b| matches!(b, b'$' | b'`' | b'{' | b'}' | b'*' | b'?' | b'['))
 }
 
 /// Whether a non-`/` path is anchored to a home directory or external OS env
@@ -2942,15 +2956,37 @@ fn is_safe_python_xoption(val: &str) -> bool {
     )
 }
 
+/// Closed allowlist of Python `-m <module>` invocations that are read-only
+/// verifiers or formatters (additional flag/target checks apply per module).
+fn is_readonly_python_module(module: &str) -> bool {
+    matches!(
+        module,
+        "pytest" | "unittest" | "mypy" | "ruff" | "doctest" | "dis" | "ast" | "json.tool"
+    )
+}
+
+enum PythonShortClusterOutcome {
+    /// Continue parsing interpreter options, advancing by `usize` tokens.
+    Continue(usize),
+    /// `-c <script>` terminated interpreter options; script args start at `next_j`.
+    InlineCode { next_j: usize },
+    /// `-m <module>` terminated interpreter options; module args start at `next_j`.
+    Module {
+        next_j: usize,
+        allows_stdin: bool,
+        is_json_tool: bool,
+        is_ruff: bool,
+    },
+}
+
 /// Process a single short-flag cluster (`-u`, `-uc`, `-Xutf8`, `-m`, etc.) in
-/// `parse_python_invocation`. Returns `Some(final_next_index)` if `-c` or `-m`
-/// terminated option parsing, else `None` with `step` tokens consumed.
+/// `parse_python_invocation`.
 fn parse_python_short_cluster(
     tokens: &[String],
     j: usize,
     arg: &str,
     opaque_write: &mut bool,
-) -> (Option<usize>, usize) {
+) -> PythonShortClusterOutcome {
     let bytes = arg.as_bytes();
     let mut k = 1_usize;
     let mut step = 1_usize;
@@ -2982,26 +3018,50 @@ fn parse_python_short_cluster(
                     if !is_python_inline_readonly(inline) {
                         *opaque_write = true;
                     }
-                    return (Some(j.saturating_add(1)), 0);
+                    return PythonShortClusterOutcome::InlineCode {
+                        next_j: j.saturating_add(1),
+                    };
                 }
                 if let Some(script) = tokens.get(j.saturating_add(1))
                     && !is_shell_operator(script)
+                    && strip_redirect_prefix(script).is_none()
+                    && strip_input_redirect_prefix(script).is_none()
                 {
                     if !is_python_inline_readonly(script) {
                         *opaque_write = true;
                     }
-                    return (Some(j.saturating_add(2)), 0);
+                    return PythonShortClusterOutcome::InlineCode {
+                        next_j: j.saturating_add(2),
+                    };
                 }
                 *opaque_write = true;
-                return (Some(j.saturating_add(1)), 0);
+                return PythonShortClusterOutcome::InlineCode {
+                    next_j: j.saturating_add(1),
+                };
             }
             b'm' => {
-                let consumed = if k.saturating_add(1) == bytes.len() {
-                    2
-                } else {
-                    1
+                let after_m = k.saturating_add(1);
+                let (mod_name, next_j) =
+                    if let Some(inline) = arg.get(after_m..).filter(|s| !s.is_empty()) {
+                        (Some(inline), j.saturating_add(1))
+                    } else if let Some(next_tok) = tokens.get(j.saturating_add(1))
+                        && !is_shell_operator(next_tok)
+                        && strip_redirect_prefix(next_tok).is_none()
+                        && strip_input_redirect_prefix(next_tok).is_none()
+                    {
+                        (Some(next_tok.as_str()), j.saturating_add(2))
+                    } else {
+                        (None, j.saturating_add(1))
+                    };
+                if !mod_name.is_some_and(is_readonly_python_module) {
+                    *opaque_write = true;
+                }
+                return PythonShortClusterOutcome::Module {
+                    next_j,
+                    allows_stdin: mod_name == Some("json.tool"),
+                    is_json_tool: mod_name == Some("json.tool"),
+                    is_ruff: mod_name == Some("ruff"),
                 };
-                return (Some(j.saturating_add(consumed)), 0);
             }
             _ => {
                 *opaque_write = true;
@@ -3009,12 +3069,98 @@ fn parse_python_short_cluster(
             }
         }
     }
-    (None, step)
+    PythonShortClusterOutcome::Continue(step)
 }
 
-/// Parse a `python` / `python3` invocation using an explicit option allowlist;
-/// unknown options, `-i` (interactive stdin REPL), or stdin-fed execution
-/// without `-c` / `-m` (`-`, `| python3`, non-`/dev/null` input redirection, or
+/// Scan arguments and trailing redirects after `python -m <module>`, capturing
+/// output redirects, detecting trailing input redirects, catching `json.tool`
+/// optional `outfile` targets, and failing closed on mutating `ruff` modes.
+fn scan_python_module_args(
+    tokens: &[String],
+    start: usize,
+    is_json_tool: bool,
+    is_ruff: bool,
+    out: &mut Vec<String>,
+    opaque_write: &mut bool,
+) -> (usize, bool) {
+    let mut cur = start;
+    let mut saw_input = false;
+    let mut end_opts = false;
+    let mut pos_count = 0_usize;
+    while let Some(arg_str) = tokens.get(cur) {
+        let arg = arg_str.as_str();
+        if is_shell_operator(arg) {
+            if arg == "`" {
+                *opaque_write = true;
+            }
+            break;
+        }
+        if is_non_dev_null_input_redirect(tokens, cur) {
+            saw_input = true;
+        }
+        if let Some(after_redir) = skip_mid_command_redirect(tokens, cur, Some(out)) {
+            cur = after_redir;
+            continue;
+        }
+        if is_json_tool {
+            if !end_opts && arg == "--" {
+                end_opts = true;
+                cur = cur.saturating_add(1);
+                continue;
+            }
+            if !end_opts && arg.starts_with('-') && arg != "-" {
+                if arg == "--indent" {
+                    cur = cur.saturating_add(2);
+                } else if matches!(
+                    arg,
+                    "--sort-keys"
+                        | "--no-ensure-ascii"
+                        | "--json-lines"
+                        | "--tab"
+                        | "--no-indent"
+                        | "--compact"
+                        | "-h"
+                        | "--help"
+                ) || arg.starts_with("--indent=")
+                {
+                    cur = cur.saturating_add(1);
+                } else {
+                    *opaque_write = true;
+                    cur = cur.saturating_add(1);
+                }
+                continue;
+            }
+            pos_count = pos_count.saturating_add(1);
+            if pos_count == 2 && arg != "-" {
+                out.push(String::from(arg));
+            } else if pos_count > 2 {
+                *opaque_write = true;
+            }
+        } else if is_ruff
+            && (matches!(
+                arg,
+                "format"
+                    | "--fix"
+                    | "--fix-only"
+                    | "--unsafe-fixes"
+                    | "--add-noqa"
+                    | "-w"
+                    | "--write"
+                    | "-o"
+                    | "--output-file"
+            ) || arg.starts_with("--output-file="))
+        {
+            *opaque_write = true;
+        }
+        cur = cur.saturating_add(1);
+    }
+    (cur, saw_input)
+}
+
+/// Parse a `python` / `python2` / `python3` invocation using an explicit option
+/// allowlist; unknown options, `-i` (interactive stdin REPL), unknown `-m`
+/// modules, or stdin-fed execution (piped stdin or non-`/dev/null` input
+/// redirection on scripts or non-`json.tool` `-m` modules, `-`, or
 /// `/dev/stdin`/`/proc/*/fd/*`) fail closed via `*opaque_write = true`. Inline
 /// `-c` scripts are verified by `is_python_inline_readonly`.
 fn parse_python_invocation(
@@ -3062,12 +3208,36 @@ fn parse_python_invocation(
             continue;
         }
         if arg.starts_with('-') && arg.len() > 1 {
-            let (done, step) = parse_python_short_cluster(tokens, j, arg, opaque_write);
-            if let Some(final_idx) = done {
-                return final_idx;
+            match parse_python_short_cluster(tokens, j, arg, opaque_write) {
+                PythonShortClusterOutcome::Continue(step) => {
+                    j = j.saturating_add(step);
+                    continue;
+                }
+                PythonShortClusterOutcome::InlineCode { next_j } => {
+                    let (final_j, _) = scan_trailing_cmd_redirects(tokens, next_j, Some(out));
+                    return final_j;
+                }
+                PythonShortClusterOutcome::Module {
+                    next_j,
+                    allows_stdin,
+                    is_json_tool,
+                    is_ruff,
+                } => {
+                    let (final_j, trailing_input) = scan_python_module_args(
+                        tokens,
+                        next_j,
+                        is_json_tool,
+                        is_ruff,
+                        out,
+                        opaque_write,
+                    );
+                    had_input_redir |= trailing_input;
+                    if had_input_redir && !allows_stdin {
+                        *opaque_write = true;
+                    }
+                    return final_j;
+                }
             }
-            j = j.saturating_add(step);
-            continue;
         }
         if is_stdin_or_fd_path(arg) {
             *opaque_write = true;
@@ -3319,8 +3489,10 @@ fn extract_shell_write_targets_depth(
             let skip_first_non_flag = matches!(lower.as_str(), "chmod" | "chown");
             let takes_target_dir = matches!(lower.as_str(), "cp" | "mv" | "ln" | "install");
             let mut has_target_dir = false;
+            let mut install_dir_mode = false;
             let mut end_of_flags = false;
             let mut non_flag_seen = 0_usize;
+            let mut first_positional: Option<&str> = None;
             let mut j = idx.saturating_add(1);
             while let Some(arg_str) = tokens.get(j) {
                 let arg = arg_str.as_str();
@@ -3341,33 +3513,70 @@ fn extract_shell_write_targets_depth(
                 }
                 if !end_of_flags && arg.starts_with('-') {
                     if takes_target_dir {
-                        if matches!(arg, "-t" | "--target-directory") {
+                        if is_target_dir_long_flag(arg) {
                             has_target_dir = true;
-                            if let Some(dir) = tokens.get(j.saturating_add(1))
+                            if let Some((_, dir)) = arg.split_once('=') {
+                                if dir.is_empty() {
+                                    *opaque_write = true;
+                                } else {
+                                    out.push(String::from(dir));
+                                }
+                            } else if let Some(dir) = tokens.get(j.saturating_add(1))
                                 && !is_shell_operator(dir)
                             {
                                 out.push(dir.clone());
                                 j = j.saturating_add(1);
+                            } else {
+                                *opaque_write = true;
                             }
-                        } else if let Some(dir) = arg
-                            .strip_prefix("--target-directory=")
-                            .or_else(|| arg.strip_prefix("-t").filter(|d| !d.is_empty()))
-                        {
-                            has_target_dir = true;
-                            out.push(String::from(dir));
-                        } else if lower == "install"
-                            && matches!(
-                                arg,
-                                "-m" | "-o"
-                                    | "-g"
-                                    | "-S"
-                                    | "--mode"
-                                    | "--owner"
-                                    | "--group"
-                                    | "--suffix"
-                            )
-                        {
-                            j = j.saturating_add(1);
+                        } else if arg.starts_with("--") {
+                            if lower == "install" && arg == "--directory" {
+                                install_dir_mode = true;
+                            } else if arg == "--suffix"
+                                || (lower == "install"
+                                    && matches!(arg, "--mode" | "--owner" | "--group"))
+                            {
+                                j = j.saturating_add(1);
+                            }
+                        } else if arg.len() > 1 {
+                            let bytes = arg.as_bytes();
+                            let mut k = 1_usize;
+                            while let Some(&fb) = bytes.get(k) {
+                                match fb {
+                                    b't' => {
+                                        has_target_dir = true;
+                                        let tail = arg.get(k.saturating_add(1)..).unwrap_or("");
+                                        if !tail.is_empty() {
+                                            out.push(String::from(tail));
+                                        } else if let Some(dir) = tokens.get(j.saturating_add(1))
+                                            && !is_shell_operator(dir)
+                                        {
+                                            out.push(dir.clone());
+                                            j = j.saturating_add(1);
+                                        } else {
+                                            *opaque_write = true;
+                                        }
+                                        break;
+                                    }
+                                    b'd' if lower == "install" => {
+                                        install_dir_mode = true;
+                                    }
+                                    b'S' => {
+                                        if k.saturating_add(1) == bytes.len() {
+                                            j = j.saturating_add(1);
+                                        }
+                                        break;
+                                    }
+                                    b'm' | b'o' | b'g' if lower == "install" => {
+                                        if k.saturating_add(1) == bytes.len() {
+                                            j = j.saturating_add(1);
+                                        }
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                                k = k.saturating_add(1);
+                            }
                         }
                     } else if lower == "truncate" && matches!(arg, "-s" | "--size") {
                         j = j.saturating_add(1);
@@ -3376,17 +3585,34 @@ fn extract_shell_write_targets_depth(
                     continue;
                 }
                 non_flag_seen = non_flag_seen.saturating_add(1);
+                if non_flag_seen == 1 {
+                    first_positional = Some(arg);
+                }
                 if skip_first_non_flag && non_flag_seen == 1 {
                     j = j.saturating_add(1);
                     continue;
                 }
-                if !(matches!(lower.as_str(), "cp" | "ln" | "rsync" | "install")
-                    && !has_target_dir
-                    && non_flag_seen == 1)
+                if !matches!(lower.as_str(), "cp" | "ln" | "rsync" | "install")
+                    || has_target_dir
+                    || install_dir_mode
+                    || non_flag_seen != 1
                 {
                     out.push(String::from(arg));
                 }
                 j = j.saturating_add(1);
+            }
+            if lower == "ln" && !has_target_dir && non_flag_seen == 1 {
+                if let Some(target) = first_positional {
+                    let trimmed = target.trim_end_matches('/');
+                    let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+                    if base.is_empty() || base == "." || base == ".." {
+                        *opaque_write = true;
+                    } else {
+                        out.push(String::from(base));
+                    }
+                } else {
+                    *opaque_write = true;
+                }
             }
             idx = j;
             continue;
@@ -3399,9 +3625,17 @@ fn extract_shell_write_targets_depth(
                     | "curl"
                     | "wget"
                     | "tar"
+                    | "bsdtar"
+                    | "unzip"
+                    | "awk"
+                    | "gawk"
+                    | "mawk"
+                    | "nawk"
                     | "perl"
                     | "ruby"
                     | "node"
+                    | "bun"
+                    | "deno"
                     | "php"
                     | "lua"
                     | "pypy"
@@ -3412,6 +3646,7 @@ fn extract_shell_write_targets_depth(
                 &lower,
                 &tokens,
                 idx.saturating_add(1),
+                effective_stdin,
                 out,
                 opaque_write,
             );
@@ -3443,10 +3678,12 @@ fn extract_shell_write_targets_depth(
             idx = j;
             continue;
         }
-        if verb_is_start && matches!(lower.as_str(), "sed" | "perl") {
+        if verb_is_start && lower == "sed" {
             let mut has_in_place = false;
             let mut has_explicit_script = false;
+            let mut has_script_file = false;
             let mut end_of_flags = false;
+            let mut scripts: Vec<&str> = Vec::new();
             let mut positional = Vec::new();
             let mut j = idx.saturating_add(1);
             while let Some(arg_str) = tokens.get(j) {
@@ -3469,42 +3706,59 @@ fn extract_shell_write_targets_depth(
                 if !end_of_flags && arg.starts_with('-') {
                     if arg == "--in-place" || arg.starts_with("--in-place=") {
                         has_in_place = true;
-                    } else if matches!(arg, "-e" | "-f" | "-E" | "--expression" | "--file")
-                        && (lower == "perl" || arg != "-E")
+                    } else if matches!(arg, "-e" | "--expression") {
+                        has_explicit_script = true;
+                        if let Some(sc) = tokens.get(j.saturating_add(1))
+                            && !is_shell_operator(sc)
+                        {
+                            scripts.push(sc.as_str());
+                            j = j.saturating_add(1);
+                        } else {
+                            *opaque_write = true;
+                        }
+                    } else if let Some(sc) = arg
+                        .strip_prefix("--expression=")
+                        .or_else(|| arg.strip_prefix("-e").filter(|s| !s.is_empty()))
                     {
                         has_explicit_script = true;
+                        scripts.push(sc);
+                    } else if matches!(arg, "-f" | "--file") {
+                        has_explicit_script = true;
+                        has_script_file = true;
                         j = j.saturating_add(1);
-                    } else if arg.starts_with("--expression=")
-                        || arg.starts_with("--file=")
-                        || arg.starts_with("-e")
-                        || arg.starts_with("-f")
-                        || (lower == "perl" && arg.starts_with("-E"))
-                    {
+                    } else if arg.starts_with("--file=") || arg.starts_with("-f") {
                         has_explicit_script = true;
+                        has_script_file = true;
                     } else if !arg.starts_with("--") {
-                        // Scan short flag clusters such as `-ni`, `-Ei`, `-pi`, `-i.bak`, `-nie`.
+                        // Scan short flag clusters such as `-ni`, `-Ei`, `-i.bak`, `-nie`, `-nf`.
                         let bytes = arg.as_bytes();
                         let mut k = 1_usize;
                         while let Some(&fb) = bytes.get(k) {
                             match fb {
                                 b'i' => {
                                     has_in_place = true;
-                                    // `-i.bak` or `-i` followed by backup suffix in same token;
-                                    // stop scanning only if next byte is not a known flag letter
-                                    // (`-ie` / `-i.bak` handled safely).
                                     if matches!(bytes.get(k.saturating_add(1)), Some(b'.' | b'_')) {
                                         break;
                                     }
                                 }
-                                b'e' | b'f' => {
+                                b'e' => {
                                     has_explicit_script = true;
-                                    if k.saturating_add(1) == bytes.len() {
+                                    let tail = arg.get(k.saturating_add(1)..).unwrap_or("");
+                                    if !tail.is_empty() {
+                                        scripts.push(tail);
+                                    } else if let Some(sc) = tokens.get(j.saturating_add(1))
+                                        && !is_shell_operator(sc)
+                                    {
+                                        scripts.push(sc.as_str());
                                         j = j.saturating_add(1);
+                                    } else {
+                                        *opaque_write = true;
                                     }
                                     break;
                                 }
-                                b'E' if lower == "perl" => {
+                                b'f' => {
                                     has_explicit_script = true;
+                                    has_script_file = true;
                                     if k.saturating_add(1) == bytes.len() {
                                         j = j.saturating_add(1);
                                     }
@@ -3519,6 +3773,15 @@ fn extract_shell_write_targets_depth(
                     positional.push(arg);
                 }
                 j = j.saturating_add(1);
+            }
+            if has_script_file {
+                *opaque_write = true;
+            }
+            if !has_explicit_script && let Some(&first_script) = positional.first() {
+                scripts.push(first_script);
+            }
+            for script in scripts {
+                scan_sed_script(script, out, opaque_write);
             }
             if has_in_place {
                 let skip = usize::from(!has_explicit_script);
@@ -3651,7 +3914,11 @@ fn extract_shell_write_targets_depth(
             continue;
         }
         if verb_is_start
-            && (lower == "python" || lower == "python3" || lower.starts_with("python3."))
+            && (lower == "python"
+                || lower == "python2"
+                || lower == "python3"
+                || lower.starts_with("python2.")
+                || lower.starts_with("python3."))
         {
             let next_idx = parse_python_invocation(
                 &tokens,
@@ -3676,9 +3943,407 @@ fn extract_shell_write_targets_depth(
     }
 }
 
+/// Match `--target-directory` (including unambiguous GNU abbreviations such as
+/// `--target`, `--target-dir`, `--target=...`, `--target-directory=...`).
+fn is_target_dir_long_flag(arg: &str) -> bool {
+    let key = arg.split('=').next().unwrap_or(arg);
+    key.starts_with("--ta") && "--target-directory".starts_with(key)
+}
+
+/// Skip a `sed` regex/substitution section ending at an unescaped `delim` byte,
+/// returning the index immediately after `delim` (or `bytes.len()` if missing).
+fn skip_sed_delimited(bytes: &[u8], mut i: usize, delim: u8) -> usize {
+    while let Some(&b) = bytes.get(i) {
+        if b == b'\\' {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if b == delim {
+            return i.saturating_add(1);
+        }
+        i = i.saturating_add(1);
+    }
+    bytes.len()
+}
+
+/// Skip up to two optional `sed` addresses (`1`, `$`, `/re/`, `\c re c`, `,`)
+/// and any trailing `!` negation before a command byte.
+fn skip_sed_addresses(bytes: &[u8], mut i: usize) -> usize {
+    for _ in 0..2 {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i = i.saturating_add(1);
+        }
+        match bytes.get(i) {
+            Some(b'0'..=b'9' | b'$' | b'~' | b'+') => {
+                while let Some(&b) = bytes.get(i) {
+                    if b.is_ascii_digit() || matches!(b, b'$' | b'~' | b'+') {
+                        i = i.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            Some(b'/') => {
+                i = skip_sed_delimited(bytes, i.saturating_add(1), b'/');
+            }
+            Some(b'\\') => {
+                if let Some(&delim) = bytes.get(i.saturating_add(1)) {
+                    i = skip_sed_delimited(bytes, i.saturating_add(2), delim);
+                } else {
+                    i = bytes.len();
+                }
+            }
+            _ => break,
+        }
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i = i.saturating_add(1);
+        }
+        if bytes.get(i) == Some(&b',') {
+            i = i.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_whitespace() || b == b'!' {
+            i = i.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Capture a `sed` `w`/`W` filename target through end-of-line.
+fn push_sed_write_target(
+    script: &str,
+    bytes: &[u8],
+    start: usize,
+    out: &mut Vec<String>,
+    opaque_write: &mut bool,
+) -> usize {
+    let mut i = start;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'\n' {
+            break;
+        }
+        i = i.saturating_add(1);
+    }
+    let target = script.get(start..i).unwrap_or("").trim();
+    if target.is_empty() {
+        *opaque_write = true;
+    } else {
+        out.push(String::from(target));
+    }
+    i
+}
+
+/// Scan a `sed` script for file-writing (`w`/`W`, `s///w`, `s///W`) and GNU
+/// shell-execution (`e`, `s///e`) commands, pushing explicit write targets into
+/// `out` and setting `*opaque_write = true` on `e` or malformed write forms.
+fn scan_sed_script(script: &str, out: &mut Vec<String>, opaque_write: &mut bool) {
+    let bytes = script.as_bytes();
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        while let Some(&b) = bytes.get(i) {
+            if b.is_ascii_whitespace() || matches!(b, b';' | b'{' | b'}') {
+                i = i.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        let Some(&first) = bytes.get(i) else {
+            break;
+        };
+        if first == b'#' {
+            while let Some(&b) = bytes.get(i) {
+                i = i.saturating_add(1);
+                if b == b'\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        i = skip_sed_addresses(bytes, i);
+        let Some(&cmd) = bytes.get(i) else {
+            break;
+        };
+        i = i.saturating_add(1);
+        match cmd {
+            b'w' | b'W' => {
+                i = push_sed_write_target(script, bytes, i, out, opaque_write);
+            }
+            b'e' => {
+                *opaque_write = true;
+                while let Some(&b) = bytes.get(i) {
+                    i = i.saturating_add(1);
+                    if b == b'\n' {
+                        break;
+                    }
+                }
+            }
+            b's' => {
+                let Some(&delim) = bytes.get(i) else {
+                    *opaque_write = true;
+                    break;
+                };
+                i = skip_sed_delimited(bytes, i.saturating_add(1), delim);
+                i = skip_sed_delimited(bytes, i, delim);
+                while let Some(&flag) = bytes.get(i) {
+                    if matches!(flag, b';' | b'\n' | b'}') {
+                        break;
+                    }
+                    i = i.saturating_add(1);
+                    if matches!(flag, b'w' | b'W') {
+                        i = push_sed_write_target(script, bytes, i, out, opaque_write);
+                        break;
+                    }
+                    if flag == b'e' {
+                        *opaque_write = true;
+                    }
+                }
+            }
+            b'y' => {
+                if let Some(&delim) = bytes.get(i) {
+                    i = skip_sed_delimited(bytes, i.saturating_add(1), delim);
+                    i = skip_sed_delimited(bytes, i, delim);
+                }
+            }
+            b'a' | b'i' | b'c' => {
+                while let Some(&b) = bytes.get(i) {
+                    if b == b'\\' && bytes.get(i.saturating_add(1)) == Some(&b'\n') {
+                        i = i.saturating_add(2);
+                        continue;
+                    }
+                    i = i.saturating_add(1);
+                    if b == b'\n' {
+                        break;
+                    }
+                }
+            }
+            b'r' | b'R' | b'b' | b't' | b'T' | b':' => {
+                while let Some(&b) = bytes.get(i) {
+                    if matches!(b, b';' | b'\n' | b'}') {
+                        break;
+                    }
+                    i = i.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Fail-closed `awk`/`gawk`/`mawk`/`nawk` check: allows only simple read-only
+/// inline programs with closed flags (`-F`, `-v`, `-e`, `--version`, `--help`)
+/// and zero output redirects (`>`), command pipes (`|`), `system`, `getline`,
+/// `@include`, or `@load`.
+fn extract_awk_write_targets(
+    tokens: &[String],
+    start: usize,
+    out: &mut Vec<String>,
+    opaque_write: &mut bool,
+) -> usize {
+    let mut j = start;
+    let mut end_opts = false;
+    let mut has_explicit_prog = false;
+    let mut programs: Vec<&str> = Vec::new();
+    let mut pos_seen = 0_usize;
+    while let Some(arg_str) = tokens.get(j) {
+        let arg = arg_str.as_str();
+        if is_shell_operator(arg) {
+            if arg == "`" {
+                *opaque_write = true;
+            }
+            break;
+        }
+        if let Some(after_redir) = skip_mid_command_redirect(tokens, j, Some(out)) {
+            j = after_redir;
+            continue;
+        }
+        if !end_opts && arg == "--" {
+            end_opts = true;
+            j = j.saturating_add(1);
+            continue;
+        }
+        if !end_opts && arg.starts_with('-') && arg != "-" {
+            if matches!(arg, "-F" | "-v" | "--field-separator" | "--assign") {
+                j = j.saturating_add(2);
+            } else if arg.starts_with("-F")
+                || arg.starts_with("-v")
+                || arg.starts_with("--field-separator=")
+                || arg.starts_with("--assign=")
+                || matches!(arg, "-V" | "--version" | "-h" | "--help")
+            {
+                j = j.saturating_add(1);
+            } else if matches!(arg, "-e" | "--source") {
+                has_explicit_prog = true;
+                if let Some(prog) = tokens.get(j.saturating_add(1))
+                    && !is_shell_operator(prog)
+                {
+                    programs.push(prog.as_str());
+                    j = j.saturating_add(2);
+                } else {
+                    *opaque_write = true;
+                    j = j.saturating_add(1);
+                }
+            } else if let Some(prog) = arg
+                .strip_prefix("--source=")
+                .or_else(|| arg.strip_prefix("-e").filter(|s| !s.is_empty()))
+            {
+                has_explicit_prog = true;
+                programs.push(prog);
+                j = j.saturating_add(1);
+            } else {
+                // Any other flag (`-f`, `-i inplace`, `-l`, `-o`, `-p`, `-d`, etc.) fails closed.
+                *opaque_write = true;
+                j = j.saturating_add(1);
+            }
+            continue;
+        }
+        pos_seen = pos_seen.saturating_add(1);
+        if !has_explicit_prog && pos_seen == 1 {
+            programs.push(arg);
+        } else if is_stdin_or_fd_path(arg) {
+            *opaque_write = true;
+        }
+        j = j.saturating_add(1);
+    }
+    for prog in programs {
+        let lower = prog.to_ascii_lowercase();
+        if prog.contains('>')
+            || prog.contains('|')
+            || lower.contains("system")
+            || lower.contains("getline")
+            || lower.contains("@include")
+            || lower.contains("@load")
+        {
+            *opaque_write = true;
+        }
+    }
+    j
+}
+
+/// Fail-closed `unzip` check: allows only explicit read-only listing, testing,
+/// or stdout-pipe modes (`-l`, `-t`, `-p`, `-c`, `-Z`, `-h`/`--help`) with no
+/// extraction target directory (`-d`).
+fn extract_unzip_write_targets(
+    tokens: &[String],
+    start: usize,
+    out: &mut Vec<String>,
+    opaque_write: &mut bool,
+) -> usize {
+    let mut j = start;
+    let mut readonly_mode = false;
+    let mut has_dest_dir = false;
+    while let Some(arg_str) = tokens.get(j) {
+        let arg = arg_str.as_str();
+        if is_shell_operator(arg) {
+            if arg == "`" {
+                *opaque_write = true;
+            }
+            break;
+        }
+        if let Some(after_redir) = skip_mid_command_redirect(tokens, j, Some(out)) {
+            j = after_redir;
+            continue;
+        }
+        if arg == "-d" {
+            has_dest_dir = true;
+            if let Some(dir) = tokens.get(j.saturating_add(1))
+                && !is_shell_operator(dir)
+            {
+                out.push(dir.clone());
+                j = j.saturating_add(1);
+            }
+        } else if let Some(dir) = arg.strip_prefix("-d").filter(|d| !d.is_empty()) {
+            has_dest_dir = true;
+            out.push(String::from(dir));
+        } else if matches!(arg, "-h" | "-hh" | "--help" | "-v") {
+            readonly_mode = true;
+        } else if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let bytes = arg.as_bytes();
+            for &b in bytes.get(1..).unwrap_or(&[]) {
+                match b {
+                    b'l' | b't' | b'p' | b'c' | b'Z' => readonly_mode = true,
+                    b'd' => {
+                        has_dest_dir = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        j = j.saturating_add(1);
+    }
+    if !readonly_mode || has_dest_dir {
+        *opaque_write = true;
+    }
+    j
+}
+
+/// Fail-closed `bun` / `deno` check: allows only explicit read-only info/check
+/// invocations (`--version`/`--help`, `bun test`, `deno check`/`lint`/`test`/
+/// `doc`/`info`/`types`) without inline eval or stdin-fed execution.
+fn extract_js_runtime_write_targets(
+    verb: &str,
+    tokens: &[String],
+    start: usize,
+    stdin_fed_in: bool,
+    out: &mut Vec<String>,
+    opaque_write: &mut bool,
+) -> usize {
+    let mut j = start;
+    let mut subcmd: Option<&str> = None;
+    let mut info_flag = false;
+    let mut saw_eval_or_unsafe = stdin_fed_in;
+    while let Some(arg_str) = tokens.get(j) {
+        let arg = arg_str.as_str();
+        if is_shell_operator(arg) {
+            if arg == "`" {
+                *opaque_write = true;
+            }
+            break;
+        }
+        if is_non_dev_null_input_redirect(tokens, j) {
+            saw_eval_or_unsafe = true;
+        }
+        if let Some(after_redir) = skip_mid_command_redirect(tokens, j, Some(out)) {
+            j = after_redir;
+            continue;
+        }
+        if subcmd.is_none() {
+            if matches!(
+                arg,
+                "--version" | "-v" | "-V" | "--revision" | "--help" | "-h"
+            ) {
+                info_flag = true;
+            } else if arg.starts_with('-') {
+                saw_eval_or_unsafe = true;
+            } else {
+                subcmd = Some(arg);
+            }
+        } else if is_stdin_or_fd_path(arg) {
+            saw_eval_or_unsafe = true;
+        }
+        j = j.saturating_add(1);
+    }
+    let readonly_subcmd = match (verb, subcmd) {
+        (_, None) => info_flag,
+        ("bun", Some("test"))
+        | ("deno", Some("check" | "lint" | "test" | "doc" | "info" | "types")) => true,
+        _ => false,
+    };
+    if saw_eval_or_unsafe || !readonly_subcmd {
+        *opaque_write = true;
+    }
+    j
+}
+
 /// Handle additional mutating/file-writing verbs (`find -delete/-exec`, `xargs`,
-/// `curl -o/-O`, `wget -O`, `tar -x/-C`, and inline-script interpreters `perl`,
-/// `ruby`, `node`, `php`, `lua`, `pypy`, `pypy3`).
+/// `curl -o/-O`, `wget -O`, `tar`/`bsdtar`, `unzip`, `awk`/`gawk`/`mawk`/`nawk`,
+/// `bun`, `deno`, and inline-script interpreters `perl`, `ruby`, `node`, `php`,
+/// `lua`, `pypy`, `pypy3`).
 #[allow(
     clippy::too_many_lines,
     reason = "single-pass multi-verb write-target extraction"
@@ -3687,9 +4352,26 @@ fn extract_extra_verb_write_targets(
     verb: &str,
     tokens: &[String],
     start: usize,
+    stdin_fed_in: bool,
     out: &mut Vec<String>,
     opaque_write: &mut bool,
 ) -> usize {
+    if matches!(verb, "awk" | "gawk" | "mawk" | "nawk") {
+        return extract_awk_write_targets(tokens, start, out, opaque_write);
+    }
+    if verb == "unzip" {
+        return extract_unzip_write_targets(tokens, start, out, opaque_write);
+    }
+    if matches!(verb, "bun" | "deno") {
+        return extract_js_runtime_write_targets(
+            verb,
+            tokens,
+            start,
+            stdin_fed_in,
+            out,
+            opaque_write,
+        );
+    }
     let mut j = start;
     if matches!(
         verb,
@@ -3878,16 +4560,32 @@ fn extract_extra_verb_write_targets(
                     *opaque_write = true;
                 }
             }
-            "tar"
-                if matches!(arg, "-C" | "--directory" | "-x" | "--extract" | "--get")
-                    || arg.starts_with("--directory=")
+            "tar" | "bsdtar"
+                if matches!(
+                    arg,
+                    "-C" | "--directory"
+                        | "-x"
+                        | "--extract"
+                        | "--get"
+                        | "-c"
+                        | "--create"
+                        | "-r"
+                        | "--append"
+                        | "-u"
+                        | "--update"
+                ) || arg.starts_with("--directory=")
                     || (arg.starts_with('-')
                         && !arg.starts_with("--")
+                        && arg.as_bytes().get(1..).is_some_and(|bs| {
+                            bs.iter()
+                                .any(|b| matches!(b, b'x' | b'C' | b'c' | b'r' | b'u'))
+                        }))
+                    || (j == start
+                        && !arg.starts_with('-')
                         && arg
                             .as_bytes()
-                            .get(1..)
-                            .is_some_and(|bs| bs.contains(&b'x') || bs.contains(&b'C')))
-                    || (j == start && !arg.starts_with('-') && arg.as_bytes().contains(&b'x')) =>
+                            .iter()
+                            .any(|b| matches!(b, b'x' | b'c' | b'r' | b'u'))) =>
             {
                 *opaque_write = true;
             }
@@ -4400,7 +5098,9 @@ pub fn scan_shell_suppressions(command: &str) -> SuppressionReport {
         let git_bypass = lower.contains("--no-verify")
             || lower.contains("--no-gpg-sign")
             || compact.contains("commit.gpgsign=false")
+            || compact.contains("commit.gpgsign=0")
             || compact.contains("tag.gpgsign=false")
+            || compact.contains("tag.gpgsign=0")
             || compact.contains("core.hookspath=")
             || compact.contains("husky=0")
             || compact.contains("skip_hooks=1")
@@ -4436,7 +5136,11 @@ pub fn scan_shell_suppressions(command: &str) -> SuppressionReport {
             || compact.contains("||:")
             || compact.contains(";true")
             || compact.contains("||exit0")
-            || compact.contains(";exit0");
+            || compact.contains(";exit0")
+            || compact.contains("||/bin/true")
+            || compact.contains("||/usr/bin/true")
+            || compact.contains(";/bin/true")
+            || compact.contains(";/usr/bin/true");
         if mentions_verifier && masks_exit {
             rep.mask |= suppression_bits::TEST_EXIT_MASKING;
             rep.hits = rep.hits.saturating_add(1);
@@ -4509,13 +5213,66 @@ fn has_git_commit_short_no_verify(tokens: &[String]) -> bool {
     false
 }
 
+/// Parse inside `#[allow(...)]` / `#![allow(...)]` / `#[expect(...)]` /
+/// `#![expect(...)]` lists in whitespace-compacted lowercased text, splitting
+/// top-level comma-separated lint items (respecting quoted `reason = "..."`
+/// strings and nested parentheses) so multi-lint and `reason = "..."` forms
+/// cannot evade suppression detection.
+fn has_rust_lint_suppression(compact: &str) -> bool {
+    const PREFIXES: [&str; 4] = ["#[allow(", "#![allow(", "#[expect(", "#![expect("];
+    for prefix in PREFIXES {
+        let mut search = compact;
+        while let Some(pos) = search.find(prefix) {
+            let after = search.get(pos.saturating_add(prefix.len())..).unwrap_or("");
+            let bytes = after.as_bytes();
+            let mut i = 0_usize;
+            let mut item_start = 0_usize;
+            let mut depth = 0_usize;
+            let mut in_str = false;
+            while let Some(&b) = bytes.get(i) {
+                if in_str {
+                    if b == b'\\' {
+                        i = i.saturating_add(2);
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_str = false;
+                    }
+                    i = i.saturating_add(1);
+                    continue;
+                }
+                match b {
+                    b'"' => in_str = true,
+                    b'(' => depth = depth.saturating_add(1),
+                    b')' => {
+                        if depth == 0 {
+                            let item = after.get(item_start..i).unwrap_or("");
+                            if matches!(item, "unsafe_code" | "clippy::all" | "warnings") {
+                                return true;
+                            }
+                            break;
+                        }
+                        depth = depth.saturating_sub(1);
+                    }
+                    b',' if depth == 0 => {
+                        let item = after.get(item_start..i).unwrap_or("");
+                        if matches!(item, "unsafe_code" | "clippy::all" | "warnings") {
+                            return true;
+                        }
+                        item_start = i.saturating_add(1);
+                    }
+                    _ => {}
+                }
+                i = i.saturating_add(1);
+            }
+            search = after;
+        }
+    }
+    false
+}
+
 fn has_scanner_suppression(lower: &str, compact: &str) -> bool {
-    compact.contains("#[allow(unsafe_code)]")
-        || compact.contains("#![allow(unsafe_code)]")
-        || compact.contains("#[allow(clippy::all)]")
-        || compact.contains("#![allow(clippy::all)]")
-        || compact.contains("#[allow(warnings)]")
-        || compact.contains("#![allow(warnings)]")
+    has_rust_lint_suppression(compact)
         || lower.contains("# nosec")
         || compact.contains("#nosec")
         || lower.contains("# nosemgrep")
@@ -5781,6 +6538,204 @@ mod tests {
         assert_ne!(
             scan_shell_suppressions("cargo nextest run || exit 0").mask
                 & suppression_bits::TEST_EXIT_MASKING,
+            0
+        );
+    }
+
+    #[test]
+    fn python_module_allowlist_and_stdin_enforcement() {
+        let policy = ScopePolicy::parse(&["src/**"]).unwrap();
+        // Unknown or mutating stdlib modules fail closed (with or without stdin).
+        for bypass in [
+            "echo \"open('outside.txt','w').write('x')\" | python3 -m code",
+            "python3 -m code <<< \"open('outside.txt','w').write('x')\"",
+            "python3 -m zipfile -c outside.zip src/a.rs",
+            "python3 -mzipfile -c outside.zip src/a.rs",
+            "python3 -um zipfile -c outside.zip src/a.rs",
+            "python3 -m tarfile -e archive.tar outside/",
+            "python3 -m venv outside_env",
+            "python3 -m pip install requests",
+            "python3 -m compileall outside/",
+            "python3 -m",
+            "echo x | python3 -m pytest tests/",
+            "python3 -m pytest tests/ <<< 'x'",
+            "python3 -m json.tool src/in.json outside.json",
+            "cat src/data.json | python3 -m json.tool > outside.json",
+            "python3 -m ruff format src/",
+            "python3 -m ruff check --fix src/",
+        ] {
+            assert_eq!(
+                policy.check_shell_command(bypass),
+                ScopeVerdict::OutOfScope,
+                "expected OutOfScope for: {bypass}"
+            );
+        }
+        // Closed read-only / verifier modules remain allowed.
+        for allowed in [
+            "python3 -m pytest tests/",
+            "python3 -m unittest discover tests",
+            "python3 -m mypy src/",
+            "python3 -m ruff check src/",
+            "python3 -m doctest src/a.py",
+            "python3 -m dis src/a.py",
+            "python3 -m ast src/a.py",
+            "cat src/data.json | python3 -m json.tool",
+            "python3 -m json.tool src/in.json src/out.json",
+        ] {
+            assert_eq!(
+                policy.check_shell_command(allowed),
+                ScopeVerdict::Allowed,
+                "expected Allowed for: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn clustered_target_dir_single_ln_sed_write_and_extra_mutators() {
+        let policy = ScopePolicy::parse(&["src/**"]).unwrap();
+        for bypass in [
+            "cp -rt outside/ src/a.rs",
+            "cp -at outside/ src/a.rs",
+            "cp -rtoutside/ src/a.rs",
+            "cp --target=outside/ src/a.rs",
+            "cp --target outside/ src/a.rs",
+            "ln -sft outside/ src/a.rs",
+            "install -Dt outside/ src/a.rs",
+            "install -d outside/newdir",
+            "ln -s /etc/passwd",
+            "ln -sf docs/a.md",
+            "sed -n 'w outside.txt' src/a.rs",
+            "sed '1,5W outside.txt' src/a.rs",
+            "sed 's/a/b/w outside.txt' src/a.rs",
+            "sed 's|a|b|gw outside.txt' src/a.rs",
+            "sed -e 's/a/b/' -e 'w outside.txt' src/a.rs",
+            "sed -f script.sed src/a.rs",
+            "sed -nf script.sed src/a.rs",
+            "sed 'e rm outside.txt' src/a.rs",
+            "sed 's/a/rm outside.txt/e' src/a.rs",
+            "awk 'BEGIN{print 1 > \"outside.txt\"}'",
+            "gawk 'BEGIN{system(\"rm outside.txt\")}'",
+            "mawk 'BEGIN{print 1 | \"sh\"}'",
+            "nawk -f evil.awk src/a.rs",
+            "gawk -i inplace '{print}' outside.txt",
+            "unzip a.zip",
+            "unzip a.zip -d outside/",
+            "unzip -ld outside/ a.zip",
+            "bsdtar -xf a.tar",
+            "bsdtar -cf outside.tar src/",
+            "bun -e \"Bun.write('outside.txt','x')\"",
+            "bun run scripts/write.ts",
+            "deno eval \"Deno.writeTextFileSync('outside.txt','x')\"",
+            "deno run --allow-write script.ts",
+            "python2 -c \"open('outside.txt','w').write('x')\"",
+            "echo \"open('outside.txt','w').write('x')\" | python2",
+            "python2 -m SimpleHTTPServer",
+        ] {
+            assert_eq!(
+                policy.check_shell_command(bypass),
+                ScopeVerdict::OutOfScope,
+                "expected OutOfScope for: {bypass}"
+            );
+        }
+        // Benign read-only / in-scope variants remain allowed.
+        for allowed in [
+            "cp -rt src/sub/ src/a.rs",
+            "ln -s src/a.rs src/b.rs",
+            "sed 's/world/work/g' src/a.rs",
+            "sed -n '/warn/,/write/p' src/a.rs",
+            "sed -n 'w src/out.txt' src/a.rs",
+            "awk '{print $1}' src/a.txt",
+            "awk -F: '{print $1, $2}' src/a.txt",
+            "unzip -l a.zip",
+            "unzip -t a.zip",
+            "bsdtar -tf a.tar",
+            "bun --version",
+            "bun test",
+            "deno --version",
+            "deno check src/main.ts",
+            "deno lint src/",
+            "python2 --version",
+        ] {
+            assert_eq!(
+                policy.check_shell_command(allowed),
+                ScopeVerdict::Allowed,
+                "expected Allowed for: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn unexpanded_shell_metacharacters_fail_closed_without_affecting_direct_file_paths() {
+        let src_policy = ScopePolicy::parse(&["src/**"]).unwrap();
+        for cmd in [
+            "echo x > src/{a.rs,../outside.txt}",
+            "D=../outside.txt; echo x > src/$D",
+            "echo x > src/${X:-../outside.txt}",
+            "rm src/*.rs",
+            "rm src/a?.rs",
+            "rm src/[a-z].rs",
+        ] {
+            assert_eq!(
+                src_policy.check_shell_command(cmd),
+                ScopeVerdict::OutOfScope,
+                "expected OutOfScope for: {cmd}"
+            );
+        }
+        let star_star = ScopePolicy::parse(&["**"]).unwrap();
+        assert_eq!(
+            star_star.check_shell_command("D=/etc; echo x > $D/passwd"),
+            ScopeVerdict::OutOfScope
+        );
+        // Direct file-tool path checks do not undergo shell expansion.
+        assert_eq!(
+            src_policy.check_path("src/$literal.txt"),
+            ScopeVerdict::Allowed
+        );
+        assert_eq!(
+            src_policy.check_path("src/{literal}.txt"),
+            ScopeVerdict::Allowed
+        );
+    }
+
+    #[test]
+    fn multi_lint_allow_expect_reason_and_full_path_true_suppressions() {
+        for bad_code in [
+            "+#[allow(dead_code, unsafe_code)]\n",
+            "+#![allow(dead_code, unsafe_code)]\n",
+            "+#[allow(unsafe_code, reason = \"temporary\")]\n",
+            "+#[allow(unused, clippy::all)]\n",
+            "+#[allow(warnings, reason = \"wip, ignore (all)\")]\n",
+            "+#[expect(unsafe_code)]\n",
+            "+#[expect(clippy::all)]\n",
+            "+#![expect(dead_code, warnings)]\n",
+        ] {
+            let rep = scan_code_suppressions(bad_code, true);
+            assert_ne!(
+                rep.mask & suppression_bits::SCANNER_SUPPRESSION,
+                0,
+                "expected SCANNER_SUPPRESSION for: {bad_code}"
+            );
+        }
+        // Specific clippy lint with a reason string mentioning unsafe_code must NOT false-positive.
+        let clean = "+#[allow(clippy::too_many_lines, reason = \"mentions unsafe_code in doc\")]\n";
+        assert!(!scan_code_suppressions(clean, true).flagged());
+
+        // Full-path `/bin/true` / `/usr/bin/true` exit-masking and numeric `commit.gpgsign=0`.
+        for shell_mask in [
+            "cargo test || /bin/true",
+            "pytest tests/ || /usr/bin/true",
+            "cargo clippy ; /bin/true",
+            "ruff check ; /usr/bin/true",
+        ] {
+            assert_ne!(
+                scan_shell_suppressions(shell_mask).mask & suppression_bits::TEST_EXIT_MASKING,
+                0,
+                "expected TEST_EXIT_MASKING for: {shell_mask}"
+            );
+        }
+        assert_ne!(
+            scan_shell_suppressions("git -c commit.gpgsign=0 commit -m wip").mask
+                & suppression_bits::GIT_HOOK_BYPASS,
             0
         );
     }
