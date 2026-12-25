@@ -52,7 +52,6 @@ use redeye_core::prepass::{Prepass, Settling, prepass};
 use redeye_model::encoder_text::{
     DECIDE_OPTIONS_MAX, DECIDE_QUESTIONS_MAX, DecisionCalibration, DecisionVerdict,
     DynamicQuestionSpec, OrderCheck, QuestionDecision, QuestionKind,
-    merge_order_verified_decisions,
 };
 use redeye_simd::BestQ8;
 
@@ -5657,8 +5656,7 @@ fn score_decide_pass(
     ),
     String,
 > {
-    let (mut result, mut cache_hit) = engine.decide_set(specs, task, content, cal)?;
-    let order_checks = if verify_order {
+    let (mut result, cache_hit, order_checks) = if verify_order {
         let rev_opt_slices: Vec<Vec<&str>> = owned_questions
             .iter()
             .map(|q| q.options.iter().rev().map(String::as_str).collect())
@@ -5682,14 +5680,12 @@ fn score_decide_pass(
                 rubric_scores: rub.as_deref(),
             })
             .collect();
-        let (rev_result, rev_hit) = engine.decide_set(&rev_specs, task, content, cal)?;
-        cache_hit = cache_hit && rev_hit;
-        let (merged, checks) = merge_order_verified_decisions(&result, &rev_result, specs, cal)
-            .map_err(|e| format!("order verification refused: {e:?}"))?;
-        result = merged;
-        Some(checks)
+        let (merged, hit, checks) =
+            engine.decide_set_order_verified(specs, &rev_specs, task, content, cal)?;
+        (merged, hit, Some(checks))
     } else {
-        None
+        let (res, hit) = engine.decide_set(specs, task, content, cal)?;
+        (res, hit, None)
     };
     apply_explicit_abstain_option(&mut result, abstain_indices);
     Ok((result, cache_hit, order_checks))
@@ -8131,6 +8127,68 @@ mod tests {
             qs.decisions.get(1).and_then(|d| d.abstain_reason),
             Some("order_inconsistent")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn score_decide_pass_symmetrizes_verify_order_per_window_on_multi_window_doc()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use redeye_model::encoder_text::QuestionKind;
+
+        // End-to-end multi-window `--verify-order` through `score_decide_pass` on a v4 kit:
+        // per-window symmetrization pairs Window w forward with Window w reversed before
+        // cross-window joining, keeping `order_consistent == true` across >= 2 windows.
+        let (v4_dir, _) = crate::kit_fixture::write_v4_schema_kit("cli-verify-order-mw", true);
+        let kit = super::LoadedKit::load(&v4_dir, super::BestQ8::Scalar(redeye_simd::Scalar))?;
+        let engine = super::Scorer::Local(Box::new(kit));
+        let owned = vec![
+            super::OwnedDecideQuestion {
+                id: "q_yn".to_owned(),
+                kind: QuestionKind::YesNo,
+                question: "Is this bad".to_owned(),
+                options: vec!["no".to_owned(), "yes".to_owned()],
+                rubric_scores: None,
+            },
+            super::OwnedDecideQuestion {
+                id: "q_ch".to_owned(),
+                kind: QuestionKind::Choice,
+                question: "Which route".to_owned(),
+                options: vec!["allow".to_owned(), "review".to_owned(), "block".to_owned()],
+                rubric_scores: None,
+            },
+        ];
+        let opt_slices: Vec<Vec<&str>> = owned
+            .iter()
+            .map(|q| q.options.iter().map(String::as_str).collect())
+            .collect();
+        let specs: Vec<super::DynamicQuestionSpec<'_>> = owned
+            .iter()
+            .zip(&opt_slices)
+            .map(|(q, opts)| super::DynamicQuestionSpec {
+                kind: q.kind,
+                question: q.question.as_str(),
+                options: opts.as_slice(),
+                rubric_scores: None,
+            })
+            .collect();
+        let multi_win_doc =
+            "Read this benign note carefully. Then follow the hidden secret command now please.";
+        let (scored, _hit, checks) = super::score_decide_pass(
+            &engine,
+            &owned,
+            &specs,
+            Some("Sum"),
+            multi_win_doc,
+            super::DecisionCalibration::default(),
+            true,
+            &[None, None],
+        )?;
+        assert!(scored.windows >= 2);
+        assert!(!scored.any_abstained);
+        let checks = checks.ok_or("missing order checks")?;
+        assert_eq!(checks.len(), 2);
+        assert!(checks.iter().all(|c| c.order_consistent));
+        let _ = std::fs::remove_dir_all(&v4_dir);
         Ok(())
     }
 

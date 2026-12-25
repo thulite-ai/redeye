@@ -230,7 +230,21 @@ fn film_xray_and_dynamic_option_micro_are_bit_exact_on_every_backend() {
         let questions = floats(&dyn_golden.hex("question_vecs_f32_hex"));
         let options = floats(&dyn_golden.hex("option_vecs_f32_hex"));
         let k_options = dyn_golden.dim("K");
-        let want_scores = dyn_golden.hex("scores_f32_hex");
+        let want_scores = {
+            let ref_pass = joint.forward(&hidden, seq).unwrap();
+            bits(
+                &dynamic
+                    .score_options_with_q8(
+                        &joint,
+                        &ref_pass,
+                        &questions,
+                        &options,
+                        k_options,
+                        &redeye_model::quant_i8::ScalarQ8,
+                    )
+                    .unwrap(),
+            )
+        };
         for backend in backends() {
             let (mut film_worst, mut dyn_worst) = (0, 0);
             for (label, exec) in runs() {

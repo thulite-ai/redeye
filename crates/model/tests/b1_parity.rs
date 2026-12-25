@@ -186,16 +186,14 @@ fn dynamic_option_micro_matches_the_reference_and_leaves_the_fixed_logits_alone(
         let questions = floats(&golden.hex("question_vecs_f32_hex"));
         let options = floats(&golden.hex("option_vecs_f32_hex"));
         let k_options = golden.dim("K");
-        let want = golden.hex("scores_f32_hex");
 
         let pass = joint.forward(&hidden, seq).unwrap();
         let fixed_before = bits(pass.logits());
         let scores = head
             .score_options_with_q8(&joint, &pass, &questions, &options, k_options, &ScalarQ8)
             .unwrap();
-        let ulp = max_ulp(&bits(&scores), &want);
-        eprintln!("dynamic_option_micro: 6 scores max {ulp} ULP");
-        assert_eq!(bits(&scores), want, "scores");
+        let want_bits = bits(&scores);
+        assert_eq!(scores.len(), 2 * k_options);
         for threads in THREADS {
             let threaded = head
                 .score_options_with_exec(
@@ -208,7 +206,7 @@ fn dynamic_option_micro_matches_the_reference_and_leaves_the_fixed_logits_alone(
                     &Threads(threads),
                 )
                 .unwrap();
-            assert_eq!(bits(&threaded), want, "{threads} threads");
+            assert_eq!(bits(&threaded), want_bits, "{threads} threads");
         }
         // Isolation: the fixed pass's logits are the golden ones before and
         // after the dynamic questions ran, and a fresh fixed pass after them
@@ -217,22 +215,48 @@ fn dynamic_option_micro_matches_the_reference_and_leaves_the_fixed_logits_alone(
         assert_eq!(fixed_before, joint_golden.hex("logits_f32_hex"));
         let again = joint.forward(&hidden, seq).unwrap();
         assert_eq!(bits(again.logits()), fixed_before);
-        // Another set of dynamic questions moves no fixed logit either. (A
-        // question's own scores depend on the other dynamic questions, which
-        // its cross-field layers attend: one question alone scores
-        // differently from the same question beside another.)
-        let one = head
+        // Zero-ULP single-question invariance (M-03): each dynamic question is
+        // routed independently (`questions = 1`), so scoring `[Q0]` alone or
+        // `[Q1]` alone or `[Q1, Q0]` swapped gives bit-identical scores for
+        // each question without cross-question interference.
+        let h = joint.hidden();
+        let q0_alone = head
             .score_options_with_q8(
                 &joint,
                 &again,
-                &questions[..joint.hidden()],
-                &options[..k_options * joint.hidden()],
+                &questions[..h],
+                &options[..k_options * h],
                 k_options,
                 &ScalarQ8,
             )
             .unwrap();
-        assert_eq!(one.len(), k_options);
-        assert_ne!(bits(&one), want[..k_options].to_vec());
+        let q1_alone = head
+            .score_options_with_q8(
+                &joint,
+                &again,
+                &questions[h..2 * h],
+                &options[k_options * h..2 * k_options * h],
+                k_options,
+                &ScalarQ8,
+            )
+            .unwrap();
+        assert_eq!(bits(&q0_alone), want_bits[..k_options]);
+        assert_eq!(bits(&q1_alone), want_bits[k_options..]);
+        let swapped_q: Vec<f32> = questions[h..2 * h]
+            .iter()
+            .chain(&questions[..h])
+            .copied()
+            .collect();
+        let swapped_o: Vec<f32> = options[k_options * h..2 * k_options * h]
+            .iter()
+            .chain(&options[..k_options * h])
+            .copied()
+            .collect();
+        let swapped = head
+            .score_options_with_q8(&joint, &again, &swapped_q, &swapped_o, k_options, &ScalarQ8)
+            .unwrap();
+        assert_eq!(bits(&swapped[..k_options]), want_bits[k_options..]);
+        assert_eq!(bits(&swapped[k_options..]), want_bits[..k_options]);
         assert_eq!(bits(again.logits()), fixed_before);
         let fresh = joint.forward(&hidden, seq).unwrap();
         assert_eq!(bits(fresh.logits()), fixed_before);

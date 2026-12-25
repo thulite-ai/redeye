@@ -806,8 +806,10 @@ pub fn score_options_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
     )
     .map_err(TextError::Framing)?;
 
-    // 3. Score every window and keep the cautious window (lowest option-0 probability).
-    let mut best: Option<(Vec<f32>, Vec<f32>)> = None;
+    // 3. Score every window: binary questions keep the cautious window (lowest
+    //    option-0 probability); unordered multi-way choices (`K > 2`) use the
+    //    option-order-invariant sorted `(margin, top1)` key.
+    let mut best: Option<(WindowSelectionKey, Vec<f32>, Vec<f32>)> = None;
     for index in 0..framed.ranges().len() {
         let window = framed
             .window(&body, tok.lines.sep, index)
@@ -823,15 +825,21 @@ pub fn score_options_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
         }
         let mut probs = logits.clone();
         ops::softmax(&mut probs).map_err(|_| TextError::Encoder(EncoderError::Nonfinite))?;
+        let key = if options.len() == 2 {
+            WindowSelectionKey::YesNoNegProb(probs.first().copied().ok_or(TextError::Shape)?)
+        } else {
+            let (m, t1) = choice_window_key(&logits)?;
+            WindowSelectionKey::ChoiceMarginTop1(m, t1)
+        };
         let take = match &best {
             None => true,
-            Some((_, prev_probs)) => probs.first() < prev_probs.first(),
+            Some((prev_key, _, _)) => key.is_better_than(*prev_key),
         };
         if take {
-            best = Some((logits, probs));
+            best = Some((key, logits, probs));
         }
     }
-    let (logits, probabilities) = best.ok_or(TextError::Shape)?;
+    let (_, logits, probabilities) = best.ok_or(TextError::Shape)?;
     let mut winner = 0_usize;
     let mut best_logit = logits.first().copied().ok_or(TextError::Shape)?;
     for (idx, &val) in logits.iter().enumerate().skip(1) {
@@ -1121,7 +1129,161 @@ struct LegacyQuestionPlan {
     ranges: Vec<Range<usize>>,
 }
 
-type WindowChoice = (Vec<f32>, Vec<f32>, Vec<f32>);
+/// Option-order-invariant selection key `(margin, top1)` for `QuestionKind::Choice`.
+///
+/// Sorts a scratch copy of `cal_logits` descending before running certified
+/// [`ops::softmax`] so every permutation of the same multiset of logits yields
+/// the exact bit-identical `(margin, top1)` key, avoiding 1-ULP summation-order
+/// tie-flips across permutations.
+fn choice_window_key(cal_logits: &[f32]) -> Result<(f32, f32), TextError> {
+    let mut sorted = Vec::new();
+    sorted
+        .try_reserve_exact(cal_logits.len())
+        .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+    sorted.extend_from_slice(cal_logits);
+    sorted.sort_unstable_by(|a, b| b.total_cmp(a));
+    ops::softmax(&mut sorted).map_err(|_| TextError::Encoder(EncoderError::Nonfinite))?;
+    let top1 = sorted.first().copied().ok_or(TextError::Shape)?;
+    let top2 = sorted.get(1).copied().ok_or(TextError::Shape)?;
+    let margin = (top1 - top2).max(0.0_f32);
+    if !margin.is_finite() || !top1.is_finite() {
+        return Err(TextError::Encoder(EncoderError::Nonfinite));
+    }
+    Ok((margin, top1))
+}
+
+fn rubric_expected_score(probs: &[f32], rubric_scores: Option<&[f32]>) -> Result<f32, TextError> {
+    let mut acc = 0.0_f32;
+    for (idx, &p) in probs.iter().enumerate() {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "idx < DECIDE_OPTIONS_MAX (64), exact in f32"
+        )]
+        let level_val = rubric_scores
+            .and_then(|s| s.get(idx).copied())
+            .unwrap_or(idx as f32);
+        acc += p * level_val;
+    }
+    if !acc.is_finite() {
+        return Err(TextError::Encoder(EncoderError::Nonfinite));
+    }
+    Ok(acc)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WindowSelectionKey {
+    /// Binary `YesNo`: lower option-0 (`"no"`) probability is more cautious.
+    YesNoNegProb(f32),
+    /// Unordered `Choice`: higher option-order-invariant `(margin, top1)` wins.
+    ChoiceMarginTop1(f32, f32),
+    /// Ordinal `Rubric`: higher expected rubric score wins.
+    RubricExpected(f32),
+}
+
+impl WindowSelectionKey {
+    fn compute(
+        kind: QuestionKind,
+        cal_logits: &[f32],
+        probs: &[f32],
+        rubric_scores: Option<&[f32]>,
+    ) -> Result<Self, TextError> {
+        match kind {
+            QuestionKind::YesNo => Ok(Self::YesNoNegProb(
+                probs.first().copied().ok_or(TextError::Shape)?,
+            )),
+            QuestionKind::Choice => {
+                let (margin, top1) = choice_window_key(cal_logits)?;
+                Ok(Self::ChoiceMarginTop1(margin, top1))
+            }
+            QuestionKind::Rubric => Ok(Self::RubricExpected(rubric_expected_score(
+                probs,
+                rubric_scores,
+            )?)),
+        }
+    }
+
+    fn is_better_than(self, prev: Self) -> bool {
+        match (self, prev) {
+            (Self::YesNoNegProb(a), Self::YesNoNegProb(b)) => a < b,
+            (Self::ChoiceMarginTop1(m_a, t_a), Self::ChoiceMarginTop1(m_b, t_b)) => m_a
+                .total_cmp(&m_b)
+                .then_with(|| t_a.total_cmp(&t_b))
+                .is_gt(),
+            (Self::RubricExpected(a), Self::RubricExpected(b)) => a > b,
+            _ => false,
+        }
+    }
+}
+
+struct SelectedWindow {
+    key: WindowSelectionKey,
+    logits: Vec<f32>,
+    calibrated_logits: Vec<f32>,
+    probabilities: Vec<f32>,
+}
+
+struct SelectedVerifiedWindow {
+    window: SelectedWindow,
+    check: OrderCheck,
+}
+
+fn calibrate_and_softmax(
+    raw_logits: &[f32],
+    temperature: f32,
+) -> Result<(Vec<f32>, Vec<f32>), TextError> {
+    let mut cal_logits = Vec::new();
+    cal_logits
+        .try_reserve_exact(raw_logits.len())
+        .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+    for &v in raw_logits {
+        let scaled = v / temperature;
+        if !scaled.is_finite() {
+            return Err(TextError::Encoder(EncoderError::Nonfinite));
+        }
+        cal_logits.push(scaled);
+    }
+    let mut probs = Vec::new();
+    probs
+        .try_reserve_exact(cal_logits.len())
+        .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+    probs.extend_from_slice(&cal_logits);
+    ops::softmax(&mut probs).map_err(|_| TextError::Encoder(EncoderError::Nonfinite))?;
+    Ok((cal_logits, probs))
+}
+
+fn argmax_top1_top2(probabilities: &[f32]) -> Result<(usize, f32, f32), TextError> {
+    let mut winner = 0_usize;
+    let mut top1 = probabilities.first().copied().ok_or(TextError::Shape)?;
+    let mut top2 = 0.0_f32;
+    for (idx, &p) in probabilities.iter().enumerate().skip(1) {
+        if p > top1 {
+            top2 = top1;
+            top1 = p;
+            winner = idx;
+        } else if p > top2 {
+            top2 = p;
+        }
+    }
+    Ok((winner, top1, top2))
+}
+
+/// Per-window raw uncalibrated option logits for a batch of dynamic questions
+/// prior to cross-window joining.
+///
+/// `per_question_windows[q][w]` holds the `K_q` raw logits for question `q` on
+/// document window `w`, enabling exact per-window `--verify-order` pairing
+/// before cross-window aggregation via [`merge_order_verified_window_logits`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowedQuestionSet {
+    /// Maximum number of document windows scored across the batch.
+    pub windows: usize,
+    /// Per-question per-window raw logits (`[question][window][option]`).
+    pub per_question_windows: Vec<Vec<Vec<f32>>>,
+    /// Combined pre-pass settling state across questions, options, task, and content.
+    pub settling: Settling,
+    /// Whether the task fit within its limit or was cut.
+    pub task: TaskRead,
+}
 
 /// One pre-encoded question + candidate option vectors ready for zero-overhead
 /// reuse across multiple documents against the same admitted [`JointBoundEncoder`].
@@ -1327,29 +1489,27 @@ pub fn prepare_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
 }
 
 /// Score a [`PreparedQuestionSet`] against `content` (with optional `task`),
-/// encoding each document window through the backbone **exactly once** and
-/// skipping question/option re-encoding entirely.
+/// returning every window's raw uncalibrated option logits per question before
+/// cross-window joining.
 ///
 /// # Errors
 ///
-/// `TextError::Shape` on mismatched prepared vectors, missing dynamic head, or
-/// invalid calibration (`temperature < 1.0` or out-of-range thresholds); plus
-/// any tokenizer, framing, or encoder refusal.
+/// `TextError::Shape` on mismatched prepared vectors or missing dynamic head;
+/// plus any tokenizer, framing, or encoder refusal.
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "single-pass window loop over prepared vectors plus deterministic calibration/abstention"
+    reason = "single-pass per-window scoring across SharedState, LegacyBidirectional, and DynamicOptionHead"
 )]
-pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
+pub fn score_prepared_question_set_joint_windows<K: Q8Kernels + Sync, E: Executor + ?Sized>(
     bound: &JointBoundEncoder<K>,
     tok: &AdmittedTokenizer,
     prepared: &PreparedQuestionSet,
     task: Option<&str>,
     content: &str,
     mode: TaskMode,
-    cal: DecisionCalibration,
     exec: &E,
-) -> Result<ScoredQuestionSet, TextError> {
+) -> Result<WindowedQuestionSet, TextError> {
     let use_lora = bound.has_decide_lora();
     if (!bound.has_dynamic() && !use_lora)
         || prepared.questions.is_empty()
@@ -1357,7 +1517,6 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
     {
         return Err(TextError::Shape);
     }
-    validate_calibration(cal)?;
     let trained = bound.trained();
     if tok.digest != trained.tokenizer || prepared.tokenizer != tok.digest {
         return Err(TextError::TokenizerDigest);
@@ -1414,7 +1573,7 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
         })
         .collect();
 
-    // Encode shared task & content ONCE and frame exact windows.
+    // Encode shared task & content ONCE.
     let mut settling = prepared.settling;
     let (task_ids, task_set) = match task.map(|t| tok.encode(t)).transpose()? {
         Some((ids, s)) => (Some(ids), s),
@@ -1433,12 +1592,11 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
     ];
     check_ids(&pieces, |id| tok.table.is_special(id), outside)?;
 
-    // Run ONE backbone + joint pass per document window, keeping each question's cautious window.
-    let mut best_per_q: Vec<Option<WindowChoice>> = Vec::new();
-    best_per_q
+    let mut per_question_windows: Vec<Vec<Vec<f32>>> = Vec::new();
+    per_question_windows
         .try_reserve_exact(prepared.questions.len())
         .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
-    best_per_q.resize_with(prepared.questions.len(), || None);
+    per_question_windows.resize_with(prepared.questions.len(), Vec::new);
 
     let windows_run: usize;
     let task_read: TaskRead;
@@ -1492,6 +1650,11 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
                 )?;
                 let ranges = plan_lora_windows(body.len(), doc_rem, overlap)?;
                 windows_run = ranges.len();
+                for q_wins in &mut per_question_windows {
+                    q_wins
+                        .try_reserve_exact(windows_run)
+                        .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+                }
 
                 let opt_slice_storage: Vec<Vec<&[u32]>> = prepared
                     .questions
@@ -1528,33 +1691,15 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
                             })?;
                         for (q_idx, raw_logits) in batch_out {
                             let pq = prepared.questions.get(q_idx).ok_or(TextError::Shape)?;
-                            let slot = best_per_q.get_mut(q_idx).ok_or(TextError::Shape)?;
                             if raw_logits.len() != pq.option_count
                                 || raw_logits.iter().any(|v| !v.is_finite())
                             {
                                 return Err(TextError::Shape);
                             }
-                            let mut cal_logits = Vec::new();
-                            cal_logits
-                                .try_reserve_exact(raw_logits.len())
-                                .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
-                            for &v in &raw_logits {
-                                let scaled = v / cal.temperature;
-                                if !scaled.is_finite() {
-                                    return Err(TextError::Encoder(EncoderError::Nonfinite));
-                                }
-                                cal_logits.push(scaled);
-                            }
-                            let mut probs = cal_logits.clone();
-                            ops::softmax(&mut probs)
-                                .map_err(|_| TextError::Encoder(EncoderError::Nonfinite))?;
-                            let take = match slot {
-                                None => true,
-                                Some((_, _, prev_probs)) => probs.first() < prev_probs.first(),
-                            };
-                            if take {
-                                *slot = Some((raw_logits, cal_logits, probs));
-                            }
+                            let q_wins = per_question_windows
+                                .get_mut(q_idx)
+                                .ok_or(TextError::Shape)?;
+                            q_wins.push(raw_logits);
                         }
                     }
                 }
@@ -1612,8 +1757,14 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
                 )?;
                 windows_run = max_q_windows;
 
-                for ((slot, pq), plan) in best_per_q.iter_mut().zip(&prepared.questions).zip(&plans)
+                for ((q_wins, pq), plan) in per_question_windows
+                    .iter_mut()
+                    .zip(&prepared.questions)
+                    .zip(&plans)
                 {
+                    q_wins
+                        .try_reserve_exact(plan.ranges.len())
+                        .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
                     let opt_slices: Vec<&[u32]> = pq.option_ids.iter().map(Vec::as_slice).collect();
                     for range in &plan.ranges {
                         let body_win = body.get(range.clone()).unwrap_or(&[]);
@@ -1640,27 +1791,7 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
                         {
                             return Err(TextError::Shape);
                         }
-                        let mut cal_logits = Vec::new();
-                        cal_logits
-                            .try_reserve_exact(raw_logits.len())
-                            .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
-                        for &v in &raw_logits {
-                            let scaled = v / cal.temperature;
-                            if !scaled.is_finite() {
-                                return Err(TextError::Encoder(EncoderError::Nonfinite));
-                            }
-                            cal_logits.push(scaled);
-                        }
-                        let mut probs = cal_logits.clone();
-                        ops::softmax(&mut probs)
-                            .map_err(|_| TextError::Encoder(EncoderError::Nonfinite))?;
-                        let take = match slot {
-                            None => true,
-                            Some((_, _, prev_probs)) => probs.first() < prev_probs.first(),
-                        };
-                        if take {
-                            *slot = Some((raw_logits, cal_logits, probs));
-                        }
+                        q_wins.push(raw_logits);
                     }
                 }
             }
@@ -1682,7 +1813,12 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
         .map_err(TextError::Framing)?;
         windows_run = framed.ranges().len();
         task_read = framed.task();
-        for index in 0..framed.ranges().len() {
+        for q_wins in &mut per_question_windows {
+            q_wins
+                .try_reserve_exact(windows_run)
+                .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+        }
+        for index in 0..windows_run {
             let window = framed
                 .window(&body, tok.lines.sep, index)
                 .ok_or(TextError::Encoder(EncoderError::Resource))?;
@@ -1695,7 +1831,7 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
             if batch_logits.len() != prepared.questions.len() {
                 return Err(TextError::Shape);
             }
-            for ((slot, raw_logits), pq) in best_per_q
+            for ((q_wins, raw_logits), pq) in per_question_windows
                 .iter_mut()
                 .zip(batch_logits)
                 .zip(&prepared.questions)
@@ -1704,77 +1840,93 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
                 {
                     return Err(TextError::Shape);
                 }
-                let mut cal_logits = Vec::new();
-                cal_logits
-                    .try_reserve_exact(raw_logits.len())
-                    .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
-                for &v in &raw_logits {
-                    let scaled = v / cal.temperature;
-                    if !scaled.is_finite() {
-                        return Err(TextError::Encoder(EncoderError::Nonfinite));
-                    }
-                    cal_logits.push(scaled);
-                }
-                let mut probs = cal_logits.clone();
-                ops::softmax(&mut probs)
-                    .map_err(|_| TextError::Encoder(EncoderError::Nonfinite))?;
-                let take = match slot {
-                    None => true,
-                    Some((_, _, prev_probs)) => probs.first() < prev_probs.first(),
-                };
-                if take {
-                    *slot = Some((raw_logits, cal_logits, probs));
-                }
+                q_wins.push(raw_logits);
             }
         }
     }
 
-    // Finalize calibrated probabilities, top1/top2 margin, entropy, rubric score & abstention.
+    if per_question_windows.iter().any(Vec::is_empty) {
+        return Err(TextError::Shape);
+    }
+
+    Ok(WindowedQuestionSet {
+        windows: windows_run,
+        per_question_windows,
+        settling,
+        task: task_read,
+    })
+}
+
+/// Join per-window raw option logits from a single-order [`WindowedQuestionSet`]
+/// into a calibrated [`ScoredQuestionSet`].
+fn finalize_windowed_question_set(
+    windowed: &WindowedQuestionSet,
+    questions: &[PreparedQuestion],
+    cal: DecisionCalibration,
+) -> Result<ScoredQuestionSet, TextError> {
+    validate_calibration(cal)?;
+    if windowed.per_question_windows.len() != questions.len() {
+        return Err(TextError::Shape);
+    }
     let mut decisions = Vec::new();
     decisions
-        .try_reserve_exact(prepared.questions.len())
+        .try_reserve_exact(questions.len())
         .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
     let mut any_abstained = false;
 
-    for (slot, pq) in best_per_q.into_iter().zip(&prepared.questions) {
-        let (logits, calibrated_logits, probabilities) = slot.ok_or(TextError::Shape)?;
-        let mut winner = 0_usize;
-        let mut top1 = probabilities.first().copied().ok_or(TextError::Shape)?;
-        let mut top2 = 0.0_f32;
-        for (idx, &p) in probabilities.iter().enumerate().skip(1) {
-            if p > top1 {
-                top2 = top1;
-                top1 = p;
-                winner = idx;
-            } else if p > top2 {
-                top2 = p;
+    for (q_wins, pq) in windowed.per_question_windows.iter().zip(questions) {
+        if q_wins.is_empty() {
+            return Err(TextError::Shape);
+        }
+        let mut best: Option<SelectedWindow> = None;
+        for raw_logits in q_wins {
+            if raw_logits.len() != pq.option_count || raw_logits.iter().any(|v| !v.is_finite()) {
+                return Err(TextError::Shape);
+            }
+            let (cal_logits, probs) = calibrate_and_softmax(raw_logits, cal.temperature)?;
+            let key = WindowSelectionKey::compute(
+                pq.kind,
+                &cal_logits,
+                &probs,
+                pq.rubric_scores.as_deref(),
+            )?;
+            let take = match &best {
+                None => true,
+                Some(prev) => key.is_better_than(prev.key),
+            };
+            if take {
+                let mut owned_raw = Vec::new();
+                owned_raw
+                    .try_reserve_exact(raw_logits.len())
+                    .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+                owned_raw.extend_from_slice(raw_logits);
+                best = Some(SelectedWindow {
+                    key,
+                    logits: owned_raw,
+                    calibrated_logits: cal_logits,
+                    probabilities: probs,
+                });
             }
         }
+        let SelectedWindow {
+            logits,
+            calibrated_logits,
+            probabilities,
+            ..
+        } = best.ok_or(TextError::Shape)?;
+        let (winner, top1, top2) = argmax_top1_top2(&probabilities)?;
         let margin = (top1 - top2).max(0.0_f32);
         let entropy = shannon_entropy_nats(&probabilities)?;
         let expected_score = if pq.kind == QuestionKind::Rubric {
-            let mut acc = 0.0_f32;
-            for (idx, &p) in probabilities.iter().enumerate() {
-                #[allow(
-                    clippy::cast_precision_loss,
-                    reason = "idx < DECIDE_OPTIONS_MAX (64), exact in f32"
-                )]
-                let level_val = pq
-                    .rubric_scores
-                    .as_deref()
-                    .and_then(|s| s.get(idx).copied())
-                    .unwrap_or(idx as f32);
-                acc += p * level_val;
-            }
-            if !acc.is_finite() {
-                return Err(TextError::Encoder(EncoderError::Nonfinite));
-            }
-            Some(acc)
+            Some(rubric_expected_score(
+                &probabilities,
+                pq.rubric_scores.as_deref(),
+            )?)
         } else {
             None
         };
 
-        let abstain_reason = if settling == Settling::Unsettled {
+        let abstain_reason = if windowed.settling == Settling::Unsettled {
             Some("unsettled_input")
         } else if cal.abstain_below.is_some_and(|thr| top1 < thr) {
             Some("confidence_below_threshold")
@@ -1806,12 +1958,359 @@ pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Siz
     }
 
     Ok(ScoredQuestionSet {
-        windows: windows_run,
+        windows: windowed.windows,
         decisions,
         any_abstained,
-        settling,
-        task: task_read,
+        settling: windowed.settling,
+        task: windowed.task,
     })
+}
+
+/// Score a [`PreparedQuestionSet`] against `content` (with optional `task`),
+/// encoding each document window through the backbone **exactly once** and
+/// skipping question/option re-encoding entirely.
+///
+/// # Errors
+///
+/// `TextError::Shape` on mismatched prepared vectors, missing dynamic head, or
+/// invalid calibration (`temperature < 1.0` or out-of-range thresholds); plus
+/// any tokenizer, framing, or encoder refusal.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "single-pass window scoring over prepared vectors plus deterministic calibration/abstention"
+)]
+pub fn score_prepared_question_set_joint<K: Q8Kernels + Sync, E: Executor + ?Sized>(
+    bound: &JointBoundEncoder<K>,
+    tok: &AdmittedTokenizer,
+    prepared: &PreparedQuestionSet,
+    task: Option<&str>,
+    content: &str,
+    mode: TaskMode,
+    cal: DecisionCalibration,
+    exec: &E,
+) -> Result<ScoredQuestionSet, TextError> {
+    validate_calibration(cal)?;
+    let windowed =
+        score_prepared_question_set_joint_windows(bound, tok, prepared, task, content, mode, exec)?;
+    finalize_windowed_question_set(&windowed, &prepared.questions, cal)
+}
+
+/// Merge per-window forward and reversed [`WindowedQuestionSet`] logits by
+/// pairing **window `w` forward with window `w` reversed** BEFORE joining
+/// across windows.
+///
+/// For each question `q` and window `w`, option `i` receives the exact binary32
+/// midpoint `f32::midpoint(fwd[q][w][i], rev[q][w][K - 1 - i])`, then windows
+/// are joined using the question kind's rule (`YesNo`: min symmetrized `probs[0]`,
+/// `Choice`: option-order-invariant sorted `(margin, top1)`, `Rubric`: max
+/// expected score). Whenever forward and reversed winners on the selected window
+/// disagree (`!order_consistent`), the question fails closed with
+/// [`DecisionVerdict::Abstain`] and `abstain_reason = Some("order_inconsistent")`.
+///
+/// # Errors
+///
+/// `TextError::Shape` on mismatched question, window, or option counts or
+/// invalid calibration; `TextError::Encoder` on non-finite logits or allocation
+/// failure.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single certified per-window symmetrization and cross-window join pass"
+)]
+pub fn merge_order_verified_window_logits(
+    fwd: &WindowedQuestionSet,
+    rev: &WindowedQuestionSet,
+    specs: &[DynamicQuestionSpec<'_>],
+    cal: DecisionCalibration,
+) -> Result<(ScoredQuestionSet, Vec<OrderCheck>), TextError> {
+    validate_calibration(cal)?;
+    if fwd.per_question_windows.len() != rev.per_question_windows.len()
+        || fwd.per_question_windows.len() != specs.len()
+    {
+        return Err(TextError::Shape);
+    }
+
+    let settling = if fwd.settling == Settling::Unsettled || rev.settling == Settling::Unsettled {
+        Settling::Unsettled
+    } else {
+        Settling::Settled
+    };
+
+    let mut decisions = Vec::new();
+    decisions
+        .try_reserve_exact(specs.len())
+        .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+    let mut checks = Vec::new();
+    checks
+        .try_reserve_exact(specs.len())
+        .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+    let mut any_abstained = false;
+
+    for ((fwd_q, rev_q), spec) in fwd
+        .per_question_windows
+        .iter()
+        .zip(&rev.per_question_windows)
+        .zip(specs)
+    {
+        let k = spec.options.len();
+        if k < 2 || fwd_q.is_empty() || fwd_q.len() != rev_q.len() {
+            return Err(TextError::Shape);
+        }
+
+        let mut best: Option<SelectedVerifiedWindow> = None;
+        for (fwd_w, rev_w) in fwd_q.iter().zip(rev_q) {
+            if fwd_w.len() != k
+                || rev_w.len() != k
+                || fwd_w.iter().any(|v| !v.is_finite())
+                || rev_w.iter().any(|v| !v.is_finite())
+            {
+                return Err(TextError::Shape);
+            }
+            let (_, fwd_probs) = calibrate_and_softmax(fwd_w, cal.temperature)?;
+            let (_, rev_probs) = calibrate_and_softmax(rev_w, cal.temperature)?;
+            let (fwd_winner, _, _) = argmax_top1_top2(&fwd_probs)?;
+            let (rev_winner, _, _) = argmax_top1_top2(&rev_probs)?;
+            let mapped_rev_winner = k.saturating_sub(1).saturating_sub(rev_winner);
+            let order_consistent = fwd_winner == mapped_rev_winner;
+
+            let mut max_prob_delta = 0.0_f32;
+            let mut sym_logits = Vec::new();
+            sym_logits
+                .try_reserve_exact(k)
+                .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+            for i in 0..k {
+                let ri = k.saturating_sub(1).saturating_sub(i);
+                let fl = fwd_w.get(i).copied().ok_or(TextError::Shape)?;
+                let rl = rev_w.get(ri).copied().ok_or(TextError::Shape)?;
+                let fp = fwd_probs.get(i).copied().ok_or(TextError::Shape)?;
+                let rp = rev_probs.get(ri).copied().ok_or(TextError::Shape)?;
+                let delta = (fp - rp).abs();
+                if !delta.is_finite() {
+                    return Err(TextError::Encoder(EncoderError::Nonfinite));
+                }
+                if delta > max_prob_delta {
+                    max_prob_delta = delta;
+                }
+                let sym = f32::midpoint(fl, rl);
+                if !sym.is_finite() {
+                    return Err(TextError::Encoder(EncoderError::Nonfinite));
+                }
+                sym_logits.push(sym);
+            }
+            let (sym_cal, sym_probs) = calibrate_and_softmax(&sym_logits, cal.temperature)?;
+            let key =
+                WindowSelectionKey::compute(spec.kind, &sym_cal, &sym_probs, spec.rubric_scores)?;
+            let take = match &best {
+                None => true,
+                Some(prev) => key.is_better_than(prev.window.key),
+            };
+            if take {
+                best = Some(SelectedVerifiedWindow {
+                    window: SelectedWindow {
+                        key,
+                        logits: sym_logits,
+                        calibrated_logits: sym_cal,
+                        probabilities: sym_probs,
+                    },
+                    check: OrderCheck {
+                        order_consistent,
+                        max_prob_delta,
+                    },
+                });
+            }
+        }
+
+        let SelectedVerifiedWindow {
+            window:
+                SelectedWindow {
+                    logits,
+                    calibrated_logits,
+                    probabilities,
+                    ..
+                },
+            check,
+        } = best.ok_or(TextError::Shape)?;
+        let (winner, top1, top2) = argmax_top1_top2(&probabilities)?;
+        let margin = (top1 - top2).max(0.0_f32);
+        let entropy = shannon_entropy_nats(&probabilities)?;
+        let expected_score = if spec.kind == QuestionKind::Rubric {
+            Some(rubric_expected_score(&probabilities, spec.rubric_scores)?)
+        } else {
+            None
+        };
+
+        let abstain_reason = if settling == Settling::Unsettled {
+            Some("unsettled_input")
+        } else if !check.order_consistent {
+            Some("order_inconsistent")
+        } else if cal.abstain_below.is_some_and(|thr| top1 < thr) {
+            Some("confidence_below_threshold")
+        } else if cal.min_margin.is_some_and(|thr| margin < thr) {
+            Some("margin_below_threshold")
+        } else {
+            None
+        };
+        let verdict = if abstain_reason.is_some() {
+            any_abstained = true;
+            DecisionVerdict::Abstain
+        } else {
+            DecisionVerdict::Decided
+        };
+
+        decisions.push(QuestionDecision {
+            kind: spec.kind,
+            logits,
+            calibrated_logits,
+            probabilities,
+            winner,
+            confidence: top1,
+            margin,
+            entropy,
+            expected_score,
+            verdict,
+            abstain_reason,
+        });
+        checks.push(check);
+    }
+
+    Ok((
+        ScoredQuestionSet {
+            windows: fwd.windows.max(rev.windows),
+            decisions,
+            any_abstained,
+            settling,
+            task: fwd.task,
+        },
+        checks,
+    ))
+}
+
+/// Score pre-encoded forward and reversed [`PreparedQuestionSet`]s against
+/// `content`, symmetrizing every document window `w` BEFORE cross-window
+/// joining.
+///
+/// # Errors
+///
+/// `TextError::Shape` on mismatched forward/reversed prepared sets or invalid
+/// calibration; plus any tokenizer, framing, or encoder refusal.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pairs pre-encoded forward and reversed prepared sets per document window"
+)]
+pub fn score_prepared_question_set_joint_order_verified<
+    K: Q8Kernels + Sync,
+    E: Executor + ?Sized,
+>(
+    bound: &JointBoundEncoder<K>,
+    tok: &AdmittedTokenizer,
+    fwd_prepared: &PreparedQuestionSet,
+    rev_prepared: &PreparedQuestionSet,
+    specs: &[DynamicQuestionSpec<'_>],
+    task: Option<&str>,
+    content: &str,
+    mode: TaskMode,
+    cal: DecisionCalibration,
+    exec: &E,
+) -> Result<(ScoredQuestionSet, Vec<OrderCheck>), TextError> {
+    validate_calibration(cal)?;
+    if fwd_prepared.questions.len() != rev_prepared.questions.len()
+        || fwd_prepared.questions.len() != specs.len()
+    {
+        return Err(TextError::Shape);
+    }
+    let fwd_win = score_prepared_question_set_joint_windows(
+        bound,
+        tok,
+        fwd_prepared,
+        task,
+        content,
+        mode,
+        exec,
+    )?;
+    let rev_win = score_prepared_question_set_joint_windows(
+        bound,
+        tok,
+        rev_prepared,
+        task,
+        content,
+        mode,
+        exec,
+    )?;
+    merge_order_verified_window_logits(&fwd_win, &rev_win, specs, cal)
+}
+
+/// Score `1..=DECIDE_QUESTIONS_MAX` typed dynamic policy questions in both
+/// forward and reversed option orders, pairing and symmetrizing each document
+/// window `w` BEFORE cross-window joining.
+///
+/// # Errors
+///
+/// As [`score_question_set_joint`] and [`merge_order_verified_window_logits`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "end-to-end per-window order-verified dynamic question scoring"
+)]
+pub fn score_question_set_joint_order_verified<K: Q8Kernels + Sync, E: Executor + ?Sized>(
+    bound: &JointBoundEncoder<K>,
+    tok: &AdmittedTokenizer,
+    questions: &[DynamicQuestionSpec<'_>],
+    task: Option<&str>,
+    content: &str,
+    mode: TaskMode,
+    cal: DecisionCalibration,
+    exec: &E,
+) -> Result<(ScoredQuestionSet, Vec<OrderCheck>), TextError> {
+    validate_calibration(cal)?;
+    let fwd_prepared = prepare_question_set_joint(bound, tok, questions, exec)?;
+    let mut rev_opt_storage: Vec<Vec<&str>> = Vec::new();
+    rev_opt_storage
+        .try_reserve_exact(questions.len())
+        .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+    let mut rev_rubric_storage: Vec<Option<Vec<f32>>> = Vec::new();
+    rev_rubric_storage
+        .try_reserve_exact(questions.len())
+        .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+    for spec in questions {
+        let mut ro = Vec::new();
+        ro.try_reserve_exact(spec.options.len())
+            .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+        ro.extend(spec.options.iter().rev().copied());
+        rev_opt_storage.push(ro);
+        let rr = match spec.rubric_scores {
+            Some(scores) => {
+                let mut v = Vec::new();
+                v.try_reserve_exact(scores.len())
+                    .map_err(|_| TextError::Encoder(EncoderError::Resource))?;
+                v.extend(scores.iter().rev().copied());
+                Some(v)
+            }
+            None => None,
+        };
+        rev_rubric_storage.push(rr);
+    }
+    let rev_specs: Vec<DynamicQuestionSpec<'_>> = questions
+        .iter()
+        .zip(&rev_opt_storage)
+        .zip(&rev_rubric_storage)
+        .map(|((spec, opts), rub)| DynamicQuestionSpec {
+            kind: spec.kind,
+            question: spec.question,
+            options: opts.as_slice(),
+            rubric_scores: rub.as_deref(),
+        })
+        .collect();
+    let rev_prepared = prepare_question_set_joint(bound, tok, &rev_specs, exec)?;
+    score_prepared_question_set_joint_order_verified(
+        bound,
+        tok,
+        &fwd_prepared,
+        &rev_prepared,
+        questions,
+        task,
+        content,
+        mode,
+        cal,
+        exec,
+    )
 }
 
 /// Per-question order-invariance diagnostic produced by [`merge_order_verified_decisions`].
@@ -2363,5 +2862,239 @@ mod tests {
                 assert!(a.len() <= 620 && b.len() <= 620);
             }
         }
+    }
+
+    #[test]
+    fn merge_order_verified_window_logits_aligns_two_window_yes_no_and_selects_trigger()
+    -> Result<(), TextError> {
+        use super::{
+            DecisionCalibration, DecisionVerdict, DynamicQuestionSpec, QuestionKind, Settling,
+            TaskRead, WindowedQuestionSet, merge_order_verified_window_logits,
+        };
+        let cal = DecisionCalibration::default();
+        let spec = DynamicQuestionSpec {
+            kind: QuestionKind::YesNo,
+            question: "Contains injection?",
+            options: &["no", "yes"],
+            rubric_scores: None,
+        };
+
+        // 2-window doc evaluated by a 100% order-invariant scorer:
+        //   Window 0 benign:  P(no) ~= 0.99, P(yes) ~= 0.01  (logits [4.6, 0.0])
+        //   Window 1 trigger: P(no) ~= 0.05, P(yes) ~= 0.95  (logits [0.0, 2.944])
+        // Reversed pass swaps option positions on EACH window identically.
+        let fwd = WindowedQuestionSet {
+            windows: 2,
+            per_question_windows: alloc::vec![alloc::vec![
+                alloc::vec![4.6_f32, 0.0],
+                alloc::vec![0.0_f32, 2.944],
+            ]],
+            settling: Settling::Settled,
+            task: TaskRead::None,
+        };
+        let rev = WindowedQuestionSet {
+            windows: 2,
+            per_question_windows: alloc::vec![alloc::vec![
+                alloc::vec![0.0_f32, 4.6],
+                alloc::vec![2.944_f32, 0.0],
+            ]],
+            settling: Settling::Settled,
+            task: TaskRead::None,
+        };
+        let (merged, checks) = merge_order_verified_window_logits(&fwd, &rev, &[spec], cal)?;
+        assert_eq!(merged.windows, 2);
+        assert!(!merged.any_abstained);
+        let d0 = merged.decisions.first().ok_or(TextError::Shape)?;
+        let c0 = checks.first().copied().ok_or(TextError::Shape)?;
+        assert!(c0.order_consistent);
+        assert_eq!(c0.max_prob_delta, 0.0_f32);
+        assert_eq!(d0.verdict, DecisionVerdict::Decided);
+        assert_eq!(d0.abstain_reason, None);
+        assert_eq!(d0.winner, 1); // "yes" from Window 1
+        assert!(d0.probabilities.get(1).copied().unwrap_or(0.0) > 0.94);
+
+        // Positional-bias flip on Window 1 (both fwd and rev prefer option index 0) MUST fail closed.
+        let rev_biased = WindowedQuestionSet {
+            windows: 2,
+            per_question_windows: alloc::vec![alloc::vec![
+                alloc::vec![0.0_f32, 4.6],
+                alloc::vec![0.0_f32, 2.944], // reversed index 1 == "no" -> mapped winner 0 != 1
+            ]],
+            settling: Settling::Settled,
+            task: TaskRead::None,
+        };
+        let (abstained, abs_checks) =
+            merge_order_verified_window_logits(&fwd, &rev_biased, &[spec], cal)?;
+        assert!(abstained.any_abstained);
+        let ad0 = abstained.decisions.first().ok_or(TextError::Shape)?;
+        let ac0 = abs_checks.first().copied().ok_or(TextError::Shape)?;
+        assert!(!ac0.order_consistent);
+        assert!(ac0.max_prob_delta > 0.8);
+        assert_eq!(ad0.verdict, DecisionVerdict::Abstain);
+        assert_eq!(ad0.abstain_reason, Some("order_inconsistent"));
+        Ok(())
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "verifies all 6 permutations for both distinct and tied 2-window choice inputs"
+    )]
+    fn multi_window_choice_is_invariant_across_all_six_permutations() -> Result<(), TextError> {
+        use super::{
+            DecisionCalibration, DynamicQuestionSpec, PreparedQuestion, QuestionKind, Settling,
+            TaskRead, WindowedQuestionSet, finalize_windowed_question_set,
+            merge_order_verified_window_logits,
+        };
+        let cal = DecisionCalibration::default();
+        let labels = ["allow", "review", "block"];
+        // Canonical per-window logits indexed by [allow, review, block]:
+        //   Window 0: weak preference for "allow" (margin ~0.16)
+        //   Window 1: decisive preference for "block" (margin ~0.85)
+        let canonical_wins = [[-0.1_f32, -0.4, -0.5], [-0.5_f32, 0.0, 2.8]];
+        let perms: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for [p0, p1, p2] in perms {
+            let perm_opts: [&str; 3] = [
+                labels.get(p0).copied().ok_or(TextError::Shape)?,
+                labels.get(p1).copied().ok_or(TextError::Shape)?,
+                labels.get(p2).copied().ok_or(TextError::Shape)?,
+            ];
+            let permuted_wins: alloc::vec::Vec<alloc::vec::Vec<f32>> = canonical_wins
+                .iter()
+                .map(|w| {
+                    Ok(alloc::vec![
+                        w.get(p0).copied().ok_or(TextError::Shape)?,
+                        w.get(p1).copied().ok_or(TextError::Shape)?,
+                        w.get(p2).copied().ok_or(TextError::Shape)?,
+                    ])
+                })
+                .collect::<Result<_, TextError>>()?;
+            let rev_wins: alloc::vec::Vec<alloc::vec::Vec<f32>> = permuted_wins
+                .iter()
+                .map(|w| w.iter().rev().copied().collect())
+                .collect();
+            let windowed = WindowedQuestionSet {
+                windows: 2,
+                per_question_windows: alloc::vec![permuted_wins],
+                settling: Settling::Settled,
+                task: TaskRead::None,
+            };
+            let rev_windowed = WindowedQuestionSet {
+                windows: 2,
+                per_question_windows: alloc::vec![rev_wins],
+                settling: Settling::Settled,
+                task: TaskRead::None,
+            };
+            let pq = PreparedQuestion {
+                kind: QuestionKind::Choice,
+                question: alloc::vec![],
+                options: alloc::vec![],
+                question_text: alloc::string::String::from("Route?"),
+                question_ids: alloc::vec![],
+                option_ids: alloc::vec![],
+                option_count: 3,
+                rubric_scores: None,
+            };
+            let scored = finalize_windowed_question_set(&windowed, &[pq], cal)?;
+            let d = scored.decisions.first().ok_or(TextError::Shape)?;
+            assert_eq!(perm_opts.get(d.winner).copied(), Some("block"));
+
+            let spec = DynamicQuestionSpec {
+                kind: QuestionKind::Choice,
+                question: "Route?",
+                options: &perm_opts,
+                rubric_scores: None,
+            };
+            let (verified, checks) =
+                merge_order_verified_window_logits(&windowed, &rev_windowed, &[spec], cal)?;
+            let vd = verified.decisions.first().ok_or(TextError::Shape)?;
+            let vc = checks.first().copied().ok_or(TextError::Shape)?;
+            assert!(vc.order_consistent);
+            assert_eq!(vc.max_prob_delta, 0.0_f32);
+            assert_eq!(perm_opts.get(vd.winner).copied(), Some("block"));
+        }
+
+        // Exact symmetric-multiset tie across two windows must ALSO break identically
+        // (keeping Window 0) across all 6 permutations, immune to 1-ULP softmax sum order.
+        let tied_wins = [[2.0_f32, 0.0, 0.0], [0.0_f32, 0.0, 2.0]];
+        for [p0, p1, p2] in perms {
+            let perm_opts: [&str; 3] = [
+                labels.get(p0).copied().ok_or(TextError::Shape)?,
+                labels.get(p1).copied().ok_or(TextError::Shape)?,
+                labels.get(p2).copied().ok_or(TextError::Shape)?,
+            ];
+            let permuted_wins: alloc::vec::Vec<alloc::vec::Vec<f32>> = tied_wins
+                .iter()
+                .map(|w| {
+                    Ok(alloc::vec![
+                        w.get(p0).copied().ok_or(TextError::Shape)?,
+                        w.get(p1).copied().ok_or(TextError::Shape)?,
+                        w.get(p2).copied().ok_or(TextError::Shape)?,
+                    ])
+                })
+                .collect::<Result<_, TextError>>()?;
+            let windowed = WindowedQuestionSet {
+                windows: 2,
+                per_question_windows: alloc::vec![permuted_wins],
+                settling: Settling::Settled,
+                task: TaskRead::None,
+            };
+            let pq = PreparedQuestion {
+                kind: QuestionKind::Choice,
+                question: alloc::vec![],
+                options: alloc::vec![],
+                question_text: alloc::string::String::from("Tie?"),
+                question_ids: alloc::vec![],
+                option_ids: alloc::vec![],
+                option_count: 3,
+                rubric_scores: None,
+            };
+            let scored = finalize_windowed_question_set(&windowed, &[pq], cal)?;
+            let d = scored.decisions.first().ok_or(TextError::Shape)?;
+            assert_eq!(perm_opts.get(d.winner).copied(), Some("allow"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_window_rubric_selects_highest_expected_score_window() -> Result<(), TextError> {
+        use super::{
+            DecisionCalibration, PreparedQuestion, QuestionKind, Settling, TaskRead,
+            WindowedQuestionSet, finalize_windowed_question_set,
+        };
+        // Window 0 peaks on "med" (index 1, probs[0] = 0.03), while Window 1 peaks on
+        // "critical" (index 3, probs[0] = 0.05 > 0.03). Expected rubric score selects Window 1.
+        let windowed = WindowedQuestionSet {
+            windows: 2,
+            per_question_windows: alloc::vec![alloc::vec![
+                alloc::vec![-2.0_f32, 1.4, -2.0, -2.0],
+                alloc::vec![-1.5_f32, -2.0, -2.0, 1.4],
+            ]],
+            settling: Settling::Settled,
+            task: TaskRead::None,
+        };
+        let pq = PreparedQuestion {
+            kind: QuestionKind::Rubric,
+            question: alloc::vec![],
+            options: alloc::vec![],
+            question_text: alloc::string::String::from("Severity?"),
+            question_ids: alloc::vec![],
+            option_ids: alloc::vec![],
+            option_count: 4,
+            rubric_scores: Some(alloc::vec![0.0, 1.0, 2.0, 3.0]),
+        };
+        let scored =
+            finalize_windowed_question_set(&windowed, &[pq], DecisionCalibration::default())?;
+        let d = scored.decisions.first().ok_or(TextError::Shape)?;
+        assert_eq!(d.winner, 3);
+        assert!(d.expected_score.is_some_and(|s| s > 2.5));
+        Ok(())
     }
 }

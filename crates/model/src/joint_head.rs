@@ -58,13 +58,14 @@
 //!
 //! [`DynamicOptionHead`] scores options of questions the caller gives at run
 //! time (`JointSchemaV1`): each question's vector is projected to the head's
-//! width and added to the fixed pass's `global_d`, run through the fixed
-//! head's own evidence routing over the fixed pass's memory, its cross-field
-//! layers (over the dynamic questions alone) and its field norm; each
+//! width and added to the fixed pass's `global_d`, then routed independently
+//! (`questions = 1`) through the fixed head's own evidence routing over the
+//! fixed pass's memory, its cross-field layers, and its field norm; each
 //! option's vector is projected, and the score is
 //! `option_scorer_2(gelu(option_scorer_0([f, o, f * o, |f - o|])))`. It
 //! only reads a finished [`JointPass`]: the dynamic questions are never put
-//! beside the eleven fixed fields, so no fixed logit can move by a bit.
+//! beside the eleven fixed fields or each other, guaranteeing 0-ULP
+//! non-interference across both fixed logits and batched dynamic questions.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -1340,26 +1341,29 @@ impl DynamicOptionHead {
         finite(question_vecs)?;
         finite(option_vecs)?;
         let parts = &self.parts;
-        let mut q_dyn = linear(k, meter, &parts.question_proj, question_vecs, questions)?;
-        for q in 0..questions {
-            for (v, g) in row_mut(&mut q_dyn, q, d)?.iter_mut().zip(pass.global_d()) {
-                *v += g;
-            }
-        }
-        let fields = joint.fields_of(
-            k,
-            lanes,
-            meter,
-            &mut q_dyn,
-            questions,
-            pass.memory(),
-            pass.seq_len(),
-        )?;
-        drop(q_dyn);
         let mut scores = meter.take(mul(questions, options)?, 0.0_f32)?;
         let four = mul(d, 4)?;
+        // Route each question independently (`questions = 1`) so cross-field layers never
+        // introduce cross-question interference when callers batch multiple dynamic questions.
         for q in 0..questions {
-            let field = row(&fields, q, d)?;
+            let q_vec = question_vecs
+                .get(mul(q, h)?..mul(add(q, 1)?, h)?)
+                .ok_or(EncoderError::Shape)?;
+            let mut q_dyn = linear(k, meter, &parts.question_proj, q_vec, 1)?;
+            for (v, g) in q_dyn.iter_mut().zip(pass.global_d()) {
+                *v += g;
+            }
+            let fields = joint.fields_of(
+                k,
+                lanes,
+                meter,
+                &mut q_dyn,
+                1,
+                pass.memory(),
+                pass.seq_len(),
+            )?;
+            drop(q_dyn);
+            let field = row(&fields, 0, d)?;
             let vecs = option_vecs
                 .get(mul(mul(q, options)?, h)?..mul(mul(add(q, 1)?, options)?, h)?)
                 .ok_or(EncoderError::Shape)?;
@@ -1377,6 +1381,7 @@ impl DynamicOptionHead {
                 }
             }
             drop(o);
+            drop(fields);
             let mut mid = linear(k, meter, &parts.option_scorer_0, &inter, options)?;
             drop(inter);
             gelu_all(&mut mid)?;

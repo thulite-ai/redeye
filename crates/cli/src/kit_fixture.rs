@@ -131,16 +131,58 @@ fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|v| v.to_bits()).collect()
 }
 
+fn merge_safetensors(files: &[&[u8]]) -> Vec<u8> {
+    let sets: Vec<ShardSet<'_>> = files.iter().map(|f| ShardSet::single(f).unwrap()).collect();
+    let mut views = Vec::new();
+    for set in &sets {
+        for name in set.names() {
+            views.push((name.to_owned(), set.tensor(name).unwrap()));
+        }
+    }
+    views.sort_by(|a, b| a.0.cmp(&b.0));
+    let specs: Vec<TensorSpec<'_>> = views
+        .iter()
+        .map(|(name, view)| TensorSpec {
+            name,
+            dtype: view.dtype(),
+            shape: view.shape(),
+            bytes: view.bytes(),
+        })
+        .collect();
+    encode_safetensors(&specs).unwrap()
+}
+
 /// Write a version 4 kit, with the `FiLM` X-Ray head when `film`, to a
 /// fresh directory named by `tag`; its card is returned beside it.
 pub(crate) fn write_v4_kit(tag: &str, film: bool) -> (PathBuf, ModelCard) {
+    write_v4_kit_with_head(tag, film, false)
+}
+
+/// Write a version 4 `JointSchemaV1` kit (including `DynamicOptionHead`) to a
+/// fresh directory named by `tag`; its card is returned beside it.
+pub(crate) fn write_v4_schema_kit(tag: &str, film: bool) -> (PathBuf, ModelCard) {
+    write_v4_kit_with_head(tag, film, true)
+}
+
+fn write_v4_kit_with_head(tag: &str, film: bool, schema: bool) -> (PathBuf, ModelCard) {
     let (v1, a2) = (v1_question_set().unwrap(), a2_question_set().unwrap());
     let backbone = fixture("redeye_base_micro.safetensors");
-    let head = fixture("joint_field_head_micro.safetensors");
+    let joint_bytes = fixture("joint_field_head_micro.safetensors");
+    let head = if schema {
+        let dyn_bytes = fixture("dynamic_option_micro.safetensors");
+        merge_safetensors(&[&joint_bytes, &dyn_bytes])
+    } else {
+        joint_bytes
+    };
     let xray = film.then(|| fixture("film_xray_micro.safetensors"));
     let config = CONFIG.as_bytes().to_vec();
     let artifact = artifact();
     let filled = |byte: u8| -> DigestBytes { [byte; 32] };
+    let head_arch = if schema {
+        HeadArch::JointSchemaV1
+    } else {
+        HeadArch::JointFixedV1
+    };
     let fields = ModelFieldsV4 {
         v3: ModelFieldsV3 {
             v2: ModelFieldsV2 {
@@ -164,7 +206,7 @@ pub(crate) fn write_v4_kit(tag: &str, film: bool) -> (PathBuf, ModelCard) {
             framing: Framing::TaskLineContentLineShortLast,
         },
         backbone: BackboneArch::RedeyeBaseV1,
-        head: HeadArch::JointFixedV1,
+        head: head_arch,
         xray: if film {
             XRayHeadKind::FiLMHybridStage3
         } else {
@@ -185,7 +227,13 @@ pub(crate) fn write_v4_kit(tag: &str, film: bool) -> (PathBuf, ModelCard) {
     let states = encoder
         .forward_states_with_q8(&PROBE_TOKENS, &ScalarQ8)
         .unwrap();
-    let joint = JointFieldHead::from_safetensors(&head, JOINT_HEADS).unwrap();
+    let joint = if schema {
+        JointFieldHead::with_dynamic_from_safetensors(&head, JOINT_HEADS)
+            .unwrap()
+            .0
+    } else {
+        JointFieldHead::from_safetensors(&head, JOINT_HEADS).unwrap()
+    };
     let pass = joint
         .forward_with_q8(&states, PROBE_TOKENS.len(), &ScalarQ8)
         .unwrap();

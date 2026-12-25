@@ -48,16 +48,16 @@ use std::time::{Duration, Instant};
 use redeye_core::drift::{DriftSentinel, WEALTH_SCALE};
 use redeye_core::prepass::{Settling, SpanSource, prepass};
 use redeye_model::encoder_text::{
-    DecisionCalibration, DynamicQuestionSpec, QuestionDecision, ScoredQuestionSet,
+    DecisionCalibration, DynamicQuestionSpec, OrderCheck, QuestionDecision, ScoredQuestionSet,
 };
 use redeye_model::framing::TaskRead;
 use redeye_simd::BestQ8;
 
 use crate::ipc::{
-    self, DECIDE, DECIDED, DecideQuestionWire, DecideRequest, Decided, DecidedQuestionWire,
-    DriftWire, ERROR, FRAME_DEADLINE, FrameError, HELLO, Header, OK, PING, PONG, Pong, READY,
-    RELOAD, Reason, SCORE, SCORED, SPANS_MAX, STOP, ScoreRequest, Scored, WireSpan,
-    abstain_reason_to_u8, u8_to_abstain_reason,
+    self, DECIDE, DECIDE_FLAG_VERIFY_ORDER, DECIDED, DecideQuestionWire, DecideRequest, Decided,
+    DecidedQuestionWire, DriftWire, ERROR, FRAME_DEADLINE, FrameError, HELLO, Header, OK, PING,
+    PONG, Pong, READY, RELOAD, Reason, SCORE, SCORED, SPANS_MAX, STOP, ScoreRequest, Scored,
+    WireSpan, abstain_reason_to_u8, u8_to_abstain_reason,
 };
 use crate::kit::{
     ALL_LOGITS, Analysis, Attribution, DriftConfig, KitFacts, LoadedKit, OperatingProfile, PreSpan,
@@ -521,7 +521,12 @@ pub(crate) trait Engine: Send + Sync {
     /// # Errors
     ///
     /// A closed reason.
-    fn decide(&self, _request: DecideRequest<'_>, _deadline: Instant) -> Result<Decided, Reason> {
+    fn decide(
+        &self,
+        _request: DecideRequest<'_>,
+        _verify_order: bool,
+        _deadline: Instant,
+    ) -> Result<(Decided, Option<Vec<OrderCheck>>), Reason> {
         Err(Reason::Refused)
     }
 
@@ -621,7 +626,16 @@ impl Engine for LoadedKit {
         })
     }
 
-    fn decide(&self, request: DecideRequest<'_>, deadline: Instant) -> Result<Decided, Reason> {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "supports both single-pass and per-window order-verified daemon DECIDE"
+    )]
+    fn decide(
+        &self,
+        request: DecideRequest<'_>,
+        verify_order: bool,
+        deadline: Instant,
+    ) -> Result<(Decided, Option<Vec<OrderCheck>>), Reason> {
         // Enforce the kit's SHA256SUMS-pinned `decide.json` temperature floor
         // server-side so no socket client can ever sharpen below the pinned calibration.
         let pinned_temp = self.decide_temperature().map_err(|_| Reason::Refused)?;
@@ -643,15 +657,57 @@ impl Engine for LoadedKit {
             abstain_below: request.abstain_below,
             min_margin: request.min_margin,
         };
-        let (scored, cache_hit) = self
-            .decide_set_cached(&specs, request.task, request.content, cal, Some(deadline))
-            .map_err(|_| {
-                if Instant::now() >= deadline {
-                    Reason::Budget
-                } else {
-                    Reason::Refused
-                }
-            })?;
+        let map_err = |_| {
+            if Instant::now() >= deadline {
+                Reason::Budget
+            } else {
+                Reason::Refused
+            }
+        };
+        let (scored, cache_hit, order_checks) = if verify_order {
+            let rev_opts: Vec<Vec<&str>> = request
+                .questions
+                .iter()
+                .map(|q| q.options.iter().rev().copied().collect())
+                .collect();
+            let rev_rubrics: Vec<Option<Vec<f32>>> = request
+                .questions
+                .iter()
+                .map(|q| {
+                    q.rubric_scores
+                        .as_ref()
+                        .map(|s| s.iter().rev().copied().collect())
+                })
+                .collect();
+            let rev_specs: Vec<DynamicQuestionSpec<'_>> = request
+                .questions
+                .iter()
+                .zip(&rev_opts)
+                .zip(&rev_rubrics)
+                .map(|((q, opts), rub)| DynamicQuestionSpec {
+                    kind: q.kind,
+                    question: q.question,
+                    options: opts.as_slice(),
+                    rubric_scores: rub.as_deref(),
+                })
+                .collect();
+            let (s, hit, checks) = self
+                .decide_set_order_verified_cached(
+                    &specs,
+                    &rev_specs,
+                    request.task,
+                    request.content,
+                    cal,
+                    Some(deadline),
+                )
+                .map_err(map_err)?;
+            (s, hit, Some(checks))
+        } else {
+            let (s, hit) = self
+                .decide_set_cached(&specs, request.task, request.content, cal, Some(deadline))
+                .map_err(map_err)?;
+            (s, hit, None)
+        };
         let (task_read, task_had, task_kept) = match scored.task {
             TaskRead::None => (TaskReadCode::None, 0_u32, 0_u32),
             TaskRead::Whole { ids } => {
@@ -685,17 +741,20 @@ impl Engine for LoadedKit {
                 probabilities_bits: d.probabilities.into_iter().map(f32::to_bits).collect(),
             });
         }
-        Ok(Decided {
-            generation: 0,
-            settled: scored.settling == Settling::Settled,
-            task_read,
-            task_had,
-            task_kept,
-            cache_hit,
-            windows: u32::try_from(scored.windows).map_err(|_| Reason::Refused)?,
-            any_abstained: scored.any_abstained,
-            decisions,
-        })
+        Ok((
+            Decided {
+                generation: 0,
+                settled: scored.settling == Settling::Settled,
+                task_read,
+                task_had,
+                task_kept,
+                cache_hit,
+                windows: u32::try_from(scored.windows).map_err(|_| Reason::Refused)?,
+                any_abstained: scored.any_abstained,
+                decisions,
+            },
+            order_checks,
+        ))
     }
 }
 
@@ -938,14 +997,14 @@ fn serve_connection(shared: &Shared, mut stream: UnixStream) {
         };
         shared.touch();
         let started = Instant::now();
-        let (opcode, reply) = match answer(shared, &header, &body, started) {
+        let (opcode, reply_flags, reply) = match answer(shared, &header, &body, started) {
             Ok(ok) => ok,
-            Err(reason) => (ERROR, reason.code().to_le_bytes().to_vec()),
+            Err(reason) => (ERROR, 0, reason.code().to_le_bytes().to_vec()),
         };
         let pin = shared.current().1.pin();
         let out = Header {
             opcode,
-            flags: 0,
+            flags: reply_flags,
             body_len: u32::try_from(reply.len()).unwrap_or(u32::MAX),
             request_id: header.request_id,
             pin,
@@ -961,20 +1020,20 @@ fn serve_connection(shared: &Shared, mut stream: UnixStream) {
     }
 }
 
-/// One request's reply: its opcode and body.
+/// One request's reply: its opcode, flags, and body.
 fn answer(
     shared: &Shared,
     header: &Header,
     body: &[u8],
     started: Instant,
-) -> Result<(u8, Vec<u8>), Reason> {
+) -> Result<(u8, u16, Vec<u8>), Reason> {
     match header.opcode {
         HELLO => {
             let (generation, engine) = shared.current();
             if header.pin != engine.pin() {
                 return Err(Reason::Pin);
             }
-            Ok((READY, generation.to_le_bytes().to_vec()))
+            Ok((READY, 0, generation.to_le_bytes().to_vec()))
         }
         SCORE => {
             if header.pin != shared.current().1.pin() {
@@ -1000,12 +1059,17 @@ fn answer(
             }
             scored.generation = generation;
             shared.served.fetch_add(1, Ordering::SeqCst);
-            Ok((SCORED, scored.encode()?))
+            Ok((SCORED, 0, scored.encode()?))
         }
         DECIDE => {
             if header.pin != shared.current().1.pin() {
                 return Err(Reason::Pin);
             }
+            let verify_order = match header.flags {
+                0 => false,
+                DECIDE_FLAG_VERIFY_ORDER => true,
+                _ => return Err(Reason::Flags),
+            };
             let request = ipc::decode_decide(body)?;
             let deadline = started.checked_add(shared.budget).unwrap_or(started);
             let _turn = shared.gate.enter(deadline)?;
@@ -1013,7 +1077,7 @@ fn answer(
             if header.pin != engine.pin() {
                 return Err(Reason::Pin);
             }
-            let mut decided = engine.decide(request, deadline)?;
+            let (mut decided, order_checks) = engine.decide(request, verify_order, deadline)?;
             if Instant::now() >= deadline {
                 return Err(Reason::Budget);
             }
@@ -1022,7 +1086,16 @@ fn answer(
             }
             decided.generation = generation;
             shared.served.fetch_add(1, Ordering::SeqCst);
-            Ok((DECIDED, decided.encode()?))
+            if verify_order {
+                let checks = order_checks.ok_or(Reason::Refused)?;
+                Ok((
+                    DECIDED,
+                    DECIDE_FLAG_VERIFY_ORDER,
+                    decided.encode_verified(&checks)?,
+                ))
+            } else {
+                Ok((DECIDED, 0, decided.encode()?))
+            }
         }
         PING => {
             let (alarm_s, abstain_s) = *lock(&shared.drift);
@@ -1033,7 +1106,7 @@ fn answer(
                 alarm_drift: DriftWire::from_sentinel(&alarm_s),
                 abstain_drift: DriftWire::from_sentinel(&abstain_s),
             };
-            Ok((PONG, pong.encode()))
+            Ok((PONG, 0, pong.encode()))
         }
         RELOAD => {
             let _one = lock(&shared.reloading);
@@ -1050,9 +1123,9 @@ fn answer(
             slot.0 = slot.0.saturating_add(1);
             slot.1 = engine;
             *lock(&shared.drift) = next_drift;
-            Ok((OK, Vec::new()))
+            Ok((OK, 0, Vec::new()))
         }
-        STOP => Ok((OK, Vec::new())),
+        STOP => Ok((OK, 0, Vec::new())),
         _ => Err(Reason::Opcode),
     }
 }
@@ -1212,8 +1285,8 @@ fn score_on(
 }
 
 /// One `DECIDE` exchange on a fresh connection to `socket`: `HELLO` under `pin`
-/// first, then `DECIDE`, returning the verified `DECIDED` body.
-fn decide_on(socket: &Path, pin: &[u8; 32], body: &[u8]) -> Result<Vec<u8>, String> {
+/// first, then `DECIDE` with `flags`, returning the verified `DECIDED` body.
+fn decide_on(socket: &Path, pin: &[u8; 32], flags: u16, body: &[u8]) -> Result<Vec<u8>, String> {
     let mut stream = match reach(socket)? {
         Reach::Connected(s) => s,
         Reach::Absent => {
@@ -1228,13 +1301,16 @@ fn decide_on(socket: &Path, pin: &[u8; 32], body: &[u8]) -> Result<Vec<u8>, Stri
         &mut stream,
         pin,
         DECIDE,
-        0,
+        flags,
         body,
         DECIDED,
         INFERENCE_BUDGET.saturating_add(FRAME_DEADLINE),
     )?;
     if reply.pin != *pin {
         return Err(format!("daemon reply refused: {}", Reason::Pin.name()));
+    }
+    if reply.flags != flags {
+        return Err(format!("daemon reply refused: {}", Reason::Protocol.name()));
     }
     Ok(reply_body)
 }
@@ -1319,42 +1395,11 @@ impl Remote {
         })
     }
 
-    /// Score typed dynamic questions through the resident daemon using its
-    /// exact-keyed option-vector cache. Returns `(ScoredQuestionSet, cache_hit)`.
-    ///
-    /// # Errors
-    ///
-    /// Any daemon refusal, pin mismatch, or protocol error.
-    pub(crate) fn decide_set(
-        &self,
+    fn decode_decided_reply(
+        decided: Decided,
         questions: &[DynamicQuestionSpec<'_>],
-        task: Option<&str>,
-        content: &str,
-        cal: DecisionCalibration,
     ) -> Result<(ScoredQuestionSet, bool), String> {
-        let wire_qs: Vec<DecideQuestionWire<'_>> = questions
-            .iter()
-            .map(|q| DecideQuestionWire {
-                kind: q.kind,
-                question: q.question,
-                options: q.options.to_vec(),
-                rubric_scores: q.rubric_scores.map(<[f32]>::to_vec),
-            })
-            .collect();
-        let req = DecideRequest {
-            task,
-            content,
-            temperature: cal.temperature,
-            abstain_below: cal.abstain_below,
-            min_margin: cal.min_margin,
-            questions: wire_qs,
-        };
-        let body = req
-            .encode()
-            .map_err(|r| format!("decide refused: {}", r.name()))?;
-        let reply_body = decide_on(&self.socket, &self.facts.pin, &body)?;
         let protocol = || format!("daemon reply refused: {}", Reason::Protocol.name());
-        let decided = Decided::decode(&reply_body).map_err(|_| protocol())?;
         if decided.decisions.len() != questions.len() {
             return Err(protocol());
         }
@@ -1410,6 +1455,90 @@ impl Remote {
             },
             decided.cache_hit,
         ))
+    }
+
+    /// Score typed dynamic questions through the resident daemon using its
+    /// exact-keyed option-vector cache. Returns `(ScoredQuestionSet, cache_hit)`.
+    ///
+    /// # Errors
+    ///
+    /// Any daemon refusal, pin mismatch, or protocol error.
+    pub(crate) fn decide_set(
+        &self,
+        questions: &[DynamicQuestionSpec<'_>],
+        task: Option<&str>,
+        content: &str,
+        cal: DecisionCalibration,
+    ) -> Result<(ScoredQuestionSet, bool), String> {
+        let wire_qs: Vec<DecideQuestionWire<'_>> = questions
+            .iter()
+            .map(|q| DecideQuestionWire {
+                kind: q.kind,
+                question: q.question,
+                options: q.options.to_vec(),
+                rubric_scores: q.rubric_scores.map(<[f32]>::to_vec),
+            })
+            .collect();
+        let req = DecideRequest {
+            task,
+            content,
+            temperature: cal.temperature,
+            abstain_below: cal.abstain_below,
+            min_margin: cal.min_margin,
+            questions: wire_qs,
+        };
+        let body = req
+            .encode()
+            .map_err(|r| format!("decide refused: {}", r.name()))?;
+        let reply_body = decide_on(&self.socket, &self.facts.pin, 0, &body)?;
+        let protocol = || format!("daemon reply refused: {}", Reason::Protocol.name());
+        let decided = Decided::decode(&reply_body).map_err(|_| protocol())?;
+        Self::decode_decided_reply(decided, questions)
+    }
+
+    /// Score typed dynamic questions through the resident daemon with
+    /// per-window `--verify-order` symmetrization in one atomic RPC.
+    ///
+    /// # Errors
+    ///
+    /// Any daemon refusal, pin mismatch, or protocol error.
+    pub(crate) fn decide_set_order_verified(
+        &self,
+        questions: &[DynamicQuestionSpec<'_>],
+        task: Option<&str>,
+        content: &str,
+        cal: DecisionCalibration,
+    ) -> Result<(ScoredQuestionSet, bool, Vec<OrderCheck>), String> {
+        let wire_qs: Vec<DecideQuestionWire<'_>> = questions
+            .iter()
+            .map(|q| DecideQuestionWire {
+                kind: q.kind,
+                question: q.question,
+                options: q.options.to_vec(),
+                rubric_scores: q.rubric_scores.map(<[f32]>::to_vec),
+            })
+            .collect();
+        let req = DecideRequest {
+            task,
+            content,
+            temperature: cal.temperature,
+            abstain_below: cal.abstain_below,
+            min_margin: cal.min_margin,
+            questions: wire_qs,
+        };
+        let body = req
+            .encode()
+            .map_err(|r| format!("decide refused: {}", r.name()))?;
+        let reply_body = decide_on(
+            &self.socket,
+            &self.facts.pin,
+            DECIDE_FLAG_VERIFY_ORDER,
+            &body,
+        )?;
+        let protocol = || format!("daemon reply refused: {}", Reason::Protocol.name());
+        let (decided, checks) = Decided::decode_verified(&reply_body).map_err(|_| protocol())?;
+        let (scored, cache_hit) = Self::decode_decided_reply(decided, questions)?;
+        Ok((scored, cache_hit, checks))
     }
 }
 
@@ -1685,6 +1814,33 @@ impl Scorer {
         match self {
             Self::Local(k) => k.decide_set_cached(questions, task, content, cal, None),
             Self::Remote(r) => r.decide_set(questions, task, content, cal),
+        }
+    }
+
+    /// Score typed dynamic questions locally or via the resident daemon with
+    /// per-window `--verify-order` symmetrization before cross-window joining.
+    ///
+    /// # Errors
+    ///
+    /// Refuses missing dynamic head, invalid schema, or daemon/inference error.
+    pub(crate) fn decide_set_order_verified(
+        &self,
+        questions: &[DynamicQuestionSpec<'_>],
+        rev_questions: &[DynamicQuestionSpec<'_>],
+        task: Option<&str>,
+        content: &str,
+        cal: DecisionCalibration,
+    ) -> Result<(ScoredQuestionSet, bool, Vec<OrderCheck>), String> {
+        match self {
+            Self::Local(k) => k.decide_set_order_verified_cached(
+                questions,
+                rev_questions,
+                task,
+                content,
+                cal,
+                None,
+            ),
+            Self::Remote(r) => r.decide_set_order_verified(questions, task, content, cal),
         }
     }
 

@@ -215,16 +215,33 @@ fn mean(count: usize, windows: &[Vec<u32>]) -> Vec<u32> {
             u32::try_from(total.checked_div(divisor).unwrap_or(0)).unwrap_or(PROBABILITY_SCALE)
         })
         .collect();
-    // Rounding down leaves a little under one; the likeliest alternative
-    // takes it. Only a shortfall is made up: windows may each sum up to the
-    // tolerance over one, and so may their mean. The answer sums to one
-    // within the tolerance.
+    // Rounding down leaves a little under one; distribute the shortfall
+    // without breaking exact ties in favor of the last option. Only a
+    // shortfall is made up: windows may each sum up to the tolerance over
+    // one, and so may their mean. The answer sums to one within the
+    // tolerance.
     let sum = joined
         .iter()
         .fold(0u32, |sum, value| sum.saturating_add(*value));
     let short = PROBABILITY_SCALE.saturating_sub(sum);
-    if let Some(largest) = joined.iter_mut().max_by_key(|value| **value) {
-        *largest = largest.saturating_add(short).min(PROBABILITY_SCALE);
+    if short > 0
+        && let Some(&max_val) = joined.iter().max()
+    {
+        let tied_count = joined.iter().filter(|&&value| value == max_val).count();
+        if tied_count == 1 {
+            if let Some(largest) = joined.iter_mut().find(|value| **value == max_val) {
+                *largest = largest.saturating_add(short).min(PROBABILITY_SCALE);
+            }
+        } else if let Ok(ties) = u32::try_from(tied_count)
+            && let Some(each) = short.checked_div(ties)
+            && each > 0
+        {
+            for value in &mut joined {
+                if *value == max_val {
+                    *value = value.saturating_add(each).min(PROBABILITY_SCALE);
+                }
+            }
+        }
     }
     joined
 }
@@ -288,4 +305,66 @@ pub fn join(question: &Question, windows: &[Vec<u32>]) -> Result<Vec<u32>, JoinE
             })
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+    use alloc::vec;
+    use redeye_core::bounds::{NORMALIZATION_TOLERANCE, PROBABILITY_SCALE};
+    use redeye_core::name::Name;
+
+    use super::{join, sums_to_one};
+    use crate::question::{Alternative, Question, Shape};
+
+    fn choice_question(names: &[&str]) -> Question {
+        Question {
+            id: Name::new("route").unwrap_or_else(|_| unreachable!()),
+            shape: Shape::Choice,
+            caution: None,
+            instructions: String::new(),
+            alternatives: names
+                .iter()
+                .map(|n| Alternative {
+                    id: Name::new(n).unwrap_or_else(|_| unreachable!()),
+                    description: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn choice_mean_preserves_exact_ties_without_favoring_last_option() {
+        let q3 = choice_question(&["a", "b", "c"]);
+        // Exact 3-way tie with 1-ppm shortfall must NOT flip the last option to 333_334.
+        let joined3 = join(
+            &q3,
+            &[
+                vec![333_333, 333_333, 333_333],
+                vec![333_333, 333_333, 333_333],
+            ],
+        );
+        assert_eq!(joined3, Ok(vec![333_333, 333_333, 333_333]));
+        if let Ok(ref probs) = joined3 {
+            assert!(sums_to_one(probs));
+        }
+
+        // Exact 2-way tie with 2-ppm shortfall distributes 1 ppm equally to both tied options.
+        let q2 = choice_question(&["a", "b"]);
+        let joined2 = join(&q2, &[vec![500_000, 499_999], vec![499_999, 500_000]]);
+        assert_eq!(joined2, Ok(vec![500_000, 500_000]));
+
+        // Exact 2-way tie with odd shortfall at tolerance boundary stays symmetric and within tolerance.
+        let low = (PROBABILITY_SCALE >> 1).saturating_sub(NORMALIZATION_TOLERANCE >> 1);
+        let joined_odd = join(&q2, &[vec![low, low + 1], vec![low + 1, low]]);
+        assert!(joined_odd.is_ok());
+        if let Ok(ref probs) = joined_odd {
+            assert_eq!(probs.first(), probs.get(1));
+            assert!(sums_to_one(probs));
+        }
+
+        // Strict unique maximum still absorbs the rounding shortfall.
+        let joined_unique = join(&q2, &[vec![600_000, 399_999], vec![600_000, 399_999]]);
+        assert_eq!(joined_unique, Ok(vec![600_001, 399_999]));
+    }
 }

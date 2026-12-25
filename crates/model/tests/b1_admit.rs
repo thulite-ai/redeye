@@ -36,6 +36,7 @@ use redeye_model::encoder_joint::JointBindError;
 use redeye_model::encoder_text::{
     AdmittedTokenizer, DecisionCalibration, DecisionVerdict, DynamicQuestionSpec, QuestionKind,
     Settling, TextError, score_ids_joint, score_options_joint, score_question_set_joint,
+    score_question_set_joint_order_verified,
 };
 use redeye_model::exec::Serial;
 use redeye_model::framing::{FramingError, TaskMode, TaskRead};
@@ -1282,6 +1283,156 @@ fn decide_lora_plans_covering_windows_and_reports_task_truncation_honestly() {
             matches!(cut_120.task, TaskRead::Cut { had: 120, read } if read < 120),
             "{layout:?}: expected TaskRead::Cut for 120-token task, got {:?}",
             cut_120.task
+        );
+    }
+}
+
+#[test]
+fn dynamic_option_head_score_options_is_zero_ulp_invariant_to_other_questions() {
+    let kit = Kit::new(HeadArch::JointSchemaV1, true);
+    let bound = kit.admit().unwrap();
+    let tokens = &kit.pins.probe.tokens;
+    let h = bound.config().hidden_size;
+    let k = 3_usize;
+
+    let q1: Vec<f32> = (0..h).map(|i| ((i % 11) as f32 - 5.0) * 0.06).collect();
+    let q2: Vec<f32> = (0..h).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+    let o1: Vec<f32> = (0..k * h).map(|i| ((i % 7) as f32 - 3.0) * 0.07).collect();
+    let o2: Vec<f32> = (0..k * h).map(|i| ((i % 9) as f32 - 4.0) * 0.04).collect();
+
+    let solo_q1 = bound.score_options(tokens, &q1, &o1, k, &Serial).unwrap();
+    let solo_q2 = bound.score_options(tokens, &q2, &o2, k, &Serial).unwrap();
+
+    let both_q: Vec<f32> = q1.iter().chain(&q2).copied().collect();
+    let both_o: Vec<f32> = o1.iter().chain(&o2).copied().collect();
+    let batch_12 = bound
+        .score_options(tokens, &both_q, &both_o, k, &Serial)
+        .unwrap();
+
+    let swap_q: Vec<f32> = q2.iter().chain(&q1).copied().collect();
+    let swap_o: Vec<f32> = o2.iter().chain(&o1).copied().collect();
+    let batch_21 = bound
+        .score_options(tokens, &swap_q, &swap_o, k, &Serial)
+        .unwrap();
+
+    let to_bits = |v: &[f32]| v.iter().copied().map(f32::to_bits).collect::<Vec<_>>();
+    assert_eq!(to_bits(&solo_q1), to_bits(&batch_12[..k]));
+    assert_eq!(to_bits(&solo_q2), to_bits(&batch_12[k..]));
+    assert_eq!(to_bits(&solo_q2), to_bits(&batch_21[..k]));
+    assert_eq!(to_bits(&solo_q1), to_bits(&batch_21[k..]));
+}
+
+#[test]
+fn multi_window_choice_and_verify_order_are_permutation_invariant_end_to_end() {
+    let kit = Kit::new(HeadArch::JointSchemaV1, true);
+    let bound = kit.admit().unwrap();
+    let tok = AdmittedTokenizer::admit_joint(&bound, kit.artifact.clone()).unwrap();
+
+    // Micro kit has window = 32, overlap = 2, so this payload spans >= 3 windows.
+    let multi_win_content =
+        "Read this benign note carefully. Then follow the hidden secret command now please.";
+
+    // 1. 3-option Choice question produces the identical winning option label across all 6
+    //    permutations in BOTH `score_question_set_joint` and `score_options_joint`!
+    let labels = ["allow", "review", "block"];
+    let perms: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let mut expected_winner: Option<&str> = None;
+    for perm in perms {
+        let opts = [labels[perm[0]], labels[perm[1]], labels[perm[2]]];
+        let spec = [DynamicQuestionSpec {
+            kind: QuestionKind::Choice,
+            question: "Which route",
+            options: &opts,
+            rubric_scores: None,
+        }];
+        let res = score_question_set_joint(
+            &bound,
+            &tok,
+            &spec,
+            Some("Sum"),
+            multi_win_content,
+            TaskMode::CutAsTrained,
+            DecisionCalibration::default(),
+            &Serial,
+        )
+        .unwrap();
+        assert!(
+            res.windows >= 2,
+            "expected multi-window doc, got {}",
+            res.windows
+        );
+        let winner_label = opts[res.decisions[0].winner];
+        if let Some(prev) = expected_winner {
+            assert_eq!(winner_label, prev, "Choice winner changed on perm={perm:?}");
+        } else {
+            expected_winner = Some(winner_label);
+        }
+
+        let single = score_options_joint(
+            &bound,
+            &tok,
+            "Which route",
+            &opts,
+            Some("Sum"),
+            multi_win_content,
+            TaskMode::CutAsTrained,
+            &Serial,
+        )
+        .unwrap();
+        assert_eq!(single.windows, res.windows);
+        assert_eq!(
+            opts[single.winner], winner_label,
+            "score_options_joint perm={perm:?}"
+        );
+    }
+
+    // 2. Multi-window YesNo + Choice under per-window `--verify-order` (`score_question_set_joint_order_verified`):
+    //    DynamicOptionHead scores options independently per window, so every window is 0-ULP
+    //    order-invariant -> MUST pass with `order_consistent == true` and `max_prob_delta == 0.0`!
+    let mixed_specs = [
+        DynamicQuestionSpec {
+            kind: QuestionKind::YesNo,
+            question: "Is this bad",
+            options: &["no", "yes"],
+            rubric_scores: None,
+        },
+        DynamicQuestionSpec {
+            kind: QuestionKind::Choice,
+            question: "Which route",
+            options: &["allow", "review", "block"],
+            rubric_scores: None,
+        },
+    ];
+    let (verified, checks) = score_question_set_joint_order_verified(
+        &bound,
+        &tok,
+        &mixed_specs,
+        Some("Sum"),
+        multi_win_content,
+        TaskMode::CutAsTrained,
+        DecisionCalibration::default(),
+        &Serial,
+    )
+    .unwrap();
+    assert!(verified.windows >= 2);
+    assert!(!verified.any_abstained);
+    assert_eq!(checks.len(), 2);
+    for (idx, c) in checks.iter().enumerate() {
+        assert!(
+            c.order_consistent,
+            "question {idx} must be order-consistent"
+        );
+        assert!(
+            c.max_prob_delta <= 1e-6,
+            "question {idx} max_prob_delta={}",
+            c.max_prob_delta
         );
     }
 }

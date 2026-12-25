@@ -22,9 +22,10 @@ use redeye_model::encoder::{EncoderConfig, LoopConfig, WeightLoadMode};
 use redeye_model::encoder_annotate::{BundleFiles, CardBoundEncoder, admit_card};
 use redeye_model::encoder_joint::{JointBoundEncoder, admit_joint_card_streaming};
 use redeye_model::encoder_text::{
-    AdmittedTokenizer, DecisionCalibration, DynamicQuestionSpec, PreparedQuestionSet, QuestionKind,
-    ScoredQuestionSet, TextError, prepare_question_set_joint, score_ids, score_ids_joint,
-    score_ids_joint_with_loops, score_prepared_question_set_joint,
+    AdmittedTokenizer, DecisionCalibration, DynamicQuestionSpec, OrderCheck, PreparedQuestionSet,
+    QuestionKind, ScoredQuestionSet, TextError, prepare_question_set_joint, score_ids,
+    score_ids_joint, score_ids_joint_with_loops, score_prepared_question_set_joint,
+    score_prepared_question_set_joint_order_verified,
 };
 use redeye_model::framing::{TaskMode, TaskRead};
 use redeye_model::identity::Description;
@@ -2447,35 +2448,10 @@ impl LoadedKit {
         *self.card.identity().as_bytes()
     }
 
-    /// Score `1..=DECIDE_QUESTIONS_MAX` typed dynamic policy questions (`YesNo`,
-    /// `Choice`, `Rubric`) against a shared `content` (with optional `task`),
-    /// reusing exact-keyed pre-encoded question/option vectors when cached and
-    /// returning `(ScoredQuestionSet, cache_hit)`.
-    ///
-    /// # Errors
-    ///
-    /// Refuses kits without a v4 `DynamicOptionHead`, invalid question/option
-    /// schemas, invalid calibration parameters, deadline expiry, or inference refusals.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "validates calibration and question specs before BLAKE3 LRU cache lookup and scoring"
-    )]
-    pub(crate) fn decide_set_cached(
-        &self,
+    fn validate_decide_inputs(
         questions: &[DynamicQuestionSpec<'_>],
-        task: Option<&str>,
-        content: &str,
         cal: DecisionCalibration,
-        deadline: Option<Instant>,
-    ) -> Result<(ScoredQuestionSet, bool), String> {
-        let KitEngine::V4(bound) = &self.engine else {
-            return Err("kit does not include a v4 DynamicOptionHead".to_owned());
-        };
-        if !bound.has_dynamic() && !bound.has_decide_lora() {
-            return Err("kit does not include a DynamicOptionHead".to_owned());
-        }
-        // Validate calibration and question specs strictly BEFORE cache lookup
-        // so malformed inputs can never hit or pollute the option-vector cache.
+    ) -> Result<(), String> {
         if !cal.temperature.is_finite() || cal.temperature < 1.0 {
             return Err("decide refused: shape".to_owned());
         }
@@ -2512,8 +2488,15 @@ impl LoadedKit {
                 return Err("decide refused: shape".to_owned());
             }
         }
+        Ok(())
+    }
 
-        let exec = ScopedExecutor::new(self.threads).until(deadline);
+    fn prepare_or_get_cached_questions(
+        &self,
+        bound: &JointBoundEncoder<BestQ8>,
+        questions: &[DynamicQuestionSpec<'_>],
+        exec: &ScopedExecutor,
+    ) -> Result<(Arc<PreparedQuestionSet>, bool), String> {
         let key = question_set_cache_key(&self.card_digest, questions);
         let cached = {
             let mut guard = self
@@ -2546,25 +2529,55 @@ impl LoadedKit {
                 None
             }
         };
-        let (prepared, cache_hit) = if let Some(hit) = cached {
-            (hit, true)
-        } else {
-            let fresh = Arc::new(
-                prepare_question_set_joint(bound, &self.tokenizer, questions, &exec)
-                    .map_err(|e| format!("decide refused: {}", e.name()))?,
-            );
-            let mut guard = self
-                .option_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-                guard.remove(pos);
-            } else if guard.len() >= OPTION_CACHE_MAX {
-                guard.remove(0);
-            }
-            guard.push((key, Arc::clone(&fresh)));
-            (fresh, false)
+        if let Some(hit) = cached {
+            return Ok((hit, true));
+        }
+        let fresh = Arc::new(
+            prepare_question_set_joint(bound, &self.tokenizer, questions, exec)
+                .map_err(|e| format!("decide refused: {}", e.name()))?,
+        );
+        let mut guard = self
+            .option_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            guard.remove(pos);
+        } else if guard.len() >= OPTION_CACHE_MAX {
+            guard.remove(0);
+        }
+        guard.push((key, Arc::clone(&fresh)));
+        Ok((fresh, false))
+    }
+
+    /// Score `1..=DECIDE_QUESTIONS_MAX` typed dynamic policy questions (`YesNo`,
+    /// `Choice`, `Rubric`) against a shared `content` (with optional `task`),
+    /// reusing exact-keyed pre-encoded question/option vectors when cached and
+    /// returning `(ScoredQuestionSet, cache_hit)`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses kits without a v4 `DynamicOptionHead`, invalid question/option
+    /// schemas, invalid calibration parameters, deadline expiry, or inference refusals.
+    pub(crate) fn decide_set_cached(
+        &self,
+        questions: &[DynamicQuestionSpec<'_>],
+        task: Option<&str>,
+        content: &str,
+        cal: DecisionCalibration,
+        deadline: Option<Instant>,
+    ) -> Result<(ScoredQuestionSet, bool), String> {
+        let KitEngine::V4(bound) = &self.engine else {
+            return Err("kit does not include a v4 DynamicOptionHead".to_owned());
         };
+        if !bound.has_dynamic() && !bound.has_decide_lora() {
+            return Err("kit does not include a DynamicOptionHead".to_owned());
+        }
+        // Validate calibration and question specs strictly BEFORE cache lookup
+        // so malformed inputs can never hit or pollute the option-vector cache.
+        Self::validate_decide_inputs(questions, cal)?;
+        let exec = ScopedExecutor::new(self.threads).until(deadline);
+        let (prepared, cache_hit) =
+            self.prepare_or_get_cached_questions(bound, questions, &exec)?;
         let scored = score_prepared_question_set_joint(
             bound,
             &self.tokenizer,
@@ -2577,6 +2590,55 @@ impl LoadedKit {
         )
         .map_err(|e| format!("decide refused: {}", e.name()))?;
         Ok((scored, cache_hit))
+    }
+
+    /// Score `questions` in both forward and reversed (`rev_questions`) option
+    /// orders, pairing and symmetrizing each document window BEFORE joining
+    /// across windows. Returns `(ScoredQuestionSet, both_cache_hit, order_checks)`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::decide_set_cached`], plus shape mismatch between forward and
+    /// reversed specs.
+    pub(crate) fn decide_set_order_verified_cached(
+        &self,
+        questions: &[DynamicQuestionSpec<'_>],
+        rev_questions: &[DynamicQuestionSpec<'_>],
+        task: Option<&str>,
+        content: &str,
+        cal: DecisionCalibration,
+        deadline: Option<Instant>,
+    ) -> Result<(ScoredQuestionSet, bool, Vec<OrderCheck>), String> {
+        let KitEngine::V4(bound) = &self.engine else {
+            return Err("kit does not include a v4 DynamicOptionHead".to_owned());
+        };
+        if !bound.has_dynamic() && !bound.has_decide_lora() {
+            return Err("kit does not include a DynamicOptionHead".to_owned());
+        }
+        Self::validate_decide_inputs(questions, cal)?;
+        Self::validate_decide_inputs(rev_questions, cal)?;
+        if questions.len() != rev_questions.len() {
+            return Err("decide refused: shape".to_owned());
+        }
+        let exec = ScopedExecutor::new(self.threads).until(deadline);
+        let (fwd_prepared, fwd_hit) =
+            self.prepare_or_get_cached_questions(bound, questions, &exec)?;
+        let (rev_prepared, rev_hit) =
+            self.prepare_or_get_cached_questions(bound, rev_questions, &exec)?;
+        let (scored, checks) = score_prepared_question_set_joint_order_verified(
+            bound,
+            &self.tokenizer,
+            &fwd_prepared,
+            &rev_prepared,
+            questions,
+            task,
+            content,
+            TaskMode::CutAsTrained,
+            cal,
+            &exec,
+        )
+        .map_err(|e| format!("order verification refused: {}", e.name()))?;
+        Ok((scored, fwd_hit && rev_hit, checks))
     }
 
     /// Score `content` (with optional `task`) and, as `attribution` asks,

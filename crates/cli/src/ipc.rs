@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use redeye_core::drift::{DriftSentinel, DriftStatus};
 use redeye_model::encoder_text::{
-    DECIDE_OPTIONS_MAX, DECIDE_QUESTIONS_MAX, DecisionVerdict, QuestionKind,
+    DECIDE_OPTIONS_MAX, DECIDE_QUESTIONS_MAX, DecisionVerdict, OrderCheck, QuestionKind,
 };
 
 use crate::kit::{ALL_LOGITS, Attribution, TaskReadCode};
@@ -63,6 +63,9 @@ pub(crate) const PING: u8 = 0x03;
 pub(crate) const RELOAD: u8 = 0x04;
 /// `STOP`: shut down.
 pub(crate) const STOP: u8 = 0x05;
+/// `DECIDE` / `DECIDED` header flag requesting per-window `--verify-order`
+/// symmetrization and trailing per-question [`OrderCheck`] records.
+pub(crate) const DECIDE_FLAG_VERIFY_ORDER: u16 = 1;
 /// `DECIDE`: score `1..=32` typed dynamic questions over shared content.
 pub(crate) const DECIDE: u8 = 0x06;
 /// Reply to `HELLO`.
@@ -281,6 +284,8 @@ impl Header {
         let max = body_max(opcode).ok_or(Reason::Opcode)?;
         let flags_ok = if opcode == SCORE {
             Attribution::from_code(flags).is_some()
+        } else if opcode == DECIDE || opcode == DECIDED {
+            flags == 0 || flags == DECIDE_FLAG_VERIFY_ORDER
         } else {
             flags == 0
         };
@@ -677,6 +682,7 @@ pub(crate) fn abstain_reason_to_u8(reason: Option<&'static str>) -> Option<u8> {
         Some("unsettled_input") => Some(1),
         Some("confidence_below_threshold") => Some(2),
         Some("margin_below_threshold") => Some(3),
+        Some("order_inconsistent") => Some(4),
         Some(_) => None,
     }
 }
@@ -688,6 +694,7 @@ pub(crate) const fn u8_to_abstain_reason(code: u8) -> Result<Option<&'static str
         1 => Ok(Some("unsettled_input")),
         2 => Ok(Some("confidence_below_threshold")),
         3 => Ok(Some("margin_below_threshold")),
+        4 => Ok(Some("order_inconsistent")),
         _ => Err(Reason::Protocol),
     }
 }
@@ -1012,13 +1019,22 @@ impl Decided {
     /// # Errors
     ///
     /// `Protocol` or `Resource`.
+    pub(crate) fn decode(body: &[u8]) -> Result<Self, Reason> {
+        let mut r = Reader::new(body);
+        let out = Self::decode_from(&mut r)?;
+        if r.is_empty() {
+            Ok(out)
+        } else {
+            Err(Reason::Protocol)
+        }
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "strict sequential wire decode of DECIDED reply with task-count validation"
     )]
-    pub(crate) fn decode(body: &[u8]) -> Result<Self, Reason> {
+    fn decode_from(r: &mut Reader<'_>) -> Result<Self, Reason> {
         let bad = Reason::Protocol;
-        let mut r = Reader::new(body);
         let generation = r.u64().ok_or(bad)?;
         let settled = match r.u8().ok_or(bad)? {
             0 => true,
@@ -1115,9 +1131,6 @@ impl Decided {
                 probabilities_bits,
             });
         }
-        if !r.is_empty() {
-            return Err(bad);
-        }
         Ok(Self {
             generation,
             settled,
@@ -1129,6 +1142,65 @@ impl Decided {
             any_abstained,
             decisions,
         })
+    }
+
+    /// Encode a `DECIDED` reply carrying `DECIDE_FLAG_VERIFY_ORDER` trailing
+    /// per-question [`OrderCheck`] records.
+    ///
+    /// # Errors
+    ///
+    /// `Length` if lengths mismatch or exceed [`DECIDED_MAX`]; `Resource` on
+    /// allocation failure.
+    pub(crate) fn encode_verified(&self, checks: &[OrderCheck]) -> Result<Vec<u8>, Reason> {
+        if checks.len() != self.decisions.len() {
+            return Err(Reason::Length);
+        }
+        let mut out = self.encode()?;
+        out.try_reserve(checks.len().saturating_mul(5))
+            .map_err(|_| Reason::Resource)?;
+        for check in checks {
+            out.push(u8::from(check.order_consistent));
+            out.extend_from_slice(&check.max_prob_delta.to_bits().to_le_bytes());
+        }
+        if out.len() > DECIDED_MAX {
+            return Err(Reason::Length);
+        }
+        Ok(out)
+    }
+
+    /// Decode a `DECIDED` reply carrying `DECIDE_FLAG_VERIFY_ORDER` trailing
+    /// per-question [`OrderCheck`] records.
+    ///
+    /// # Errors
+    ///
+    /// `Protocol` or `Resource`.
+    pub(crate) fn decode_verified(body: &[u8]) -> Result<(Self, Vec<OrderCheck>), Reason> {
+        let bad = Reason::Protocol;
+        let mut r = Reader::new(body);
+        let decided = Self::decode_from(&mut r)?;
+        let mut checks = Vec::new();
+        checks
+            .try_reserve_exact(decided.decisions.len())
+            .map_err(|_| Reason::Resource)?;
+        for _ in 0..decided.decisions.len() {
+            let order_consistent = match r.u8().ok_or(bad)? {
+                0 => false,
+                1 => true,
+                _ => return Err(bad),
+            };
+            let max_prob_delta = f32::from_bits(r.u32().ok_or(bad)?);
+            if !max_prob_delta.is_finite() || max_prob_delta < 0.0 {
+                return Err(bad);
+            }
+            checks.push(OrderCheck {
+                order_consistent,
+                max_prob_delta,
+            });
+        }
+        if !r.is_empty() {
+            return Err(bad);
+        }
+        Ok((decided, checks))
     }
 }
 
@@ -1580,7 +1652,20 @@ mod tests {
             }],
         };
         let r_enc = reply.encode().unwrap();
-        assert_eq!(Decided::decode(&r_enc), Ok(reply));
+        assert_eq!(Decided::decode(&r_enc), Ok(reply.clone()));
+        let checks = vec![super::OrderCheck {
+            order_consistent: true,
+            max_prob_delta: 0.015_f32,
+        }];
+        let verified_bytes = reply.encode_verified(&checks).unwrap();
+        assert_eq!(
+            Decided::decode_verified(&verified_bytes),
+            Ok((reply, checks))
+        );
+        assert_eq!(
+            Decided::decode_verified(&verified_bytes[..verified_bytes.len() - 1]),
+            Err(Reason::Protocol)
+        );
         let mut corrupt = r_enc;
         corrupt[8] = 9; // invalid settled byte
         assert_eq!(Decided::decode(&corrupt), Err(Reason::Protocol));
