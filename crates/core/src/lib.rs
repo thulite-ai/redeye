@@ -33,6 +33,9 @@
 //! * [`occurrence`]: the approval subject one decision binds and its one-use
 //!   life.
 //! * [`reasons`]: the stable register of verdict reasons.
+//! * [`dialogue_proof`]: canonical `REDEYE-DIALOGUE-PROOF-V1` caller-proof
+//!   codec, UTF-8 / [`prepass::OffsetMap`] span projection, deterministic event
+//!   fold, and restrict-only policy enforcer.
 //! * [`hash`]: BLAKE3-256 in the `"REDEYE-CONTENT-V1"` frame, and SHA-256.
 //! * [`wire`]: the byte discipline every codec shares, and the digest tags.
 //! * [`bounds`]: every bound, as a named constant.
@@ -71,6 +74,7 @@ pub mod annotate;
 pub mod appa;
 pub mod bounds;
 pub mod control_guard;
+pub mod dialogue_proof;
 pub mod drift;
 pub mod eval;
 pub mod flow;
