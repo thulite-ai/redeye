@@ -39,6 +39,9 @@
 //! * [`neutral_cal`]: zero-float `Q16` `K`-way neutral-anchor debiasing,
 //!   dual-pass `--verify-order` symmetrization, `T >= 1.0` calibration, and
 //!   `redeye-decide-v2` / `redeye-receipt-v1` commitments.
+//! * [`composed_receipt`]: fail-closed dual-gate composition and verification
+//!   (`REDEYE-COMPOSED-RECEIPT-V1`) linking [`dialogue_proof`] and
+//!   [`neutral_cal`].
 //! * [`hash`]: BLAKE3-256 in the `"REDEYE-CONTENT-V1"` frame, and SHA-256.
 //! * [`wire`]: the byte discipline every codec shares, and the digest tags.
 //! * [`bounds`]: every bound, as a named constant.
@@ -76,6 +79,8 @@ extern crate alloc;
 pub mod annotate;
 pub mod appa;
 pub mod bounds;
+#[deny(clippy::float_arithmetic)]
+pub mod composed_receipt;
 pub mod control_guard;
 pub mod dialogue_proof;
 pub mod drift;
