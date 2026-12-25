@@ -36,6 +36,9 @@
 //! * [`dialogue_proof`]: canonical `REDEYE-DIALOGUE-PROOF-V1` caller-proof
 //!   codec, UTF-8 / [`prepass::OffsetMap`] span projection, deterministic event
 //!   fold, and restrict-only policy enforcer.
+//! * [`neutral_cal`]: zero-float `Q16` `K`-way neutral-anchor debiasing,
+//!   dual-pass `--verify-order` symmetrization, `T >= 1.0` calibration, and
+//!   `redeye-decide-v2` / `redeye-receipt-v1` commitments.
 //! * [`hash`]: BLAKE3-256 in the `"REDEYE-CONTENT-V1"` frame, and SHA-256.
 //! * [`wire`]: the byte discipline every codec shares, and the digest tags.
 //! * [`bounds`]: every bound, as a named constant.
@@ -83,6 +86,8 @@ pub mod ir;
 pub mod label;
 pub mod memory_guard;
 pub mod name;
+#[deny(clippy::float_arithmetic)]
+pub mod neutral_cal;
 pub mod occurrence;
 pub mod outbound;
 pub mod prepass;
