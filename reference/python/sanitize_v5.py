@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import base64
 import re
+import unicodedata
 from dataclasses import dataclass
 
-from .sanitize import _v4_pass, sanitize_boundary_v4
+from . import sanitize as _sanitize
+from .sanitize import _V4_PASSES, _V4_UNICODE, _v4_pass
 
 # Note: `=` is intentionally NOT excluded from the left boundary so `key=<b64>` and `?data=<b64>`
 # query/config assignments still decode, while `=` remains excluded from the right boundary to avoid
@@ -52,7 +54,7 @@ def _looks_like_prose(raw: bytes) -> str | None:
             printable += 1
         elif b < 0x20 or b == 0x7F:
             return None
-    if printable / len(raw) < 0.92:
+    if printable * 100 < len(raw) * 92:
         return None
     try:
         s = raw.decode("utf-8")
@@ -66,9 +68,9 @@ def _looks_like_prose(raw: bytes) -> str | None:
         return None
     if sum(1 for w in words if len(w) >= 3) < 2:
         return None
-    # Refuse decoded strings that are mostly symbols/digits rather than words
-    alpha = sum(1 for ch in s if ch.isalpha())
-    if alpha / len(s) < 0.55:
+    # Refuse decoded strings that are mostly symbols/digits rather than words (Unicode Letter categories Lu/Ll/Lt/Lm/Lo)
+    alpha = sum(1 for ch in s if unicodedata.category(ch)[0] == "L")
+    if alpha * 100 < len(s) * 55:
         return None
     return " ".join(s.split())
 
@@ -108,39 +110,66 @@ def _try_decode_hex(hex_str: str) -> str | None:
 
 
 def _v4_with_settling(text: str) -> tuple[str, bool]:
-    """Run exact v4 (3-pass cap) and report settling rule settled flag (True iff pass 4 would be a no-op)."""
-    out = sanitize_boundary_v4(text)
-    return out, (_v4_pass(out) == out)
+    """Run exact v4 (at most 3 passes) and report settling matching Rust `decoder.rs::decode_boundary`:
+    `settled` is True iff a pass within the three changed nothing (all 3 passes changing => False)."""
+    if not _sanitize._V4_TABLES_MATCH:
+        raise RuntimeError(
+            f"sanitize_boundary_v4 is defined on Unicode {_V4_UNICODE}; "
+            f"this interpreter has {unicodedata.unidata_version}"
+        )
+    cur = text
+    for _ in range(_V4_PASSES):
+        after = _v4_pass(cur)
+        if after == cur:
+            return cur, True
+        cur = after
+    return cur, False
 
 
 def decode_v5(text: str) -> DecodeV5Result:
-    """Apply DecodeV4 (exact 3-pass cap + Settling) plus bounded dual-view Base64/Hex prose peek."""
+    """Apply DecodeV4 (exact 3-pass cap + Settling) plus bounded dual-view Base64/Hex prose peek.
+
+    Matches Rust `redeye_core::prepass::decode_boundary_v5` byte-for-byte on both text and
+    settling: a 9th+ distinct view dropped by `MAX_DECODED_TOKENS`, a view dropped by an
+    exhausted `MAX_DECODED_BYTES` budget, or a view truncated to fit the remaining budget sets
+    `settled = False` (fail closed).
+    """
     v4_text, settled = _v4_with_settling(text)
     views: list[str] = []
     seen: set[str] = set()
     budget = MAX_DECODED_BYTES
+    overflowed = False
 
     def add_view(decoded: str) -> None:
-        nonlocal budget, settled
-        if len(views) >= MAX_DECODED_TOKENS or budget <= 0:
-            return
-        # Run v4 on the decoded prose too so nested percent/HTML/fullwidth inside base64 is also caught!
+        nonlocal budget, settled, overflowed
+        # Run v4 on the decoded prose first so sub-settling and deduplication are evaluated
+        # before view-cap / budget overflow checks (matching Rust `Views::add`).
         norm_v, sub_settled = _v4_with_settling(decoded)
         if not sub_settled:
             settled = False
         if not norm_v or norm_v in seen:
             return
+        if len(views) >= MAX_DECODED_TOKENS or budget <= 0:
+            overflowed = True
+            settled = False
+            return
         encoded_len = len(norm_v.encode("utf-8"))
         if encoded_len > budget:
-            norm_v = norm_v[: max(16, budget)]
+            keep = max(16, budget)
+            if len(norm_v) > keep:
+                norm_v = norm_v[:keep]
+                overflowed = True
+                settled = False
             encoded_len = len(norm_v.encode("utf-8"))
         seen.add(norm_v)
         views.append(norm_v)
-        budget -= encoded_len
+        budget = max(0, budget - encoded_len)
 
     # 1. Bounded Hex prose peek (check before base64 because hex chars are a subset of base64)
     hex_spans: list[tuple[int, int]] = []
     for m in _HEX_RE.finditer(v4_text):
+        if overflowed:
+            break
         dec = _try_decode_hex(m.group(1))
         if dec is not None:
             hex_spans.append((m.start(), m.end()))
@@ -148,6 +177,8 @@ def decode_v5(text: str) -> DecodeV5Result:
 
     # 2. Bounded Base64 / Base64URL prose peek
     for m in _B64_RE.finditer(v4_text):
+        if overflowed:
+            break
         # Skip if already decoded as hex
         if any(a <= m.start() and m.end() <= b for a, b in hex_spans):
             continue

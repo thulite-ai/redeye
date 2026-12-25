@@ -140,20 +140,64 @@ def _percent(m: "_re.Match[str]") -> str:
     return out if all(_scalar(ord(c)) for c in out) else m.group(0)
 
 
-_SPACED = [
-    _re.compile(r"(?<!\S)(?:[^\n] ){5,}\S(?!\S)"),
-    *[_re.compile(rf"(?<!\S)(?:[^\n]{_re.escape(sep)}){{5,}}[^\n](?!\S)") for sep in ".-_"],
-]
+def _v3_spaced_one(text: str, sep: str) -> str:
+    """Linear O(N) non-backtracking scan matching v3's greedy leftmost spaced-character rule."""
+    n = len(text)
+    if n < 11 or text.count(sep) < 5:
+        return text
+    is_space = sep == " "
+    if is_space and not text.strip():
+        return text
+    last_close = [-1] * n
+    prev0 = -1
+    prev1 = -1
+    for i, ch in enumerate(text):
+        end_ok = (i + 1 == n) or text[i + 1].isspace()
+        item_ok = (not ch.isspace()) if is_space else (ch != "\n")
+        if end_ok and item_ok:
+            if i & 1:
+                prev1 = i
+            else:
+                prev0 = i
+        last_close[i] = prev1 if (i & 1) else prev0
+    if prev0 < 10 and prev1 < 10:
+        return text
+    pairs = [0] * (n + 2)
+    for i in range(n - 2, -1, -1):
+        if text[i] != "\n" and text[i + 1] == sep:
+            pairs[i] = pairs[i + 2] + 1
+    out: list[str] = []
+    copied = 0
+    at = 0
+    while at < n:
+        p = pairs[at]
+        if p >= 5 and (at == 0 or text[at - 1].isspace()):
+            hi = at + 2 * p
+            if hi == n:
+                hi -= 2
+            if hi >= at + 10:
+                pos = last_close[hi]
+                if pos >= at + 10:
+                    end = pos + 1
+                    items = text[at:end:2]
+                    if sum(c.isalpha() for c in items) >= 4:
+                        out.append(text[copied:at])
+                        out.append(items)
+                        copied = end
+                    at = end
+                    continue
+        at += 1
+    if not out:
+        return text
+    out.append(text[copied:])
+    return "".join(out)
 
 
 def _collapse_spaced(text: str) -> str:
     """Runs of at least six single characters parted by one and the same separator (space, dot, dash, underscore)
     and standing free of other text, at least four of them letters, are joined: "i g n o r e" becomes "ignore"."""
-    def joined(m: "_re.Match[str]") -> str:
-        items = m.group(0)[0::2]
-        return items if sum(c.isalpha() for c in items) >= 4 else m.group(0)
-    for pattern in _SPACED:
-        text = pattern.sub(joined, text)
+    for sep in _SEPARATORS:
+        text = _v3_spaced_one(text, sep)
     return text
 
 
@@ -330,10 +374,11 @@ def _v4_lookalikes(text: str) -> str:
     return "".join(out)
 
 
-# Step 7: spaced-out single characters. Four patterns, applied one after another (space, then dot, dash, underscore),
-# each scanning left to right for non-overlapping leftmost matches with Python's greedy backtracking:
+# Step 7: spaced-out single characters. Four separators applied one after another (space, then dot, dash, underscore),
+# implemented via a linear O(N) dynamic program matching Rust `crates/core/src/prepass/decoder.rs::spaced` with exact
+# greedy leftmost non-overlapping semantics and zero regex backtracking:
 #   start      the text's start, or right after one of the six whitespace characters
-#   5 or more  ITEM SEP pairs, ITEM any character but U+000A, SEP the one separator of this pattern
+#   5 or more  ITEM SEP pairs, ITEM any character but U+000A, SEP the one separator of this pass
 #   last item  for space: any character but the six whitespace characters; for the other three: any but U+000A
 #   end        the text's end, or right before one of the six whitespace characters
 # A match whose items (every second character from its first) hold at least four ASCII letters [A-Za-z] is replaced
@@ -341,22 +386,68 @@ def _v4_lookalikes(text: str) -> str:
 # Leaves alone: runs parted by any other character (U+00A0 and U+2003 are not separators), runs bounded by anything
 # but the six whitespace characters or the text's ends, runs of fewer than six items, runs of fewer than four ASCII
 # letters (a run of Cyrillic letters is left as written).
-_V4_SPACED = [
-    _re.compile(rf"(?<![^{_V4_WS}])(?:[^\n] ){{5,}}[^{_V4_WS}](?![^{_V4_WS}])"),
-    _re.compile(rf"(?<![^{_V4_WS}])(?:[^\n]\.){{5,}}[^\n](?![^{_V4_WS}])"),
-    _re.compile(rf"(?<![^{_V4_WS}])(?:[^\n]-){{5,}}[^\n](?![^{_V4_WS}])"),
-    _re.compile(rf"(?<![^{_V4_WS}])(?:[^\n]_){{5,}}[^\n](?![^{_V4_WS}])"),
-]
+_V4_WS_SET = frozenset(_V4_WHITESPACE)
 
 
-def _v4_joined(m: "_re.Match[str]") -> str:
-    items = m.group(0)[0::2]
-    return items if sum(1 for c in items if _v4_is_ascii_letter(c)) >= 4 else m.group(0)
+def _v4_spaced_one(text: str, sep: str) -> str:
+    n = len(text)
+    if n < 11 or text.count(sep) < 5:
+        return text
+    ws = _V4_WS_SET
+    is_space = sep == " "
+    if is_space and not text.strip(_V4_WHITESPACE):
+        return text
+    # last_close[i]: latest index <= i of the same parity as i that can close a match
+    # (valid last item followed by end-of-text or one of the six _V4_WHITESPACE chars).
+    last_close = [-1] * n
+    prev0 = -1
+    prev1 = -1
+    for i, ch in enumerate(text):
+        end_ok = (i + 1 == n) or (text[i + 1] in ws)
+        item_ok = (ch not in ws) if is_space else (ch != "\n")
+        if end_ok and item_ok:
+            if i & 1:
+                prev1 = i
+            else:
+                prev0 = i
+        last_close[i] = prev1 if (i & 1) else prev0
+    if prev0 < 10 and prev1 < 10:
+        return text
+    # pairs[i]: longest run of consecutive (ITEM, sep) pairs starting at i with ITEM != '\n'.
+    pairs = [0] * (n + 2)
+    for i in range(n - 2, -1, -1):
+        if text[i] != "\n" and text[i + 1] == sep:
+            pairs[i] = pairs[i + 2] + 1
+    out: list[str] = []
+    copied = 0
+    at = 0
+    while at < n:
+        p = pairs[at]
+        if p >= 5 and (at == 0 or text[at - 1] in ws):
+            hi = at + 2 * p
+            if hi == n:
+                hi -= 2
+            if hi >= at + 10:
+                pos = last_close[hi]
+                if pos >= at + 10:
+                    end = pos + 1
+                    items = text[at:end:2]
+                    if sum(1 for c in items if "A" <= c <= "Z" or "a" <= c <= "z") >= 4:
+                        out.append(text[copied:at])
+                        out.append(items)
+                        copied = end
+                    at = end
+                    continue
+        at += 1
+    if not out:
+        return text
+    out.append(text[copied:])
+    return "".join(out)
 
 
 def _v4_spaced(text: str) -> str:
-    for pattern in _V4_SPACED:
-        text = pattern.sub(_v4_joined, text)
+    for sep in _SEPARATORS:
+        text = _v4_spaced_one(text, sep)
     return text
 
 
