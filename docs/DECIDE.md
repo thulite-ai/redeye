@@ -37,15 +37,15 @@ redeye decide examples/invoice.eml \
 
 ### BLAKE3 Option-Vector Cache (`DynamicOptionHead` Fallback)
 
-On `0.2.x` kits without `decide_lora.safetensors`, `LoadedKit` maintains a bounded 64-entry BLAKE3 LRU cache mapping `(question kind, text, options, rubric score bits)` to pre-encoded normalized option vectors (`PreparedQuestionSet`), delivering `~61–76 ms` warm daemon hits (`5.1×` faster inference, `0-ULP` exact across x86-64 and Apple Silicon).
+On `0.2.x` kits without `decide_lora.safetensors`, `LoadedKit` maintains a BLAKE3 LRU cache, bounded at 64 entries and 64 MiB, mapping `(question kind, text, options, rubric score bits)` to pre-encoded normalized option vectors (`PreparedQuestionSet`), delivering `~61–76 ms` warm daemon hits (`5.1×` faster inference, `0-ULP` exact across x86-64 and Apple Silicon).
 
 The binary wire protocol (`DECIDE` `0x06` / `DECIDED` `0x86`) never echoes request text back and round-trips exact `TaskRead` counts (`Whole { ids }` / `Cut { had, read }`).
 
 ### Never-Sharpening Calibration (`decide.json`) & Abstention Cascade
 
-Each v4 kit may optionally pin a `decide.json` file in `SHA256SUMS` specifying a held-out post-hoc temperature `T >= 1.0` (`never_sharpening: true`). Both local CLI execution and the resident daemon enforce `T >= pinned_temp` so no socket peer can sharpen probabilities below the kit's verified calibration.
+Each v4 kit may optionally pin a `decide.json` file in `SHA256SUMS` specifying a held-out post-hoc temperature `T >= 1.0` (`never_sharpening: true`). Both local CLI execution and the resident daemon enforce `T >= pinned_temp` so no socket peer can sharpen probabilities below the kit's verified calibration. The floor is read once, when the kit is admitted: later changes to the kit directory take effect only on the next load (`redeye daemon reload`). A kit whose `SHA256SUMS` lists `decide.json`, or another optional sidecar, that is no longer there is refused at load.
 
-When confidence drops below `--abstain-below P` or the top-1/top-2 gap drops below `--min-margin M`:
+When confidence drops below `--abstain-below P` or the top-1/top-2 gap drops below `--min-margin M`, and always on an exact top-1/top-2 tie (reported as `margin_below_threshold`, with or without `--min-margin`, because the listed-first `winner` is then only the order the options were given in):
 - The question is marked `"abstained": true` and top-level `"escalate": true` (exiting `1` under `--fail-on-abstain`).
 - Pass `--deep-kit PATH` to escalate automatically from a fast local tier (`redeye-e-25m-0.4`) to a deeper local tier (`redeye-e-150m-0.4`) before ever considering external escalation. On `0.4`, the two-daemon `25M-0.4 -> 150M-0.4` decide cascade (`--abstain-below 0.85 --min-margin 0.25`) reaches **`53.5%`** (`abstain_f1 = 0.7774`, `447.1 ms` p50) on `nvidia/When2Call-200` and **`83.3%`** (`ECE = 0.0606`, `240.1 ms` p50) on `decide_cal_300`.
 - For zero-cold-start two-tier serving, run two resident daemons in **separate `0700` socket directories** (each daemon creates its own `v1.lock` alongside its socket) and pass `--socket FAST_SOCK --deep-kit DEEP_KIT --deep-socket DEEP_SOCK` to `redeye decide`, or `--cascade --deep-kit DEEP_KIT --deep-socket DEEP_SOCK` to `redeye scan`:

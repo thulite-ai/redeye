@@ -928,7 +928,9 @@ impl Default for DecisionCalibration {
 pub enum DecisionVerdict {
     /// Confident local decision within configured thresholds.
     Decided,
-    /// Below confidence/margin threshold or unsettled input; caller should escalate or review.
+    /// Below confidence/margin threshold, an exact top-1 tie, a winner that
+    /// moved with option order, or unsettled input; caller should escalate or
+    /// review.
     Abstain,
 }
 
@@ -954,7 +956,8 @@ pub struct QuestionDecision {
     pub calibrated_logits: Vec<f32>,
     /// Deterministic two-pass softmax probabilities of [`Self::calibrated_logits`].
     pub probabilities: Vec<f32>,
-    /// Index of the highest-probability option (earliest index on exact tie).
+    /// Index of the highest-probability option (earliest index on exact tie;
+    /// such a tie always abstains).
     pub winner: usize,
     /// Top-1 calibrated probability (`probabilities[winner]`).
     pub confidence: f32,
@@ -1000,6 +1003,27 @@ fn validate_calibration(cal: DecisionCalibration) -> Result<(), TextError> {
         return Err(TextError::Shape);
     }
     Ok(())
+}
+
+/// Why a question's own numbers make it abstain, once settling and order
+/// consistency have passed.
+///
+/// An exact top-1/top-2 tie abstains whether or not `min_margin` was asked:
+/// the model then prefers neither option, and [`QuestionDecision::winner`]
+/// is only the one listed first. It reports the margin reason (its margin
+/// is 0), so the closed set of reasons and their wire codes stay as they are.
+fn threshold_abstain_reason(
+    top1: f32,
+    margin: f32,
+    cal: DecisionCalibration,
+) -> Option<&'static str> {
+    if cal.abstain_below.is_some_and(|thr| top1 < thr) {
+        Some("confidence_below_threshold")
+    } else if margin <= 0.0_f32 || cal.min_margin.is_some_and(|thr| margin < thr) {
+        Some("margin_below_threshold")
+    } else {
+        None
+    }
 }
 
 fn shannon_entropy_nats(probs: &[f32]) -> Result<f32, TextError> {
@@ -1928,12 +1952,8 @@ fn finalize_windowed_question_set(
 
         let abstain_reason = if windowed.settling == Settling::Unsettled {
             Some("unsettled_input")
-        } else if cal.abstain_below.is_some_and(|thr| top1 < thr) {
-            Some("confidence_below_threshold")
-        } else if cal.min_margin.is_some_and(|thr| margin < thr) {
-            Some("margin_below_threshold")
         } else {
-            None
+            threshold_abstain_reason(top1, margin, cal)
         };
         let verdict = if abstain_reason.is_some() {
             any_abstained = true;
@@ -2142,12 +2162,8 @@ pub fn merge_order_verified_window_logits(
             Some("unsettled_input")
         } else if !check.order_consistent {
             Some("order_inconsistent")
-        } else if cal.abstain_below.is_some_and(|thr| top1 < thr) {
-            Some("confidence_below_threshold")
-        } else if cal.min_margin.is_some_and(|thr| margin < thr) {
-            Some("margin_below_threshold")
         } else {
-            None
+            threshold_abstain_reason(top1, margin, cal)
         };
         let verdict = if abstain_reason.is_some() {
             any_abstained = true;
@@ -2472,12 +2488,8 @@ pub fn merge_order_verified_decisions(
             Some("unsettled_input")
         } else if !order_consistent {
             Some("order_inconsistent")
-        } else if cal.abstain_below.is_some_and(|thr| top1 < thr) {
-            Some("confidence_below_threshold")
-        } else if cal.min_margin.is_some_and(|thr| margin < thr) {
-            Some("margin_below_threshold")
         } else {
-            None
+            threshold_abstain_reason(top1, margin, cal)
         };
         let verdict = if abstain_reason.is_some() {
             any_abstained = true;
@@ -3060,6 +3072,103 @@ mod tests {
             let d = scored.decisions.first().ok_or(TextError::Shape)?;
             assert_eq!(perm_opts.get(d.winner).copied(), Some("allow"));
         }
+        Ok(())
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one tie through each of the three joins that give a verdict"
+    )]
+    fn an_exact_top_tie_abstains_with_no_thresholds_asked() -> Result<(), TextError> {
+        use super::{
+            DecisionCalibration, DecisionVerdict, DynamicQuestionSpec, PreparedQuestion,
+            QuestionKind, Settling, TaskRead, WindowedQuestionSet, finalize_windowed_question_set,
+            merge_order_verified_decisions, merge_order_verified_window_logits,
+        };
+        let cal = DecisionCalibration::default();
+        let windowed = |logits: &[f32]| WindowedQuestionSet {
+            windows: 1,
+            per_question_windows: alloc::vec![alloc::vec![logits.to_vec()]],
+            settling: Settling::Settled,
+            task: TaskRead::None,
+        };
+        let prepared = |kind, option_count| PreparedQuestion {
+            kind,
+            question: alloc::vec![],
+            options: alloc::vec![],
+            question_text: alloc::string::String::from("Which?"),
+            question_ids: alloc::vec![],
+            option_ids: alloc::vec![],
+            option_count,
+            rubric_scores: None,
+        };
+
+        // Tied leaders abstain for every kind; the winner stays the first listed.
+        let tied: [(QuestionKind, &[f32], usize); 4] = [
+            (QuestionKind::YesNo, &[0.5, 0.5], 0),
+            (QuestionKind::Choice, &[0.0, 0.0], 0),
+            (QuestionKind::Choice, &[-1.0, 2.0, 2.0], 1),
+            (QuestionKind::Rubric, &[1.0, 1.0, 1.0], 0),
+        ];
+        for (kind, logits, first) in tied {
+            let scored = finalize_windowed_question_set(
+                &windowed(logits),
+                &[prepared(kind, logits.len())],
+                cal,
+            )?;
+            let d = scored.decisions.first().ok_or(TextError::Shape)?;
+            assert_eq!(d.verdict, DecisionVerdict::Abstain, "{kind:?} {logits:?}");
+            assert_eq!(d.abstain_reason, Some("margin_below_threshold"));
+            assert_eq!(d.winner, first);
+            assert_eq!(d.margin.to_bits(), 0.0_f32.to_bits());
+            assert!(scored.any_abstained);
+        }
+
+        // A tie behind a clear leader is no tie, and neither is a small lead.
+        for logits in [[2.0_f32, 0.0, 0.0], [0.001, 0.0, -1.0]] {
+            let scored = finalize_windowed_question_set(
+                &windowed(&logits),
+                &[prepared(QuestionKind::Choice, 3)],
+                cal,
+            )?;
+            let d = scored.decisions.first().ok_or(TextError::Shape)?;
+            assert_eq!(d.verdict, DecisionVerdict::Decided, "{logits:?}");
+            assert_eq!(d.abstain_reason, None);
+        }
+
+        // Order-verified joins: identical options flip the listed-first winner,
+        // and that reason comes first.
+        let spec = DynamicQuestionSpec {
+            kind: QuestionKind::Choice,
+            question: "Which?",
+            options: &["same", "same"],
+            rubric_scores: None,
+        };
+        let (merged, _) = merge_order_verified_window_logits(
+            &windowed(&[1.0, 1.0]),
+            &windowed(&[1.0, 1.0]),
+            &[spec],
+            cal,
+        )?;
+        let d = merged.decisions.first().ok_or(TextError::Shape)?;
+        assert_eq!(d.abstain_reason, Some("order_inconsistent"));
+
+        // Already joined passes whose winners agree but whose midpoint ties.
+        let fwd = finalize_windowed_question_set(
+            &windowed(&[1.0, 1.0]),
+            &[prepared(QuestionKind::Choice, 2)],
+            cal,
+        )?;
+        let mut rev = fwd.clone();
+        for d in &mut rev.decisions {
+            d.winner = 1;
+        }
+        let (merged, checks) = merge_order_verified_decisions(&fwd, &rev, &[spec], cal)?;
+        let d = merged.decisions.first().ok_or(TextError::Shape)?;
+        assert!(checks.first().is_some_and(|c| c.order_consistent));
+        assert_eq!(d.verdict, DecisionVerdict::Abstain);
+        assert_eq!(d.abstain_reason, Some("margin_below_threshold"));
         Ok(())
     }
 

@@ -22,9 +22,9 @@ use redeye_model::encoder::{EncoderConfig, LoopConfig, WeightLoadMode};
 use redeye_model::encoder_annotate::{BundleFiles, CardBoundEncoder, admit_card};
 use redeye_model::encoder_joint::{JointBoundEncoder, admit_joint_card_streaming};
 use redeye_model::encoder_text::{
-    AdmittedTokenizer, DecisionCalibration, DynamicQuestionSpec, OrderCheck, PreparedQuestionSet,
-    QuestionKind, ScoredQuestionSet, TextError, prepare_question_set_joint, score_ids,
-    score_ids_joint, score_ids_joint_with_loops, score_prepared_question_set_joint,
+    AdmittedTokenizer, DecisionCalibration, DynamicQuestionSpec, OrderCheck, PreparedQuestion,
+    PreparedQuestionSet, QuestionKind, ScoredQuestionSet, TextError, prepare_question_set_joint,
+    score_ids, score_ids_joint, score_ids_joint_with_loops, score_prepared_question_set_joint,
     score_prepared_question_set_joint_order_verified,
 };
 use redeye_model::framing::{TaskMode, TaskRead};
@@ -378,12 +378,6 @@ pub(crate) fn read_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Read UTF-8 text from `path` only after verifying it is a regular file.
-fn read_regular_file_to_string(path: &Path) -> std::io::Result<String> {
-    let bytes = read_regular_file(path)?;
-    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-}
-
 /// Maximum size (1 MiB) accepted for a kit `SHA256SUMS` manifest.
 pub(crate) const SHA256SUMS_MAX_BYTES: usize = 1024 * 1024;
 
@@ -480,13 +474,61 @@ pub(crate) fn verify_sha256sums(dir: &Path) -> Result<usize, String> {
     Ok(checked)
 }
 
+/// Whether nothing at all is at `path` (a dangling symlink is something).
+fn is_absent(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Read `dir/SHA256SUMS` as `kit verify` does (a single-link regular file of
+/// at most [`SHA256SUMS_MAX_BYTES`]); `None` for a kit without one.
+fn read_manifest(dir: &Path) -> Result<Option<String>, String> {
+    let path = dir.join("SHA256SUMS");
+    if is_absent(&path) {
+        return Ok(None);
+    }
+    let bytes = read_single_link_regular_bounded(&path, "SHA256SUMS", SHA256SUMS_MAX_BYTES)?;
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| "SHA256SUMS is not valid UTF-8".to_owned())
+}
+
+/// Refuse when `manifest` lists one of `sidecars` that `dir` no longer holds:
+/// a pinned file that was deleted is not read as "the kit ships none".
+fn refuse_listed_but_missing(dir: &Path, manifest: &str, sidecars: &[&str]) -> Result<(), String> {
+    for line in manifest.lines() {
+        let Some((_, rest)) = line.trim().split_once(char::is_whitespace) else {
+            continue;
+        };
+        let rel = rest.trim_start();
+        if sidecars.contains(&rel) && is_absent(&dir.join(rel)) {
+            return Err(format!(
+                "`{rel}` is pinned in SHA256SUMS but missing from the kit"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// [`refuse_listed_but_missing`] for the one sidecar a reader found absent.
+fn refuse_pinned_but_missing(dir: &Path, sidecar: &str) -> Result<(), String> {
+    match read_manifest(dir)? {
+        Some(manifest) => refuse_listed_but_missing(dir, &manifest, &[sidecar]),
+        None => Ok(()),
+    }
+}
+
 fn verify_pinned_file_in_sha256sums(
     dir: &Path,
     target_rel: &str,
     bytes: &[u8],
 ) -> Result<(), String> {
-    let text = read_regular_file_to_string(&dir.join("SHA256SUMS"))
-        .map_err(|e| format!("cannot verify `{target_rel}` without SHA256SUMS: {e}"))?;
+    let text = read_single_link_regular_bounded(
+        &dir.join("SHA256SUMS"),
+        "SHA256SUMS",
+        SHA256SUMS_MAX_BYTES,
+    )
+    .and_then(|b| String::from_utf8(b).map_err(|_| "not valid UTF-8".to_owned()))
+    .map_err(|e| format!("cannot verify `{target_rel}` without SHA256SUMS: {e}"))?;
     let got_hex = hex32(&sha256(bytes));
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -1037,11 +1079,75 @@ pub(crate) fn map_pre_span(pre: &Prepassed, span: PreSpan) -> Option<MappedHighl
     })
 }
 
-/// An admitted, sealed model kit ready for inference and X-Ray attribution.
-/// Bounded exact-keyed LRU cache of pre-encoded `DynamicOptionHead` question sets.
+/// Most pre-encoded question sets kept at once.
 const OPTION_CACHE_MAX: usize = 64;
+/// Most heap bytes ([`prepared_bytes`]) those sets may hold between them: a
+/// caller chooses the option strings, so a count alone bounds nothing.
+const OPTION_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
-type OptionCache = Mutex<Vec<([u8; 32], Arc<PreparedQuestionSet>)>>;
+/// One cached set: its key, the set, and its [`prepared_bytes`].
+type CachedQuestionSet = ([u8; 32], Arc<PreparedQuestionSet>, usize);
+
+/// Bounded exact-keyed LRU cache of pre-encoded `DynamicOptionHead` question
+/// sets, least recently used first.
+type OptionCache = Mutex<Vec<CachedQuestionSet>>;
+
+/// The heap bytes `set` holds: its vectors, texts and token ids.
+fn prepared_bytes(set: &PreparedQuestionSet) -> usize {
+    let questions = set
+        .questions
+        .capacity()
+        .saturating_mul(size_of::<PreparedQuestion>());
+    set.questions.iter().fold(questions, |total, q| {
+        let floats = q
+            .question
+            .capacity()
+            .saturating_add(q.options.capacity())
+            .saturating_add(q.rubric_scores.as_ref().map_or(0, Vec::capacity));
+        let ids = q.option_ids.iter().fold(q.question_ids.capacity(), |n, o| {
+            n.saturating_add(o.capacity())
+        });
+        total
+            .saturating_add(floats.saturating_mul(size_of::<f32>()))
+            .saturating_add(ids.saturating_mul(size_of::<u32>()))
+            .saturating_add(
+                q.option_ids
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<u32>>()),
+            )
+            .saturating_add(q.question_text.capacity())
+    })
+}
+
+/// Keep `set` under `key` as the most recently used entry, evicting from the
+/// least recently used end until the cache holds at most [`OPTION_CACHE_MAX`]
+/// sets and `max_bytes`. A set larger than `max_bytes` by itself is not kept
+/// and evicts nothing but an older entry under its own key.
+fn keep_question_set(
+    cache: &mut Vec<CachedQuestionSet>,
+    key: [u8; 32],
+    set: Arc<PreparedQuestionSet>,
+    max_bytes: usize,
+) {
+    cache.retain(|(k, _, _)| *k != key);
+    let bytes = prepared_bytes(&set);
+    let Some(room) = max_bytes.checked_sub(bytes) else {
+        return;
+    };
+    let mut held = cache
+        .iter()
+        .fold(0_usize, |n, (_, _, b)| n.saturating_add(*b));
+    let mut evict = 0_usize;
+    for (_, _, b) in cache.iter() {
+        if held <= room && cache.len().saturating_sub(evict) < OPTION_CACHE_MAX {
+            break;
+        }
+        held = held.saturating_sub(*b);
+        evict = evict.saturating_add(1);
+    }
+    cache.drain(..evict);
+    cache.push((key, set, bytes));
+}
 
 /// Canonical domain-separated BLAKE3 key for one `(card_digest, questions)` schema.
 pub(crate) fn question_set_cache_key(
@@ -1107,6 +1213,7 @@ pub(crate) fn read_decide_temperature(dir: &Path) -> Result<f32, String> {
     if let Err(e) = fs::symlink_metadata(&path)
         && e.kind() == std::io::ErrorKind::NotFound
     {
+        refuse_pinned_but_missing(dir, "decide.json")?;
         return Ok(1.0);
     }
     let bytes = read_single_link_regular_bounded(&path, "decide.json", 65_536)?;
@@ -1159,6 +1266,7 @@ pub(crate) fn read_drift_config(dir: &Path) -> Result<DriftConfig, String> {
     if let Err(e) = fs::symlink_metadata(&path)
         && e.kind() == std::io::ErrorKind::NotFound
     {
+        refuse_pinned_but_missing(dir, "drift.json")?;
         return Ok(DriftConfig::default());
     }
     let bytes = read_single_link_regular_bounded(&path, "drift.json", 65_536)?;
@@ -1230,6 +1338,7 @@ pub(crate) fn read_intent_config(dir: &Path) -> Result<Option<IntentConfig>, Str
     if let Err(e) = fs::symlink_metadata(&path)
         && e.kind() == std::io::ErrorKind::NotFound
     {
+        refuse_pinned_but_missing(dir, "intent.json")?;
         return Ok(None);
     }
     let bytes = read_single_link_regular_bounded(&path, "intent.json", 65_536)?;
@@ -1510,6 +1619,7 @@ pub(crate) fn read_decide_lora_sidecar(
     if let Err(e) = fs::symlink_metadata(&path)
         && e.kind() == std::io::ErrorKind::NotFound
     {
+        refuse_pinned_but_missing(dir, "decide_lora.safetensors")?;
         return Ok(None);
     }
     let bytes =
@@ -1537,6 +1647,7 @@ pub(crate) fn read_cascade_config(dir: &Path) -> Result<Option<CascadeConfig>, S
     if let Err(e) = fs::symlink_metadata(&path)
         && e.kind() == std::io::ErrorKind::NotFound
     {
+        refuse_pinned_but_missing(dir, "cascade.json")?;
         return Ok(None);
     }
     let bytes = read_single_link_regular_bounded(&path, "cascade.json", 65_536)?;
@@ -1598,6 +1709,7 @@ pub(crate) fn read_cascade_config(dir: &Path) -> Result<Option<CascadeConfig>, S
     }))
 }
 
+/// An admitted, sealed model kit ready for inference and X-Ray attribution.
 pub(crate) struct LoadedKit {
     /// Kit root directory.
     pub dir: PathBuf,
@@ -1632,7 +1744,10 @@ pub(crate) struct LoadedKit {
     pub drift: DriftConfig,
     /// Optional `SHA256SUMS`-pinned split-conformal cascade band (`cascade.json`).
     pub cascade: Option<CascadeConfig>,
-    /// Bounded exact-keyed LRU cache of pre-encoded `DynamicOptionHead` question sets.
+    /// The `decide.json` temperature floor as admitted: read once at load,
+    /// with a refusal kept for `decide` callers alone.
+    decide_temp: Result<f32, String>,
+    /// Pre-encoded question sets ([`OptionCache`]).
     option_cache: OptionCache,
 }
 
@@ -1788,36 +1903,44 @@ pub(crate) fn config_pin(
     h.finalize()
 }
 
-/// The `BLAKE3` digest of `dir/SHA256SUMS`, or zeros for a kit without one.
+/// Admit `dir`'s manifest and optional sidecars, on the load path as `kit
+/// verify` does: each sidecar present is a single-link regular file, and none
+/// the manifest lists is missing. Gives the `BLAKE3` digest of `SHA256SUMS`,
+/// or zeros for a kit without one.
 ///
 /// # Errors
 ///
-/// A manifest that exists but cannot be read.
-pub(crate) fn manifest_digest(dir: &Path) -> Result<[u8; 32], String> {
-    match read_regular_file(&dir.join("SHA256SUMS")) {
-        Ok(bytes) => {
-            let mut h = redeye_core::hash::blake3::Hasher::new();
-            h.update(b"redeye-kit-manifest-v1\0");
-            h.update(&bytes);
-            Ok(h.finalize())
+/// A linked or special `SHA256SUMS` or sidecar, one that cannot be read, or a
+/// pinned sidecar that is gone.
+pub(crate) fn admit_manifest(dir: &Path) -> Result<[u8; 32], String> {
+    let manifest = read_manifest(dir).map_err(|e| format!("cannot read SHA256SUMS: {e}"))?;
+    for name in OPTIONAL_PINNED_FILES {
+        let path = dir.join(name);
+        if !is_absent(&path) {
+            open_single_link_regular(&path, name, PINNED_FILE_MAX_BYTES)?;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok([0; 32]),
-        Err(e) => Err(format!("cannot read SHA256SUMS: {e}")),
     }
+    let Some(manifest) = manifest else {
+        return Ok([0; 32]);
+    };
+    refuse_listed_but_missing(dir, &manifest, &OPTIONAL_PINNED_FILES)?;
+    let mut h = redeye_core::hash::blake3::Hasher::new();
+    h.update(b"redeye-kit-manifest-v1\0");
+    h.update(manifest.as_bytes());
+    Ok(h.finalize())
 }
 
 /// The `X-Ray` thresholds `dir` pins: `xray.json`'s, verified against
 /// `SHA256SUMS`, or the fallback for each question.
 fn read_xray_thresholds(dir: &Path) -> Result<[f32; 3], String> {
     let xray_json_path = dir.join("xray.json");
-    if xray_json_path.is_file() {
-        let json_bytes = read_regular_file(&xray_json_path)
-            .map_err(|e| format!("cannot read xray.json: {e}"))?;
-        verify_pinned_file_in_sha256sums(dir, "xray.json", &json_bytes)?;
-        parse_xray_thresholds(&json_bytes)
-    } else {
-        Ok([XRAY_FALLBACK_LOGIT; 3])
+    if is_absent(&xray_json_path) {
+        refuse_pinned_but_missing(dir, "xray.json")?;
+        return Ok([XRAY_FALLBACK_LOGIT; 3]);
     }
+    let json_bytes = read_single_link_regular_bounded(&xray_json_path, "xray.json", 65_536)?;
+    verify_pinned_file_in_sha256sums(dir, "xray.json", &json_bytes)?;
+    parse_xray_thresholds(&json_bytes)
 }
 
 /// The cuts a card gives `V1`, read from the card alone: what a daemon's
@@ -1978,7 +2101,7 @@ impl KitFacts {
             ..
         } = read_card(dir)?;
         let cuts = card_cuts(&card, tier)?;
-        let manifest = manifest_digest(dir)?;
+        let manifest = admit_manifest(dir)?;
         let xray = match card.description() {
             Description::V4(description) => v4_xray_consistent(dir, description)?,
             Description::V1(_) | Description::V2(_) | Description::V3(_) => {
@@ -2068,10 +2191,11 @@ impl LoadedKit {
             // and must agree with `xray.safetensors` on disk.
             let has_xray = v4_xray_consistent(dir, description)?;
             let xray_shard = if has_xray {
-                Some(
-                    read_regular_file(&dir.join("xray.safetensors"))
-                        .map_err(|e| format!("cannot read xray.safetensors: {e}"))?,
-                )
+                Some(read_single_link_regular_bounded(
+                    &dir.join("xray.safetensors"),
+                    "xray.safetensors",
+                    PINNED_FILE_MAX_BYTES,
+                )?)
             } else {
                 None
             };
@@ -2115,7 +2239,7 @@ impl LoadedKit {
             let xray_thresholds = read_xray_thresholds(dir)?;
             let drift = read_drift_config(dir)?;
             let cascade = read_cascade_config(dir)?;
-            let manifest = manifest_digest(dir)?;
+            let manifest = admit_manifest(dir)?;
             let mut kit = Self {
                 dir: dir.to_path_buf(),
                 card,
@@ -2131,6 +2255,7 @@ impl LoadedKit {
                 pin: [0; 32],
                 drift,
                 cascade,
+                decide_temp: read_decide_temperature(dir),
                 option_cache: Mutex::new(Vec::new()),
             };
             kit.pin = config_pin(
@@ -2173,8 +2298,11 @@ impl LoadedKit {
 
         let xray_path = dir.join("xray.safetensors");
         let xray = if xray_path.is_file() {
-            let xray_bytes = read_regular_file(&xray_path)
-                .map_err(|e| format!("cannot read xray.safetensors: {e}"))?;
+            let xray_bytes = read_single_link_regular_bounded(
+                &xray_path,
+                "xray.safetensors",
+                PINNED_FILE_MAX_BYTES,
+            )?;
             verify_pinned_file_in_sha256sums(dir, "xray.safetensors", &xray_bytes)?;
             let head = XRaySpanHead::from_safetensors(&xray_bytes)
                 .map_err(|e| format!("xray head admission refused: {e:?}"))?;
@@ -2188,7 +2316,7 @@ impl LoadedKit {
         let xray_thresholds = read_xray_thresholds(dir)?;
         let drift = read_drift_config(dir)?;
         let cascade = read_cascade_config(dir)?;
-        let manifest = manifest_digest(dir)?;
+        let manifest = admit_manifest(dir)?;
         // Every wire and verification path reads eleven logits.
         let total: usize = (0..bound.encoder().head_count())
             .filter_map(|i| bound.encoder().head(i).map(|(_, n)| n))
@@ -2213,6 +2341,7 @@ impl LoadedKit {
             pin: [0; 32],
             drift,
             cascade,
+            decide_temp: read_decide_temperature(dir),
             option_cache: Mutex::new(Vec::new()),
         };
         kit.pin = config_pin(
@@ -2400,15 +2529,15 @@ impl LoadedKit {
         .map(|a| a.score)
     }
 
-    /// Read optional per-kit calibrated dynamic-decision temperature from
-    /// `decide.json` (verified against `SHA256SUMS` if present; never sharpens,
-    /// requires `temperature >= 1.0`). Defaults to `1.0` when `decide.json` is absent.
+    /// The dynamic-decision temperature floor [`read_decide_temperature`]
+    /// gave when this kit was admitted. Later changes to the kit directory do
+    /// not move it; a reload admits them.
     ///
     /// # Errors
     ///
-    /// Refuses tampered, unreadable, non-JSON, or sharpening (`< 1.0`) `decide.json`.
+    /// The refusal `decide.json` met at admission.
     pub(crate) fn decide_temperature(&self) -> Result<f32, String> {
-        read_decide_temperature(&self.dir)
+        self.decide_temp.clone()
     }
 
     /// Read optional `SHA256SUMS`-pinned `intent.json` calibration for `--verify-intent`.
@@ -2503,7 +2632,7 @@ impl LoadedKit {
                 .option_cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            if let Some(pos) = guard.iter().position(|(k, _, _)| *k == key) {
                 let entry = guard.remove(pos);
                 let val = Arc::clone(&entry.1);
                 let matches = val.questions.len() == questions.len()
@@ -2540,12 +2669,7 @@ impl LoadedKit {
             .option_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-            guard.remove(pos);
-        } else if guard.len() >= OPTION_CACHE_MAX {
-            guard.remove(0);
-        }
-        guard.push((key, Arc::clone(&fresh)));
+        keep_question_set(&mut guard, key, Arc::clone(&fresh), OPTION_CACHE_MAX_BYTES);
         Ok((fresh, false))
     }
 
@@ -4786,6 +4910,244 @@ mod tests {
             fs::remove_file(&alias)?;
         }
 
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// `name` pinned to `bytes` in `dir`'s manifest text `base`.
+    fn pinned(base: &str, name: &str, bytes: &[u8]) -> String {
+        format!("{base}{}  {name}\n", hex32(&sha256(bytes)))
+    }
+
+    #[test]
+    fn the_decide_floor_is_the_admitted_one_until_the_next_load()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _) = crate::kit_fixture::write_v4_schema_kit("floor-admitted", false);
+        let base = fs::read_to_string(dir.join("SHA256SUMS"))?;
+        let pin_floor = |body: &[u8]| -> std::io::Result<()> {
+            fs::write(dir.join("decide.json"), body)?;
+            fs::write(dir.join("SHA256SUMS"), pinned(&base, "decide.json", body))
+        };
+        let load = || super::LoadedKit::load(&dir, redeye_simd::BestQ8::detect());
+        let floor_of = |kit: &super::LoadedKit| kit.decide_temperature().map(f32::to_bits);
+
+        pin_floor(br#"{"temperature": 2.0}"#)?;
+        let kit = load()?;
+        assert_eq!(floor_of(&kit), Ok(2.0_f32.to_bits()));
+        // Deleted, then rewritten and re-pinned: the admitted floor holds.
+        fs::remove_file(dir.join("decide.json"))?;
+        assert_eq!(floor_of(&kit), Ok(2.0_f32.to_bits()));
+        pin_floor(br#"{"temperature": 1.0}"#)?;
+        assert_eq!(floor_of(&kit), Ok(2.0_f32.to_bits()));
+        assert_eq!(floor_of(&load()?), Ok(1.0_f32.to_bits()));
+
+        // A sharpening floor still admits the kit for scans; `decide` alone
+        // is refused, and stays refused when the file is put right.
+        pin_floor(br#"{"temperature": 0.5}"#)?;
+        let kit = load()?;
+        pin_floor(br#"{"temperature": 2.0}"#)?;
+        assert!(floor_of(&kit).is_err_and(|e| e.contains("never sharpens")));
+
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_pinned_sidecar_that_is_gone_refuses_the_load() -> Result<(), Box<dyn std::error::Error>> {
+        use redeye_simd::BestQ8;
+        let (v4, _) = crate::kit_fixture::write_v4_schema_kit("pinned-gone", false);
+        let (v3, _) = crate::kit_fixture::write_v3_kit("pinned-gone-v3");
+        for dir in [&v4, &v3] {
+            let base = fs::read_to_string(dir.join("SHA256SUMS"))?;
+            super::LoadedKit::load(dir, BestQ8::detect())?;
+            for name in OPTIONAL_PINNED_FILES {
+                if dir.join(name).exists() {
+                    continue;
+                }
+                fs::write(dir.join("SHA256SUMS"), pinned(&base, name, b"deleted"))?;
+                let refused = format!("`{name}` is pinned in SHA256SUMS but missing");
+                assert!(
+                    super::KitFacts::read(dir).is_err_and(|e| e.contains(&refused)),
+                    "KitFacts::read without {name} in {}",
+                    dir.display()
+                );
+                assert!(
+                    super::LoadedKit::load(dir, BestQ8::detect())
+                        .is_err_and(|e| e.contains(&refused)),
+                    "LoadedKit::load without {name} in {}",
+                    dir.display()
+                );
+            }
+            fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loading_refuses_a_linked_manifest_or_sidecar_as_kit_verify_does()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use redeye_simd::BestQ8;
+        let refused = |dir: &std::path::Path, what: &str| {
+            assert!(verify_sha256sums(dir).is_err(), "kit verify: {what}");
+            assert!(
+                super::KitFacts::read(dir).is_err(),
+                "KitFacts::read: {what}"
+            );
+            assert!(
+                super::LoadedKit::load(dir, BestQ8::detect()).is_err(),
+                "LoadedKit::load: {what}"
+            );
+        };
+        let admitted = |dir: &std::path::Path| {
+            verify_sha256sums(dir)
+                .and_then(|_| super::KitFacts::read(dir))
+                .and_then(|_| super::LoadedKit::load(dir, BestQ8::detect()))
+                .map(|_| ())
+        };
+        let (dir, _) = crate::kit_fixture::write_v4_schema_kit("load-links", false);
+        let outside = dir.join("outside");
+        let base = fs::read_to_string(dir.join("SHA256SUMS"))?;
+        let sidecars: [(&str, &[u8]); 5] = [
+            (
+                "xray.json",
+                br#"{"calibrated_logit_thresholds":{"instructions":-9.0,"secrets":-9.0,"unasked":-9.0}}"#,
+            ),
+            ("decide.json", br#"{"temperature":1.2}"#),
+            (
+                "drift.json",
+                br#"{"schema":"redeye-drift-v1","alarm_p0_ppm":10000}"#,
+            ),
+            (
+                "intent.json",
+                br#"{"schema":"redeye-intent-v1","high_means_off_task":true,"off_task_cut_ppm":500000}"#,
+            ),
+            (
+                "cascade.json",
+                br#"{"schema":"redeye-cascade-v1","fast_near_ppm":100,"fast_certain_ppm":200000}"#,
+            ),
+        ];
+        for (name, body) in sidecars {
+            let target = dir.join(name);
+            fs::write(&target, body)?;
+            fs::write(dir.join("SHA256SUMS"), pinned(&base, name, body))?;
+            admitted(&dir)?;
+            fs::rename(&target, &outside)?;
+            std::os::unix::fs::symlink(&outside, &target)?;
+            refused(&dir, &format!("symlinked {name}"));
+            fs::remove_file(&target)?;
+            fs::hard_link(&outside, &target)?;
+            refused(&dir, &format!("hardlinked {name}"));
+            fs::remove_file(&target)?;
+            fs::remove_file(&outside)?;
+        }
+
+        let sums = dir.join("SHA256SUMS");
+        fs::write(&sums, &base)?;
+        fs::rename(&sums, &outside)?;
+        std::os::unix::fs::symlink(&outside, &sums)?;
+        refused(&dir, "symlinked SHA256SUMS");
+        fs::remove_file(&sums)?;
+        fs::hard_link(&outside, &sums)?;
+        refused(&dir, "hardlinked SHA256SUMS");
+        fs::remove_dir_all(&dir)?;
+
+        let (dir, _) = crate::kit_fixture::write_v4_kit("load-links-xray", true);
+        let outside = dir.join("outside");
+        let target = dir.join("xray.safetensors");
+        admitted(&dir)?;
+        fs::rename(&target, &outside)?;
+        std::os::unix::fs::symlink(&outside, &target)?;
+        refused(&dir, "symlinked xray.safetensors");
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A prepared set holding `ids` token ids for each of two options.
+    fn bulky_set(ids: usize) -> std::sync::Arc<super::PreparedQuestionSet> {
+        std::sync::Arc::new(super::PreparedQuestionSet {
+            questions: vec![super::PreparedQuestion {
+                kind: super::QuestionKind::Choice,
+                question: Vec::new(),
+                options: Vec::new(),
+                question_text: String::new(),
+                question_ids: Vec::new(),
+                option_ids: vec![vec![0; ids]; 2],
+                option_count: 2,
+                rubric_scores: None,
+            }],
+            settling: redeye_core::prepass::Settling::Settled,
+            tokenizer: [0; 32],
+            hidden_size: 1,
+        })
+    }
+
+    #[test]
+    fn the_option_cache_holds_its_byte_budget_and_its_count() {
+        use super::{OPTION_CACHE_MAX, keep_question_set, prepared_bytes};
+        let one = prepared_bytes(&bulky_set(1000));
+        assert!(one >= 2 * 1000 * 4, "the token ids are counted: {one}");
+        let budget = 3 * one;
+        let mut cache = Vec::new();
+        let keys =
+            |cache: &[super::CachedQuestionSet]| cache.iter().map(|e| e.0[0]).collect::<Vec<_>>();
+        for k in 1..=4 {
+            keep_question_set(&mut cache, [k; 32], bulky_set(1000), budget);
+        }
+        assert_eq!(keys(&cache), [2, 3, 4], "least recently used goes first");
+        keep_question_set(&mut cache, [2; 32], bulky_set(1000), budget);
+        keep_question_set(&mut cache, [5; 32], bulky_set(1000), budget);
+        assert_eq!(keys(&cache), [4, 2, 5]);
+        assert!(cache.iter().map(|e| e.2).sum::<usize>() <= budget);
+        // One too large to keep evicts nothing.
+        keep_question_set(&mut cache, [6; 32], bulky_set(100_000), budget);
+        assert_eq!(keys(&cache), [4, 2, 5]);
+        // One large enough for two entries' room evicts two.
+        keep_question_set(&mut cache, [7; 32], bulky_set(2000), budget);
+        assert_eq!(keys(&cache), [5, 7]);
+
+        let mut cache = Vec::new();
+        for k in 0..100 {
+            keep_question_set(&mut cache, [k; 32], bulky_set(1), usize::MAX);
+        }
+        assert_eq!(cache.len(), OPTION_CACHE_MAX);
+        assert_eq!(cache.first().map(|e| e.0[0]), Some(36));
+    }
+
+    #[test]
+    fn a_cached_question_set_is_charged_for_its_option_text()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, _) = crate::kit_fixture::write_v4_schema_kit("cache-charge", false);
+        let kit = super::LoadedKit::load(&dir, redeye_simd::BestQ8::detect())?;
+        // The micro encoder's short window holds no longer an option.
+        for option in ["no", "a a a a a a a a a a a a"] {
+            let spec = super::DynamicQuestionSpec {
+                kind: super::QuestionKind::Choice,
+                question: "Which?",
+                options: &[option, "yes"],
+                rubric_scores: None,
+            };
+            kit.decide_set_cached(
+                &[spec],
+                None,
+                "hello",
+                super::DecisionCalibration::default(),
+                None,
+            )?;
+        }
+        let cache = kit.option_cache.lock().map_err(|_| "poisoned")?;
+        // Three pooled vectors of 64 floats at the least (question, two options).
+        assert!(
+            cache
+                .iter()
+                .all(|e| e.2 == super::prepared_bytes(&e.1) && e.2 >= 3 * 64 * 4)
+        );
+        let sizes: Vec<usize> = cache.iter().map(|e| e.2).collect();
+        assert!(
+            matches!(sizes.as_slice(), [short, long] if long > short),
+            "{sizes:?}"
+        );
+        drop(cache);
         fs::remove_dir_all(&dir)?;
         Ok(())
     }

@@ -2,6 +2,17 @@
 
 All notable changes to Redeye are documented in this file.
 
+## [Unreleased]
+
+### Security
+- **The daemon stops even when its socket path is gone:** an unlinked or replaced socket no longer leaves `STOP` and `--idle-timeout` without effect while the daemon holds `v1.lock`.
+- **The `decide.json` temperature floor is the admitted one:** it is read once at load, not again for every `DECIDE` request, so changing the kit directory under a running daemon no longer lowers it.
+- **Kit loading is as strict about the manifest and sidecars as `kit verify`:** a symlinked or hardlinked `SHA256SUMS` or optional sidecar (`xray.json` and `xray.safetensors` among them), and a sidecar that `SHA256SUMS` lists but the kit no longer holds, now refuse the load.
+- **The `decide` option cache is bounded by size** (64 MiB) as well as by its 64 entries.
+
+### Changed
+- **An exact top-1/top-2 tie in `decide` now abstains** (`margin_below_threshold`) instead of reporting `decided` for the first-listed option. `winner` is unchanged. A `decide` receipt written for such a tie by an earlier build no longer verifies.
+
 ## [0.5.0] - 2026-12-21
 
 ### Added

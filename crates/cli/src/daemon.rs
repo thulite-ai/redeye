@@ -19,6 +19,10 @@
 //! connection and is still the same inode when removed. The new socket is
 //! chmod-ed `0600` and checked (type, owner, mode) before serving.
 //!
+//! **Stopping** (`STOP`, or the idle timeout) never depends on the socket
+//! path: a daemon whose socket was unlinked or replaced stops all the same
+//! and lets go of the lock.
+//!
 //! **Bounds.** 16 connections, 1 inference at a time and 8 waiting (more
 //! are refused `Busy`), 2 s per frame, a 30 s inference budget (one
 //! deadline for the wait and the run, handed to the scoring itself, which
@@ -41,7 +45,7 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -81,6 +85,8 @@ pub(crate) const IDLE_DEFAULT_SECS: u64 = 900;
 const SOCKET_PATH_MAX: usize = 100;
 /// How long a caller waits for `RELOAD` (admission and drain).
 const RELOAD_WAIT: Duration = Duration::from_secs(120);
+/// How long a stopping daemon waits for its accept loop to end.
+const ACCEPT_END_WAIT: Duration = Duration::from_secs(1);
 
 /// How a caller reaches inference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -416,6 +422,13 @@ pub(crate) struct Bound {
     path: PathBuf,
     id: (u64, u64),
     _lock: File,
+}
+
+impl Bound {
+    /// Whether the socket path still names the socket bound here.
+    fn still_named(&self) -> bool {
+        fs::symlink_metadata(&self.path).is_ok_and(|md| (md.dev(), md.ino()) == self.id)
+    }
 }
 
 /// Prepare the directory, hold the lock, clear a stale socket, bind, chmod
@@ -826,7 +839,6 @@ struct Shared {
     last_activity: Mutex<Instant>,
     stopping: AtomicBool,
     budget: Duration,
-    socket: PathBuf,
     /// Purely observational in-memory Ville e-process counters (`alarm`, `abstain`).
     /// Never gates or denies any call; reset on process start or `RELOAD`.
     drift: Mutex<(DriftSentinel, DriftSentinel)>,
@@ -854,10 +866,9 @@ impl Shared {
         (slot.0, Arc::clone(&slot.1))
     }
 
+    /// Ask [`serve`] to wind down. It touches no path and cannot block.
     fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
-        // Wake the accept loop.
-        let _ = UnixStream::connect(&self.socket);
     }
 }
 
@@ -877,7 +888,7 @@ pub(crate) struct ServeOptions {
 ///
 /// # Errors
 ///
-/// A thread that cannot be started.
+/// A listener that cannot be cloned or a thread that cannot be started.
 pub(crate) fn serve(
     bound: &Bound,
     first: Box<dyn Engine>,
@@ -897,30 +908,72 @@ pub(crate) fn serve(
         last_activity: Mutex::new(Instant::now()),
         stopping: AtomicBool::new(false),
         budget: opts.budget,
-        socket: bound.path.clone(),
         drift: Mutex::new(init_drift),
     });
-    let watchdog = {
+    // Connections are accepted on a thread of their own, over a clone of the
+    // listener, so that winding down never waits on `accept`: nothing can
+    // wake it once the socket path is unlinked or replaced.
+    let listener = bound
+        .listener
+        .try_clone()
+        .map_err(|e| format!("cannot clone the listener: {e}"))?;
+    let workers: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
+    let (accepting, accept_ended) = mpsc::channel::<()>();
+    {
         let shared = Arc::clone(&shared);
+        let workers = Arc::clone(&workers);
         std::thread::Builder::new()
-            .name("redeye-daemon-idle".to_owned())
-            .spawn(move || watch_idle(&shared, opts.idle))
-            .map_err(|e| format!("cannot start the idle watchdog: {e}"))?
-    };
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
-    for conn in bound.listener.incoming() {
+            .name("redeye-daemon-accept".to_owned())
+            .spawn(move || {
+                accept_loop(&listener, &shared, &workers);
+                drop(accepting);
+            })
+            .map_err(|e| format!("cannot start the accept loop: {e}"))?;
+    }
+    // Here until `STOP` or the idle timeout.
+    watch_idle(&shared, opts.idle);
+    // A connection wakes the accept loop so it ends and closes its listener.
+    // Only a courtesy: it is made from a thread nothing joins and only while
+    // the path is still ours. Without it the loop ends with the process.
+    if bound.still_named() {
+        let path = bound.path.clone();
+        let woken = std::thread::Builder::new()
+            .name("redeye-daemon-wake".to_owned())
+            .spawn(move || drop(UnixStream::connect(path)));
+        if woken.is_ok() {
+            let _ = accept_ended.recv_timeout(ACCEPT_END_WAIT);
+        }
+    }
+    let serving = std::mem::take(&mut *lock(&workers));
+    for h in serving {
+        let _ = h.join();
+    }
+    if bound.still_named() {
+        let _ = fs::remove_file(&bound.path);
+    }
+    Ok(())
+}
+
+/// Accept connections, each served on a thread kept in `workers`, until the
+/// daemon is stopping.
+fn accept_loop(
+    listener: &UnixListener,
+    shared: &Arc<Shared>,
+    workers: &Mutex<Vec<JoinHandle<()>>>,
+) {
+    for conn in listener.incoming() {
         if shared.stopping.load(Ordering::SeqCst) {
             break;
         }
         let Ok(mut stream) = conn else { continue };
-        workers.retain(|h| !h.is_finished());
+        lock(workers).retain(|h| !h.is_finished());
         if shared.connected.fetch_add(1, Ordering::SeqCst) >= CONNECTIONS_MAX {
             shared.connected.fetch_sub(1, Ordering::SeqCst);
             refuse(&mut stream, 0, Reason::Busy, &[0; 32]);
             continue;
         }
         shared.touch();
-        let worker_shared = Arc::clone(&shared);
+        let worker_shared = Arc::clone(shared);
         let spawned = std::thread::Builder::new()
             .name("redeye-daemon-conn".to_owned())
             .spawn(move || {
@@ -929,26 +982,16 @@ pub(crate) fn serve(
                 worker_shared.touch();
             });
         match spawned {
-            Ok(h) => workers.push(h),
+            Ok(h) => lock(workers).push(h),
             Err(_) => {
                 shared.connected.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
-    shared.stopping.store(true, Ordering::SeqCst);
-    for h in workers {
-        let _ = h.join();
-    }
-    let _ = watchdog.join();
-    if let Ok(md) = fs::symlink_metadata(&bound.path)
-        && (md.dev(), md.ino()) == bound.id
-    {
-        let _ = fs::remove_file(&bound.path);
-    }
-    Ok(())
 }
 
-/// Stop the daemon after `idle` with no connection.
+/// Wait until the daemon is stopping, stopping it after `idle` with no
+/// connection.
 fn watch_idle(shared: &Shared, idle: Option<Duration>) {
     while !shared.stopping.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(200));
@@ -2078,6 +2121,15 @@ mod tests {
     }
 
     fn start(dir: &Path, delay: Duration, loads: &'static AtomicUsize) -> Running {
+        start_idle(dir, delay, loads, None)
+    }
+
+    fn start_idle(
+        dir: &Path,
+        delay: Duration,
+        loads: &'static AtomicUsize,
+        idle: Option<Duration>,
+    ) -> Running {
         let socket = dir.join("v1.sock");
         let bound: Bound = bind(&socket).unwrap();
         let loader: Box<Loader> = Box::new(move || {
@@ -2095,7 +2147,7 @@ mod tests {
                 first,
                 loader,
                 ServeOptions {
-                    idle: None,
+                    idle,
                     budget: Duration::from_secs(5),
                 },
             )
@@ -2661,5 +2713,113 @@ mod tests {
         server.join().unwrap().unwrap();
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&kit_dir);
+    }
+
+    /// Wait for `serve` to return, failing rather than hanging if it cannot.
+    fn ended(running: Running) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !running.thread.is_finished() {
+            assert!(Instant::now() < until, "the daemon did not stop");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        running.thread.join().unwrap().unwrap();
+    }
+
+    fn ask_stop(s: &mut UnixStream) {
+        call(s, &[0; 32], STOP, 0, &[], ipc::OK, Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn stop_ends_a_daemon_whose_socket_was_unlinked() {
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+        let dir = private_dir("gone");
+        let running = start(&dir, Duration::ZERO, &LOADS);
+        let mut held = connect(&running.socket);
+        fs::remove_file(&running.socket).unwrap();
+        ask_stop(&mut held);
+        ended(running);
+        // The lock went with it.
+        drop(bind(&dir.join("v1.sock")).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_idle_timeout_ends_a_daemon_whose_socket_was_unlinked() {
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+        let dir = private_dir("idle");
+        let running = start_idle(&dir, Duration::ZERO, &LOADS, Some(Duration::from_secs(2)));
+        fs::remove_file(&running.socket).unwrap();
+        ended(running);
+        drop(bind(&dir.join("v1.sock")).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stopping_daemon_neither_dials_nor_removes_a_replaced_socket() {
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+        let dir = private_dir("swap");
+        let running = start(&dir, Duration::ZERO, &LOADS);
+        let socket = running.socket.clone();
+        let mut held = connect(&socket);
+        fs::remove_file(&socket).unwrap();
+        let other = UnixListener::bind(&socket).unwrap();
+        other.set_nonblocking(true).unwrap();
+        ask_stop(&mut held);
+        ended(running);
+        assert_eq!(
+            other.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "nothing dialled the other listener"
+        );
+        assert!(socket.exists(), "another's socket is left in place");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_decide_is_held_to_the_admitted_floor_and_abstains_on_a_tie() {
+        use crate::ipc::{DecideQuestionWire, DecideRequest};
+        use crate::kit::{LoadedKit, hex32};
+        use redeye_core::hash::sha256::sha256;
+        use redeye_model::encoder_text::{DecisionVerdict, QuestionKind};
+        use redeye_simd::BestQ8;
+
+        let (dir, _) = crate::kit_fixture::write_v4_schema_kit("daemon-floor", false);
+        let floor = br#"{"temperature": 2.0}"#;
+        fs::write(dir.join("decide.json"), floor).unwrap();
+        let mut sums = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+        sums.push_str(&hex32(&sha256(floor)));
+        sums.push_str("  decide.json\n");
+        fs::write(dir.join("SHA256SUMS"), sums).unwrap();
+        let kit = LoadedKit::load(&dir, BestQ8::detect()).unwrap();
+        fs::remove_file(dir.join("decide.json")).unwrap();
+
+        let ask = |temperature: f32, options: [&str; 2]| {
+            Engine::decide(
+                &kit,
+                DecideRequest {
+                    task: None,
+                    content: "hello",
+                    temperature,
+                    abstain_below: None,
+                    min_margin: None,
+                    questions: vec![DecideQuestionWire {
+                        kind: QuestionKind::Choice,
+                        question: "Which?",
+                        options: options.to_vec(),
+                        rubric_scores: None,
+                    }],
+                },
+                false,
+                Instant::now() + Duration::from_secs(30),
+            )
+        };
+        assert_eq!(ask(1.0, ["no", "yes"]).unwrap_err(), Reason::Refused);
+        let (decided, _) = ask(2.0, ["same", "same"]).unwrap();
+        let d = &decided.decisions[0];
+        assert_eq!(d.verdict, DecisionVerdict::Abstain);
+        assert_eq!(d.abstain_code, 3, "margin_below_threshold");
+        assert_eq!(d.winner, 0);
+        assert!(decided.any_abstained);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
