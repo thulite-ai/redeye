@@ -3038,8 +3038,8 @@ impl ProxySession {
         verdict: &mut FrameVerdict,
     ) {
         const MAX_SPAN_LEAVES: usize = 16;
-        const MAX_TAIL_CHUNKS: usize = 4;
-        const MAX_TAIL_CHUNK_BYTES: usize = 4096;
+        const MAX_TAIL_CHUNKS: usize = 16;
+        const MAX_TAIL_CHUNK_BYTES: usize = 16 * 1024;
         const MIN_SPAN_BYTES: usize = 24;
         let Some(sc) = result.get("structuredContent") else {
             return;
@@ -3059,8 +3059,9 @@ impl ProxySession {
         );
         // Independently score substantial untrusted string leaves inside `structuredContent`
         // (fail-closed monotonic OR). Beyond the first 16 leaves, batch remaining leaves
-        // into up to 4 bounded 4 KiB tail chunks and fail closed if any unscored leaf still
-        // exceeds the ceiling so padding leaves can never push a payload past inspection.
+        // into up to 16 bounded 16 KiB tail chunks (256 KiB total, aligned with INPUT_BYTES)
+        // and fail closed if any unscored leaf still exceeds the ceiling so padding leaves
+        // can never push a payload past inspection.
         let mut scored_leaves = 0_usize;
         let mut span_bytes = 0_usize;
         let mut seen: Vec<&str> = Vec::new();
@@ -3127,8 +3128,7 @@ impl ProxySession {
                         last.push('\n');
                         last.push_str(leaf);
                     }
-                } else if tail_chunks.len() < MAX_TAIL_CHUNKS && leaf.len() <= MAX_TAIL_CHUNK_BYTES
-                {
+                } else if tail_chunks.len() < MAX_TAIL_CHUNKS && leaf.len() <= INPUT_BYTES {
                     tail_chunks.push(leaf.clone());
                 } else {
                     overflowed = true;

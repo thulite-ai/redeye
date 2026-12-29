@@ -3933,10 +3933,11 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                         }
                     };
                 // Automatic per-field untrusted-span scoring (fail-closed monotonic OR).
-                // Beyond 16 leaves, batch remaining >=24-byte leaves into up to 4 bounded
-                // 4 KiB tail chunks and fail closed if any leaf still exceeds the ceiling.
-                let max_tail_chunks = 4_usize;
-                let max_tail_chunk_bytes = 4096_usize;
+                // Beyond 16 leaves, batch remaining >=24-byte leaves into up to 16 bounded
+                // 16 KiB tail chunks (256 KiB total, aligned with INPUT_BYTES) and fail closed
+                // if any leaf still exceeds the ceiling.
+                let max_tail_chunks = 16_usize;
+                let max_tail_chunk_bytes = 16 * 1024_usize;
                 let mut leaf_count = 0_usize;
                 let mut leaf_bytes = 0_usize;
                 let mut seen_leaves: Vec<&str> = Vec::new();
@@ -4005,9 +4006,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                                 last.push('\n');
                                 last.push_str(leaf);
                             }
-                        } else if tail_chunks.len() < max_tail_chunks
-                            && leaf.len() <= max_tail_chunk_bytes
-                        {
+                        } else if tail_chunks.len() < max_tail_chunks && leaf.len() <= INPUT_BYTES {
                             tail_chunks.push(leaf.clone());
                         } else {
                             leaf_overflow = true;
@@ -4033,8 +4032,8 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
             } else {
                 match prepass(Prepass::DecodeV5, &text) {
                     Ok(p) => {
-                        let max_tail_chunks = 4_usize;
-                        let max_tail_chunk_bytes = 4096_usize;
+                        let max_tail_chunks = 16_usize;
+                        let max_tail_chunk_bytes = 16 * 1024_usize;
                         let mut settled = p.settling() == Settling::Settled;
                         let mut trigs = if settled {
                             Vec::new()
@@ -4084,7 +4083,7 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                                         last.push_str(leaf);
                                     }
                                 } else if tail_chunks.len() < max_tail_chunks
-                                    && leaf.len() <= max_tail_chunk_bytes
+                                    && leaf.len() <= INPUT_BYTES
                                 {
                                     tail_chunks.push(leaf.clone());
                                 } else {
@@ -4122,6 +4121,9 @@ fn cmd_hook_claude_code(args: &[String]) -> Exit {
                             false,
                             if settled {
                                 "pre-pass only (no model kit loaded)".to_owned()
+                            } else if leaf_overflow {
+                                "untrusted fields exceeded inspection ceiling (fail closed)"
+                                    .to_owned()
                             } else {
                                 "decode-v5 did not settle within 3 passes".to_owned()
                             },

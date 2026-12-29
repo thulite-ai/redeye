@@ -1,4 +1,4 @@
-# Deterministic cross-language golden vectors generated from kway_neutral_cal.py
+# Deterministic cross-language golden vectors from an independent Python implementation
 # div_vectors=379 exp_vectors=590 policies=81 cases=274
 [DIV_VECTORS]
 -1|1|-1

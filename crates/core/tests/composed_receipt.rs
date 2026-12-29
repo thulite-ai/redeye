@@ -131,11 +131,66 @@ fn dual_gate_authorizes_only_when_both_agree_and_detects_tamper() {
     assert!(forged_no_proof.verify_integrity());
     assert!(!verify_composed_receipt(&forged_no_proof));
 
-    let mut forged_ver = rec;
+    let mut forged_ver = rec.clone();
     forged_ver.version = 99;
     forged_ver.composed_digest = sha256(&forged_ver.encode_canonical_payload());
     assert!(forged_ver.verify_integrity());
     assert!(!verify_composed_receipt(&forged_ver));
+
+    // Mutating cal_result copies to disagree with committed cal_meta fails verification.
+    let mut forged_probs = rec;
+    forged_probs.cal_result.probs_ppm[0] ^= 1;
+    assert!(forged_probs.verify_integrity());
+    assert!(!verify_composed_receipt(&forged_probs));
+}
+
+#[test]
+fn relabelled_policy_or_abstain_detail_code_fails_verification() {
+    let (cfg, wire, exp, utt) = sample_setup();
+    let labels = ["Aspen", "Beacon", "ABSTAIN"];
+    let fwd_aspen = [220_000_i32, -80_000, -140_000];
+    let rev_aspen = [210_000_i32, -75_000, -135_000];
+
+    let mut rec_alarm = evaluate_composed_decision(
+        &cfg,
+        &labels,
+        &fwd_aspen,
+        &rev_aspen,
+        None,
+        &["Aspen", "Beacon"],
+        true,
+        &[("Aspen", "expired")],
+        Some(&wire),
+        utt.as_bytes(),
+        &exp,
+    )
+    .unwrap();
+    assert!(verify_composed_receipt(&rec_alarm));
+    rec_alarm.code = ComposedCode::PolicyBlocked(PolicyCode::SavedPriceCurrent);
+    assert!(rec_alarm.verify_integrity());
+    assert!(!verify_composed_receipt(&rec_alarm));
+
+    let mut rec_ord = evaluate_composed_decision(
+        &cfg,
+        &labels,
+        &[200_000, -100_000, -100_000],
+        &[-100_000, 200_000, -100_000],
+        None,
+        &["Aspen", "Beacon"],
+        false,
+        &[("Aspen", "expired")],
+        Some(&wire),
+        utt.as_bytes(),
+        &exp,
+    )
+    .unwrap();
+    assert!(verify_composed_receipt(&rec_ord));
+    rec_ord.code = ComposedCode::CalibrationAbstained(AbstainReason::ExplicitAbstain);
+    assert!(!rec_ord.verify_integrity());
+    assert!(!verify_composed_receipt(&rec_ord));
+    rec_ord.composed_digest = sha256(&rec_ord.encode_canonical_payload());
+    assert!(rec_ord.verify_integrity());
+    assert!(!verify_composed_receipt(&rec_ord));
 }
 
 #[test]

@@ -88,6 +88,7 @@ pub mod bounds;
 #[deny(clippy::float_arithmetic)]
 pub mod composed_receipt;
 pub mod control_guard;
+#[deny(clippy::float_arithmetic)]
 pub mod dialogue_proof;
 pub mod drift;
 #[deny(clippy::float_arithmetic)]

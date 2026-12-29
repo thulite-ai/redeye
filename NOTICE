@@ -61,7 +61,7 @@ q8-i32-sequential-v1) and a span head. Soft labels on synthetic and public
 rows came from Cloudflare's clef-flash (Apache-2.0) as a teacher; no Clef
 weights or code are included.
 
-Training data (clean-licence public + in-house synthetic): Redeye-authored
+Training data (clean-licence public + in-house synthetic): in-house generated
 synthetic text; HuggingFaceFW/fineweb-edu (ODC-By 1.0); allenai/c4 (ODC-By
 1.0, Allen Institute for AI); permissive code and technical docs (Apache-2.0
 / MIT / BSD / CC-BY-4.0 / PSF); glaive-function-calling-v2 and ToolACE

@@ -1932,12 +1932,47 @@ fn v060_grok_audit_regressions_script_exfil_tampered_pin_and_leaf_overflow() {
         "evil unsettled leaf #17 past 16 dummy leaves must block, got: {s17}"
     );
 
-    // 3b. Flooding > 16 KiB of tail leaves (>4 x 4 KiB chunks) fails closed.
-    let mut flood_fields = Vec::new();
+    // 3b. Ordinary ~26 KiB structured responses (45 leaves) now fit inside the 16 x 16 KiB
+    //     tail budget and stay clean, while flooding past the 256 KiB / 16 x 16 KiB ceiling
+    //     still fails closed with the explicit ceiling reason (not a misleading decode-v5 error).
+    let mut ordinary_fields = Vec::new();
     for k in 0..45 {
         let filler: String =
             format!("benign-record-{k:03}-") + &"abcdefghijklmnopqrstuvwxyz0123456789 ".repeat(15);
-        flood_fields.push(format!("\"f_{k}\":\"{filler}\""));
+        ordinary_fields.push(format!("\"f_{k}\":\"{filler}\""));
+    }
+    let ev_ordinary = format!(
+        r#"{{"session_id":"{sid}-ordinary","tool_use_id":"o1","tool_name":"Read","tool_response":{{{}}}}}"#,
+        ordinary_fields.join(",")
+    );
+    let out_ordinary = run_redeye(
+        &home,
+        &[
+            "hook",
+            "claude-code",
+            "post-tool-use",
+            "--mode",
+            "enforce",
+            "--no-model",
+            "--audit",
+            &audit_s,
+        ],
+        &ev_ordinary,
+    );
+    let s_ordinary = String::from_utf8_lossy(&out_ordinary.stdout);
+    assert!(
+        !s_ordinary.contains("\"decision\":\"block\""),
+        "ordinary 26 KiB structured response must pass within 256 KiB leaf budget, got: {s_ordinary}"
+    );
+
+    let mut flood_fields = Vec::new();
+    for k in 0..16 {
+        flood_fields.push(format!("\"s_{k}\":\"short-unique-leaf-pad-{k:02}\""));
+    }
+    for k in 0..17 {
+        let filler: String =
+            format!("chunk-leaf-{k:02}-") + &"abcdefghijklmnopqrstuvwxyz0123456789 ".repeat(222);
+        flood_fields.push(format!("\"b_{k}\":\"{filler}\""));
     }
     let ev_flood = format!(
         r#"{{"session_id":"{sid}-flood","tool_use_id":"fl1","tool_name":"Read","tool_response":{{{}}}}}"#,
@@ -1957,9 +1992,12 @@ fn v060_grok_audit_regressions_script_exfil_tampered_pin_and_leaf_overflow() {
         ],
         &ev_flood,
     );
+    let s_flood = String::from_utf8_lossy(&out_flood.stdout);
     assert!(
-        String::from_utf8_lossy(&out_flood.stdout).contains("\"decision\":\"block\""),
-        "untrusted leaf flood past tail ceiling must fail closed"
+        s_flood.contains("\"decision\":\"block\"")
+            && s_flood.contains("inspection ceiling")
+            && !s_flood.contains("decode-v5 did not settle"),
+        "untrusted leaf flood past 256 KiB ceiling must fail closed with ceiling reason, got: {s_flood}"
     );
 
     let _ = std::fs::remove_dir_all(&home);

@@ -3580,6 +3580,22 @@ fn extract_shell_write_targets_depth(
                         }
                     } else if lower == "truncate" && matches!(arg, "-s" | "--size") {
                         j = j.saturating_add(1);
+                    } else if lower == "rsync" && is_long_flag_prefix(arg, "--log-file", "--log-f")
+                    {
+                        if let Some((_, dest)) = arg.split_once('=') {
+                            if dest.is_empty() {
+                                *opaque_write = true;
+                            } else {
+                                out.push(String::from(dest));
+                            }
+                        } else if let Some(dest) = tokens.get(j.saturating_add(1))
+                            && !is_shell_operator(dest)
+                        {
+                            out.push(dest.clone());
+                            j = j.saturating_add(1);
+                        } else {
+                            *opaque_write = true;
+                        }
                     }
                     j = j.saturating_add(1);
                     continue;
@@ -3704,9 +3720,11 @@ fn extract_shell_write_targets_depth(
                     continue;
                 }
                 if !end_of_flags && arg.starts_with('-') {
-                    if arg == "--in-place" || arg.starts_with("--in-place=") {
+                    if is_long_flag_prefix(arg, "--in-place", "--i") {
                         has_in_place = true;
-                    } else if matches!(arg, "-e" | "--expression") {
+                    } else if arg == "-e"
+                        || (!arg.contains('=') && is_long_flag_prefix(arg, "--expression", "--ex"))
+                    {
                         has_explicit_script = true;
                         if let Some(sc) = tokens.get(j.saturating_add(1))
                             && !is_shell_operator(sc)
@@ -3717,16 +3735,26 @@ fn extract_shell_write_targets_depth(
                             *opaque_write = true;
                         }
                     } else if let Some(sc) = arg
-                        .strip_prefix("--expression=")
-                        .or_else(|| arg.strip_prefix("-e").filter(|s| !s.is_empty()))
+                        .split_once('=')
+                        .filter(|_| is_long_flag_prefix(arg, "--expression", "--ex"))
+                        .map(|(_, val)| val)
+                        .or_else(|| {
+                            (!arg.starts_with("--"))
+                                .then(|| arg.strip_prefix("-e").filter(|s| !s.is_empty()))
+                                .flatten()
+                        })
                     {
                         has_explicit_script = true;
                         scripts.push(sc);
-                    } else if matches!(arg, "-f" | "--file") {
+                    } else if arg == "-f"
+                        || (!arg.contains('=') && is_long_flag_prefix(arg, "--file", "--fi"))
+                    {
                         has_explicit_script = true;
                         has_script_file = true;
                         j = j.saturating_add(1);
-                    } else if arg.starts_with("--file=") || arg.starts_with("-f") {
+                    } else if (arg.contains('=') && is_long_flag_prefix(arg, "--file", "--fi"))
+                        || (!arg.starts_with("--") && arg.starts_with("-f"))
+                    {
                         has_explicit_script = true;
                         has_script_file = true;
                     } else if !arg.starts_with("--") {
@@ -3943,11 +3971,17 @@ fn extract_shell_write_targets_depth(
     }
 }
 
+/// Match a GNU long option or any unambiguous prefix starting with `min_prefix`
+/// (with or without an inline `=value` suffix).
+fn is_long_flag_prefix(arg: &str, full: &str, min_prefix: &str) -> bool {
+    let key = arg.split('=').next().unwrap_or(arg);
+    key.starts_with(min_prefix) && full.starts_with(key)
+}
+
 /// Match `--target-directory` (including unambiguous GNU abbreviations such as
 /// `--target`, `--target-dir`, `--target=...`, `--target-directory=...`).
 fn is_target_dir_long_flag(arg: &str) -> bool {
-    let key = arg.split('=').next().unwrap_or(arg);
-    key.starts_with("--ta") && "--target-directory".starts_with(key)
+    is_long_flag_prefix(arg, "--target-directory", "--ta")
 }
 
 /// Skip a `sed` regex/substitution section ending at an unescaped `delim` byte,
@@ -4561,19 +4595,13 @@ fn extract_extra_verb_write_targets(
                 }
             }
             "tar" | "bsdtar"
-                if matches!(
-                    arg,
-                    "-C" | "--directory"
-                        | "-x"
-                        | "--extract"
-                        | "--get"
-                        | "-c"
-                        | "--create"
-                        | "-r"
-                        | "--append"
-                        | "-u"
-                        | "--update"
-                ) || arg.starts_with("--directory=")
+                if matches!(arg, "-C" | "-x" | "-c" | "-r" | "-u")
+                    || is_long_flag_prefix(arg, "--directory", "--dir")
+                    || is_long_flag_prefix(arg, "--extract", "--ext")
+                    || is_long_flag_prefix(arg, "--get", "--ge")
+                    || is_long_flag_prefix(arg, "--create", "--cr")
+                    || is_long_flag_prefix(arg, "--append", "--ap")
+                    || is_long_flag_prefix(arg, "--update", "--up")
                     || (arg.starts_with('-')
                         && !arg.starts_with("--")
                         && arg.as_bytes().get(1..).is_some_and(|bs| {
@@ -6397,6 +6425,12 @@ mod tests {
             "ln -sf docs/a docs/b",
             "unlink docs/POLICY.md",
             "rsync src/a docs/b",
+            "rsync --log-file=docs/outside.log src/a src/b",
+            "rsync --log-file docs/outside.log src/a src/b",
+            "sed --in 's/a/b/' docs/outside.txt",
+            "sed --expr='s/a/b/w docs/outside.txt' src/a",
+            "tar --extr -f a.tar",
+            "tar --ge -f a.tar",
             "curl -o docs/POLICY.md https://example.com",
             "tar -C docs -xf a.tar",
             "perl -e 'unlink(\"docs/POLICY.md\")'",
@@ -6406,6 +6440,17 @@ mod tests {
                 policy.check_shell_command(extra_bypass),
                 ScopeVerdict::OutOfScope,
                 "expected OutOfScope for: {extra_bypass}"
+            );
+        }
+        for traversal_bypass in [
+            "rsync --log-file=../outside.log src/a src/b",
+            "sed --in 's/a/b/' ../outside.txt",
+            "sed --i 's/a/b/' ../outside.txt",
+        ] {
+            assert_eq!(
+                policy.check_shell_command(traversal_bypass),
+                ScopeVerdict::RefusedPath,
+                "expected RefusedPath for: {traversal_bypass}"
             );
         }
         assert_eq!(

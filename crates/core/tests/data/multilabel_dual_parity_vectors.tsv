@@ -1,5 +1,5 @@
-# Review 70 parity vectors: expected values computed by the Python reference
-# (validate_shard_v4, entity_joint_model, struct_consensus70). seed=20261225 MLF=320 CAL=260 DLG=150 DLGX=60 CON=80
+# Deterministic parity vectors: expected values from an independent Python implementation.
+# seed=20261225 MLF=320 CAL=260 DLG=150 DLGX=60 CON=80
 MLF	s0	466c696e74	51756172747a	51756172747a,466c696e74	57	0:0:19:143,0:19:21:193,0:21:25:0,0:25:57:4,0:57:57:1,0:57:57:230	OK	unresolved	-	customer:open:0:19:-,customer:open:0:19:-,customer:request:0:19:-,customer:open:19:21:-,customer:request:19:21:-,customer:open:25:57:-,customer:choose:57:57:466c696e74,customer:open:57:57:-,customer:open:57:57:-,customer:request:57:57:-	-	-	-	0
 MLF	s1	526f77616e	49766f7279	49766f7279,526f77616e	302	0:0:32:0,0:32:65:144	OK	unresolved	-	customer:adopt:32:65:-,customer:request:32:65:-	-	-	-	0
 MLF	s2	4a756e69706572	50696e656372657374	4a756e69706572,4b65737472656c	53	0:0:22:0,0:22:46:255,0:46:46:128,0:46:50:0,0:50:53:6	OK	unresolved	-	customer:open:22:46:-,customer:adopt:22:46:-,customer:open:22:46:-,customer:request:22:46:-,customer:request:46:46:-,customer:open:50:53:-,customer:choose:50:53:50696e656372657374	-	50696e656372657374	-	0

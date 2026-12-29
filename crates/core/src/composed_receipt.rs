@@ -242,11 +242,22 @@ impl ComposedReceiptV1 {
 /// * [`ComposedReceiptV1::verify_integrity`] succeeds (internal
 ///   `CalibrationReceiptMeta` digest and constant-time `composed_digest`),
 /// * `receipt.cal_meta.never_sharpening && receipt.cal_meta.verify_order`,
-/// * `receipt.policy_code == receipt.policy_decision.code`, and
+/// * `receipt.cal_result` agrees structurally with the committed `receipt.cal_meta`
+///   fields (`decision_pred`, `abstained`, `abstain_reason`, `order_consistent`,
+///   `top_delta_q16`, `order_max_prob_delta_ppm`, `margin_ppm`, `logit_margin_q16`,
+///   `probs_ppm`, and `rubric_expected_score_q16`),
+/// * `receipt.policy_code == receipt.policy_decision.code`,
+/// * `ComposedCode::PolicyBlocked(code)` matches `receipt.policy_code` and
+///   `ComposedCode::CalibrationAbstained(reason)` matches `receipt.cal_meta.abstain_reason`, and
 /// * `receipt.code == ComposedCode::Authorized` holds if and only if
 ///   `receipt.authorized` is `Some(dest)` and agrees with both an un-abstained,
 ///   order-consistent calibration pick and a `PolicyCode::Ok` dialogue-proof
 ///   authorization with a bound `proof_sha256`.
+///
+/// Note: `composed_digest` commits `version`, `cal_meta.{config_digest,receipt_digest}`,
+/// `proof_sha256`, `code.as_str()`, `policy_code.as_str()`, and `authorized`; non-committed
+/// diagnostic copies (`cal_result` raw per-pass arrays and `policy_decision.fold_state`)
+/// are not separately hashed into `composed_digest`.
 #[must_use]
 pub fn verify_composed_receipt(receipt: &ComposedReceiptV1) -> bool {
     if receipt.version != COMPOSED_RECEIPT_VERSION {
@@ -256,6 +267,21 @@ pub fn verify_composed_receipt(receipt: &ComposedReceiptV1) -> bool {
         return false;
     }
     if !receipt.cal_meta.never_sharpening || !receipt.cal_meta.verify_order {
+        return false;
+    }
+    if receipt.cal_meta.decision_pred != receipt.cal_result.decision.pred_i32()
+        || receipt.cal_meta.abstained != receipt.cal_result.decision.is_abstained()
+        || receipt.cal_meta.abstain_reason != receipt.cal_result.decision.abstain_reason()
+        || receipt.cal_meta.order_consistent != Some(receipt.cal_result.order_consistent)
+        || receipt.cal_meta.top_delta_q16 != Some(receipt.cal_result.top_delta_q16)
+        || receipt.cal_meta.order_max_prob_delta_ppm
+            != Some(receipt.cal_result.order_max_prob_delta_ppm)
+        || receipt.cal_meta.margin_ppm != receipt.cal_result.margin_ppm
+        || receipt.cal_meta.logit_margin_q16 != receipt.cal_result.logit_margin_q16
+        || receipt.cal_meta.probs_ppm != receipt.cal_result.probs_ppm
+        || receipt.cal_meta.rubric_expected_score_q16
+            != receipt.cal_result.rubric_expected_score_q16
+    {
         return false;
     }
     if receipt.policy_code != receipt.policy_decision.code {
@@ -276,10 +302,17 @@ pub fn verify_composed_receipt(receipt: &ComposedReceiptV1) -> bool {
                 && receipt.cal_selected_label.as_deref() == Some(dest)
                 && receipt.proof_sha256.is_some()
         }
-        ComposedCode::CalibrationAbstained(_)
-        | ComposedCode::PolicyBlocked(_)
-        | ComposedCode::TargetDisagreement
-        | ComposedCode::BadOptionLabels => receipt.authorized.is_none(),
+        ComposedCode::CalibrationAbstained(reason) => {
+            receipt.authorized.is_none()
+                && receipt.cal_meta.abstained
+                && receipt.cal_meta.abstain_reason == Some(reason)
+        }
+        ComposedCode::PolicyBlocked(code) => {
+            receipt.authorized.is_none() && code == receipt.policy_code && code != PolicyCode::Ok
+        }
+        ComposedCode::TargetDisagreement | ComposedCode::BadOptionLabels => {
+            receipt.authorized.is_none()
+        }
     }
 }
 
