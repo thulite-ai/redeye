@@ -2,6 +2,13 @@
 
 All notable changes to Redeye are documented in this file.
 
+## [0.6.1] - 2026-12-29
+
+Test-only patch release (zero production code changes from `0.6.0`; `0.4` sovereign model kits unchanged).
+
+### Fixed
+- **Deterministic flow-state test isolation (`crates/cli/tests/v050_guards.rs`):** Isolated the `pinned_scopes` tamper sub-test in `v060_grok_audit_regressions_script_exfil_tampered_pin_and_leaf_overflow` into its own temporary home directory so it no longer depends on filesystem `read_dir()` ordering across Linux CI runners, enabling reproducible `v0.6.1` release builds and tarballs.
+
 ## [0.6.0] - 2026-12-29
 
 Software release keeping the immutable `0.4` sovereign model kits (`redeye-e-150m-0.4` and `redeye-e-25m-0.4`) unchanged.

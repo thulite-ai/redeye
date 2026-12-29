@@ -1798,8 +1798,13 @@ fn v060_grok_audit_regressions_script_exfil_tampered_pin_and_leaf_overflow() {
     // 2. P1 #2: Pin `src/**` on user-prompt-submit, then tamper flow-<key>.json to
     //    delete `pinned_scopes` OR widen it to `["**"]`. Subsequent pre-tool-use WITHOUT
     //    `--allowed-scope` must fail closed (deny).
+    //    Use an isolated home directory so `state_dir` contains only this session's
+    //    flow JSON regardless of filesystem `read_dir()` ordering.
+    let home_pin = fresh_home("grok-pin-tamper");
+    let audit_pin = home_pin.join("audit.jsonl");
+    let audit_pin_s = audit_pin.to_string_lossy().to_string();
     let ups = run_redeye(
-        &home,
+        &home_pin,
         &[
             "hook",
             "claude-code",
@@ -1813,7 +1818,7 @@ fn v060_grok_audit_regressions_script_exfil_tampered_pin_and_leaf_overflow() {
     );
     assert_eq!(ups.status.code(), Some(0));
 
-    let state_dir = home.join("state");
+    let state_dir = home_pin.join("state");
     let flow_json_path = std::fs::read_dir(&state_dir)
         .expect("read state dir")
         .filter_map(Result::ok)
@@ -1836,7 +1841,7 @@ fn v060_grok_audit_regressions_script_exfil_tampered_pin_and_leaf_overflow() {
     assert_ne!(widened, orig_json);
     std::fs::write(&flow_json_path, &widened).expect("write widened flow json");
     let deny_widened = run_redeye(
-        &home,
+        &home_pin,
         &[
             "hook",
             "claude-code",
@@ -1844,7 +1849,7 @@ fn v060_grok_audit_regressions_script_exfil_tampered_pin_and_leaf_overflow() {
             "--mode",
             "enforce",
             "--audit",
-            &audit_s,
+            &audit_pin_s,
         ],
         &write_outside,
     );
@@ -1858,7 +1863,7 @@ fn v060_grok_audit_regressions_script_exfil_tampered_pin_and_leaf_overflow() {
     assert_ne!(deleted, orig_json);
     std::fs::write(&flow_json_path, &deleted).expect("write stripped flow json");
     let deny_deleted = run_redeye(
-        &home,
+        &home_pin,
         &[
             "hook",
             "claude-code",
@@ -1866,7 +1871,7 @@ fn v060_grok_audit_regressions_script_exfil_tampered_pin_and_leaf_overflow() {
             "--mode",
             "enforce",
             "--audit",
-            &audit_s,
+            &audit_pin_s,
         ],
         &write_outside,
     );
@@ -1878,7 +1883,7 @@ fn v060_grok_audit_regressions_script_exfil_tampered_pin_and_leaf_overflow() {
     // 2c. P2 #5: user-prompt-submit with --allowed-scope refuses (exit 2) when
     //     flow state is tampered/unwritable instead of silently exiting 0.
     let ups_bad = run_redeye(
-        &home,
+        &home_pin,
         &[
             "hook",
             "claude-code",
