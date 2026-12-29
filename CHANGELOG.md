@@ -2,16 +2,42 @@
 
 All notable changes to Redeye are documented in this file.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-29
+
+Software release keeping the immutable `0.4` sovereign model kits (`redeye-e-150m-0.4` and `redeye-e-25m-0.4`) unchanged.
+
+### Added
+- **Zero-friction local onboarding (`redeye doctor` & `redeye demo`, `crates/cli/src/onboard.rs`):** Strictly read-only, offline diagnostics (`doctor` reports detected SIMD backend, installed kits, resident daemon health, and Claude Code / Codex / Cursor hook wiring without printing private config contents) and 4 built-in offline firewall demonstration scenarios (`demo`, supporting either an installed kit or `--no-model`).
+- **Mixed-script homoglyph guard, inbound exfiltration beacon guard, shell-escaped ANSI guard, & `--untrusted-span S:E` (`crates/core/src/control_guard.rs`, `crates/cli/src/main.rs`):**
+  - Added deterministic `mixed_script_homoglyph` detection (repeated mixed Latin + Cyrillic/Greek UTS #39 confusable words alarm by default; single-word confusables alarm under `--strict-controls`, aligned with `DecodeV5`/`DecodeV6` prepass depth and `U+0423`), inbound `exfil_beacon` detection (Markdown/HTML exfiltration image beacons and executable `javascript:`/`data:text/html` URIs), and shell-escaped ANSI carriers without perturbing `0-ULP` neural logits.
+  - Added `scan --untrusted-span S:E` to independently score a host-authoritative UTF-8 byte range `[S, E)` via fail-closed OR gating without ever suppressing the full-document verdict.
+- **Per-field span scoring & sticky post-compaction allowed scopes (`crates/cli/src/hook.rs`, `crates/cli/src/mcp_proxy.rs`, `crates/cli/src/main.rs`):** Bounded per-leaf + tail-chunk inspection (up to 4 bounded 4 KiB tail chunks with fail-closed leaf-ceiling overflow) across structured payloads, and session-persisted owner `--allowed-scope` globs pinned across context compactions so later turns or compactions can never clear or widen operator-pinned scopes.
+- **`#![no_std]` integer-only dialogue proof, neutral-anchor calibration, composed receipt, multi-label fold, & dual-model consensus modules (`crates/core`):**
+  - `dialogue_proof`: canonical `REDEYE-DIALOGUE-PROOF-V1` caller-proof codec, UTF-8 / `OffsetMap` span projection, deterministic event fold, and restrict-only policy enforcer.
+  - `neutral_cal`: zero-float `Q16` `K`-way neutral-anchor debiasing, dual-pass `--verify-order` symmetrization, `T >= 1.0` calibration, and `redeye-decide-v2` / `redeye-receipt-v1` commitments (`#[deny(clippy::float_arithmetic)]`).
+  - `composed_receipt`: fail-closed dual-gate `REDEYE-COMPOSED-RECEIPT-V1` verifier linking `dialogue_proof` and `neutral_cal`.
+  - `multilabel_fold` & `dual_v4_cal`: exact `u16` 9-tag clause mask involution, canonical five-tier clause expansion, integer-only `DualV4Calibration` invariant checks, and fail-closed `REDEYE-DUAL-CONSENSUS-RECEIPT-V1` verification across two distinct models.
+- **Verified resident benchmarks & pinned candidate scorecard gating (`eval/bench_decide.py`, `eval/scorecard.py`, `eval/test_scorecard.py`):** Explicit `--socket` runs opt into `--daemon require` and verify daemon execution on every timed reply alongside `wall_p50_ms` / `wall_p95_ms`; `eval/scorecard.py` validates candidate metrics against SHA-256-pinned `redeye-scorecard-1` policies (checked in CI via `unittest`).
+
+### Performance
+- **Single-pass streaming v4 shard admission & `SHA256SUMS` verification (`crates/cli/src/kit.rs`, `crates/model/src/safetensors.rs`, `encoder_bundle.rs`, `encoder_joint.rs`):** Streams v4 safetensors shards and computes SHA-256 digests in a single admission pass instead of reading model weights twice.
 
 ### Security
 - **The daemon stops even when its socket path is gone:** an unlinked or replaced socket no longer leaves `STOP` and `--idle-timeout` without effect while the daemon holds `v1.lock`.
 - **The `decide.json` temperature floor is the admitted one:** it is read once at load, not again for every `DECIDE` request, so changing the kit directory under a running daemon no longer lowers it.
 - **Kit loading is as strict about the manifest and sidecars as `kit verify`:** a symlinked or hardlinked `SHA256SUMS` or optional sidecar (`xray.json` and `xray.safetensors` among them), and a sidecar that `SHA256SUMS` lists but the kit no longer holds, now refuse the load.
 - **The `decide` option cache is bounded by size** (64 MiB) as well as by its 64 entries.
+- **`scope_guard`, `control_guard`, `memory_guard`, `outbound`, `eval`, & `DecodeV6` hardening:**
+  - Enforced a closed read-only/verifier module allowlist for `python -m`, parsed clustered `-t` / `--target=` flags, added fail-closed handlers for `awk`/`gawk`/`mawk`/`nawk`, `unzip`, `bsdtar`, `bun`, `deno`, and `python2`, treated shell write-target tokens containing unexpanded metacharacters (`$`, `` ` ``, `{`, `}`, `*`, `?`, `[`) as opaque, denied `$HOME`/`$TMPDIR` external env roots under relative globs, and parsed inside multi-lint `#[allow(...)]` / `#[expect(...)]` lists plus `||/bin/true` and `commit.gpgsign=0`.
+  - Joined UTF-16 surrogate pairs and detected percent-encoded variation selectors in `control_guard` without altering neural `decode_boundary` (`0-ULP`); accepted `/` before HTML attribute names in `outbound::html_image` and optional whitespace around `=` in `scan_html_tag_exfil`; chained `TaintedNetworkShell` on `SinkKind::External`; failed closed on `> 65,536`-byte patches and scanned raw + decoded unified-diff headers / Git C-quoted paths / brace expansions in `memory_guard`; deduplicated `0x`-prefixed hex spans in `DecodeV6`.
+- **Python reference canonicalizer ReDoS elimination & `DecodeV5` parity (`reference/python/sanitize.py`, `sanitize_v5.py`):** Replaced quadratic backtracking regexes in `_collapse_spaced` / `_v4_spaced` with the exact `O(N)` dynamic program mirroring Rust `decoder.rs::spaced` and aligned `sanitize_v5.py` settling/overflow/prose checks to full parity with Rust tests.
 
 ### Changed
 - **An exact top-1/top-2 tie in `decide` now abstains** (`margin_below_threshold`) instead of reporting `decided` for the first-listed option. `winner` is unchanged. A `decide` receipt written for such a tie by an earlier build no longer verifies.
+- **Per-window `--verify-order` symmetrization & `decide_lora` covering windows (`crates/model`, `crates/cli`):**
+  - Planned covering document windows for `decide_lora.safetensors` against the exact per-layout `doc_rem` budget (`SharedStateNoQuestions` and `LegacyBidirectional`, failing closed on zero room or `> WINDOWS_MAX`), and propagated `TaskRead::Cut` / `FramingError::TaskTooLong` honestly.
+  - Paired forward and reversed option scoring per window before cross-window joining (`DECIDE_FLAG_VERIFY_ORDER` over daemon IPC), replaced `probs[0]` window selection on unordered `Choice` / `Rubric` with a `0-ULP` order-invariant key, isolated batched `DynamicOptionHead::score_lanes` queries for solo bit-parity, and eliminated last-option tie rounding bias in `window::mean`.
+- **Authorship disclosure (`docs/MODELS.md`, `docs/templates/model-card.md`):** Disclosed training-data script authorship limits explicitly on the model catalog and model-card template.
 
 ## [0.5.0] - 2026-12-21
 
